@@ -1,4 +1,4 @@
-"""Unit and loopback integration tests for PhoneMic Termux CLI (pure stdlib, no numpy required)."""
+"""Unit and loopback integration tests for PhoneMic Termux CLI (`phonemic`, pure stdlib)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import array
 import io
 import json
 import os
-import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -25,7 +25,17 @@ if WIN_RX_ROOT not in sys.path:
     sys.path.insert(0, WIN_RX_ROOT)
 
 from phonemic import wire as rx_wire  # noqa: E402
-from phonemic_tx import audio_backends, cli, config, discovery, protocol, streamer, tui  # noqa: E402
+from phonemic_tx import (  # noqa: E402
+    audio_backends,
+    cli,
+    config,
+    diagnostics,
+    discovery,
+    protocol,
+    settings_menu,
+    streamer,
+    tui,
+)
 
 
 class _FakeCapture:
@@ -58,7 +68,6 @@ class _FakeCapture:
 
 
 def test_protocol_parity_with_receiver_wire():
-    # Legacy UDP PM01 / PM02 / PM03
     for rate, magic in ((48000, b"PM01"), (24000, b"PM02"), (16000, b"PM03")):
         nbytes = protocol.frame_payload_bytes(rate, 1, "pcm16")
         pkt = protocol.build_udp_packet(7, rate, 1, "pcm16", b"\x01\x02" * (nbytes // 2))
@@ -66,13 +75,11 @@ def test_protocol_parity_with_receiver_wire():
         assert struct.unpack_from(">I", pkt, 4)[0] == 7
         assert len(pkt) == 8 + nbytes
 
-    # Extended PM04 UDP + cross-check with windows_receiver/phonemic/wire.py
     payload24 = protocol.build_silence_payload(44100, 2, "pcm24")
     pkt_pm04 = protocol.build_udp_packet(12, 44100, 2, "pcm24", payload24)
     parsed = rx_wire.parse_pm04_header(pkt_pm04, 0)
     assert parsed == (12, 44100, 2, protocol.FMT_PCM_24, len(payload24)), parsed
 
-    # Framed PM04 TCP cross-check through TcpStreamParser
     parser = rx_wire.TcpStreamParser(default_rate=48000)
     c0 = protocol.build_tcp_chunk(0, 32000, 2, "float32", protocol.build_silence_payload(32000, 2, "float32"))
     c1 = protocol.build_tcp_chunk(1, 32000, 2, "float32", protocol.build_silence_payload(32000, 2, "float32"))
@@ -81,18 +88,15 @@ def test_protocol_parity_with_receiver_wire():
     assert frames[0][0] == 0 and frames[0][2] == 32000 and frames[0][3] == 2 and frames[0][4] == protocol.FMT_PCM_FLOAT32
     assert frames[1][0] == 1
 
-    # Raw TCP compatibility (48k mono pcm16)
     raw_parser = rx_wire.TcpStreamParser(default_rate=48000)
     raw_c = protocol.build_tcp_chunk(0, 48000, 1, "pcm16", b"\x11\x22" * 480)
     assert len(raw_c) == 960
     rframes = raw_parser.feed_ex(raw_c)
     assert len(rframes) == 1 and rframes[0][0] is None and rframes[0][2] == 48000
 
-    # PCM8 silence must be 0x80 centered
     s8 = protocol.build_silence_payload(48000, 1, "pcm8")
     assert len(s8) == 480 and s8 == b"\x80" * 480
 
-    # URI parsing
     u1 = protocol.parse_target_uri("phonemic://192.168.1.42:5555?t=TCP")
     assert (u1.host, u1.port, u1.transport) == ("192.168.1.42", 5555, "tcp")
     u2 = protocol.parse_target_uri("10.0.0.5:6000")
@@ -101,17 +105,14 @@ def test_protocol_parity_with_receiver_wire():
 
 def test_conversion_gain_and_metering():
     src = array.array("h", [10000 if (i % 4 < 2) else -10000 for i in range(480)]).tobytes()
-    # Downsample 48k mono -> 16k stereo pcm24
     conv = protocol.convert_pcm16_to_target(src, 48000, 1, 16000, 2, "pcm24")
     assert len(conv) == protocol.frame_payload_bytes(16000, 2, "pcm24")
 
-    # Convert to pcm8 & float32
     c8 = protocol.convert_pcm16_to_target(src, 48000, 1, 48000, 1, "pcm8")
     assert len(c8) == 480
     cf = protocol.convert_pcm16_to_target(src, 48000, 1, 48000, 1, "float32")
     assert len(cf) == 480 * 4
 
-    # FrameProcessor gain + peak dBFS + 16-band spectrum
     fp = protocol.FrameProcessor()
     out, lvl, db, wave, spec = fp.process(src, "pcm16", 1, gain_mult=2.0, build_visualizer=True)
     assert len(out) == len(src)
@@ -119,7 +120,6 @@ def test_conversion_gain_and_metering():
     assert -6.0 < db < -2.5, db
     assert len(wave) == 32 and len(spec) == 16 and any(v > 0.0 for v in spec)
 
-    # Clipping safety at high gain
     out_clip, lvl_clip, db_clip, _, _ = fp.process(src, "pcm16", 1, gain_mult=4.0, build_visualizer=False)
     arr_clip = array.array("h")
     arr_clip.frombytes(out_clip)
@@ -164,7 +164,6 @@ def test_discovery_pmd0_to_pma1_loopback():
 
 
 def test_udp_and_tcp_streamer_with_remote_mute_and_gain():
-    # 1. UDP stream + remote PMP1/PMR1 control
     udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_srv.bind(("127.0.0.1", 0))
     udp_port = udp_srv.getsockname()[1]
@@ -189,7 +188,7 @@ def test_udp_and_tcp_streamer_with_remote_mute_and_gain():
     rx_thread = threading.Thread(target=udp_rx, daemon=True)
     rx_thread.start()
 
-    cfg_u = stream_cfg = streamer.StreamConfig(
+    cfg_u = streamer.StreamConfig(
         host="127.0.0.1",
         port=udp_port,
         transport="udp",
@@ -208,37 +207,38 @@ def test_udp_and_tcp_streamer_with_remote_mute_and_gain():
         assert len(received) >= 4
         assert received[0][:4] == b"PM01" and len(received[0]) == 968
 
-        # Send remote PMP1 pause command from receiver to sender
         udp_srv.sendto(b"PMP1", client_addr[0])
         deadline = time.monotonic() + 1.5
         while not st.snapshot().muted and time.monotonic() < deadline:
             time.sleep(0.02)
         assert st.snapshot().muted is True and st.snapshot().remote_muted is True
 
-        # Verify muted packet contains silence
         before_mute_len = len(received)
         time.sleep(0.06)
         assert len(received) > before_mute_len
         assert received[-1][8:] == b"\x00" * 960
 
-        # Remote PMR1 unmute
         udp_srv.sendto(b"PMR1", client_addr[0])
         deadline = time.monotonic() + 1.5
         while st.snapshot().muted and time.monotonic() < deadline:
             time.sleep(0.02)
         assert st.snapshot().muted is False
 
-        # Live gain step
         assert st.step_gain_db(6.0) == 6.0
+        deadline = time.monotonic() + 1.5
+        while st.snapshot().rms_db <= -60.0 and time.monotonic() < deadline:
+            time.sleep(0.01)
         snap = st.snapshot()
         assert snap.packets_sent >= 5 and snap.wire_mode == "PM01"
+        assert snap.frame_samples == 480 and snap.frame_bytes == 960
+        assert snap.rms_db > -60.0 and snap.peak_hold_db > -60.0
+        assert len(snap.events) >= 2
     finally:
         st.stop()
         stop_rx.set()
         udp_srv.close()
         rx_thread.join(timeout=0.5)
 
-    # 2. TCP PM04 stream parsed by receiver's TcpStreamParser
     tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     tcp_srv.bind(("127.0.0.1", 0))
     tcp_srv.listen(1)
@@ -286,8 +286,7 @@ def test_udp_and_tcp_streamer_with_remote_mute_and_gain():
         tcp_srv.close()
 
 
-def test_backend_ranking_and_advisor_when_missing():
-    # Case 1: No capture tools installed, only termux-microphone-record -> triggers advisor
+def test_backend_ranking_and_first_run_dependency_prompt():
     with mock.patch("shutil.which", side_effect=lambda name: "/bin/tmr" if name == "termux-microphone-record" else None), \
          mock.patch.object(audio_backends, "_probe_sounddevice_inputs", return_value=(False, "missing", [])), \
          mock.patch.object(audio_backends, "is_termux_env", return_value=True):
@@ -297,9 +296,41 @@ def test_backend_ranking_and_advisor_when_missing():
         advice = audio_backends.format_backend_advice(rep)
         assert "pkg install pulseaudio" in advice
         assert "pkg install sox" in advice
-        assert "termux-microphone-record" in advice
+        assert "phonemic permission" in advice
 
-    # Case 2: PulseAudio + SoX both available -> prefers pulse
+        # First-run prompt should explain packages and allow skipping ('n') or installing ('1')
+        out_skip = []
+        with mock.patch("shutil.which", side_effect=lambda name: "/bin/pkg" if name == "pkg" else None):
+            audio_backends.run_first_run_setup(
+                report=rep,
+                interactive=True,
+                input_fn=lambda _prompt: "n",
+                print_fn=out_skip.append,
+                runner=mock.Mock(),
+            )
+        joined_skip = "\n".join(out_skip)
+        assert "pulseaudio" in joined_skip and "sox" in joined_skip and "termux-api" in joined_skip
+        assert "Skipped dependency installation" in joined_skip
+
+        cmds = []
+
+        def fake_runner(cmd, check=False):  # noqa: ARG001
+            cmds.append(cmd)
+            m = mock.Mock()
+            m.returncode = 0
+            return m
+
+        out_inst = []
+        with mock.patch("shutil.which", side_effect=lambda name: "/bin/pkg" if name == "pkg" else None):
+            audio_backends.run_first_run_setup(
+                report=rep,
+                interactive=True,
+                input_fn=lambda _prompt: "1",
+                print_fn=out_inst.append,
+                runner=fake_runner,
+            )
+        assert ["pkg", "install", "-y", "pulseaudio", "sox"] in cmds
+
     with mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("parec", "pactl", "pulseaudio", "rec") else None), \
          mock.patch.object(audio_backends, "_ensure_pulse_daemon", return_value=(True, "running")), \
          mock.patch.object(audio_backends, "_list_pulse_sources", return_value=[audio_backends.CaptureDevice("pulse", "sles", "OpenSL ES", is_default=True)]), \
@@ -308,62 +339,195 @@ def test_backend_ranking_and_advisor_when_missing():
         assert rep2.preferred_backend == "pulse"
 
 
-def test_config_tui_narrow_layout_and_cli_commands():
+def test_mic_permission_assistant_termux_api_and_plain_termux():
+    # Probe: live non-zero frames pass
+    with mock.patch.object(audio_backends, "open_capture_stream", return_value=_FakeCapture(amplitude=6000)):
+        ok_probe = audio_backends.probe_mic_capture(backend="pulse", duration_sec=0.04)
+        assert ok_probe.ok is True and ok_probe.all_zero is False and ok_probe.frames_read >= 3
+
+    # Probe: all-zero frames flag permission_suspected on Termux
+    with mock.patch.object(audio_backends, "open_capture_stream", return_value=_FakeCapture(amplitude=0)), \
+         mock.patch.object(audio_backends, "is_termux_env", return_value=True):
+        zero_probe = audio_backends.probe_mic_capture(backend="pulse", duration_sec=0.04)
+        assert zero_probe.ok is False and zero_probe.all_zero is True and zero_probe.permission_suspected is True
+
+    # Assistant WITH Termux:API -> option [1] triggers runtime mic dialog, then [5] passes
+    fake_rep_api = audio_backends.EnvironmentReport(
+        is_termux=True,
+        platform="linux",
+        python_version="3.11",
+        termux_version="0.118",
+        android_release="14",
+        device_model="Pixel",
+        binaries={"termux-microphone-record": True, "su": False, "am": True},
+        backends=[],
+        preferred_backend="pulse",
+        has_termux_api_mic=True,
+        has_wakelock=True,
+    )
+    probe_seq = [
+        audio_backends.MicProbeResult(False, "pulse", "sles", 3, -60.0, True, True, detail="All zeros"),
+        audio_backends.MicProbeResult(True, "pulse", "sles", 5, -18.0, False, False, detail="OK"),
+    ]
+    answers = iter(["1", "5"])
+    logs = []
+    with mock.patch.object(audio_backends, "inspect_environment", return_value=fake_rep_api), \
+         mock.patch.object(audio_backends, "probe_mic_capture", side_effect=probe_seq), \
+         mock.patch.object(audio_backends, "_check_termux_manifest_mic_declared", return_value=(False, "com.termux APK omits RECORD_AUDIO")), \
+         mock.patch.object(audio_backends, "_prompt_termux_api_mic_permission", return_value=(True, "Termux:API OK")) as m_api:
+        res = audio_backends.run_mic_permission_assistant(
+            interactive=True,
+            input_fn=lambda _p: next(answers),
+            print_fn=logs.append,
+        )
+    assert res is True
+    assert m_api.called
+
+    # Assistant WITHOUT Termux:API -> option [3] opens Android Settings & [4] runs root grant
+    fake_rep_no_api = audio_backends.EnvironmentReport(
+        is_termux=True,
+        platform="linux",
+        python_version="3.11",
+        termux_version="0.118",
+        android_release="13",
+        device_model="Galaxy",
+        binaries={"termux-microphone-record": False, "su": True, "am": True},
+        backends=[],
+        preferred_backend=None,
+        has_termux_api_mic=False,
+        has_wakelock=False,
+    )
+    answers2 = iter(["3", "4", "q"])
+    logs2 = []
+    with mock.patch.object(audio_backends, "inspect_environment", return_value=fake_rep_no_api), \
+         mock.patch.object(audio_backends, "_check_termux_manifest_mic_declared", return_value=(True, "declared")), \
+         mock.patch.object(audio_backends, "_open_android_app_permissions", return_value=(True, "Opened settings")) as m_am, \
+         mock.patch.object(audio_backends, "_try_root_grant_mic", return_value=(True, "Root granted")) as m_su:
+        res2 = audio_backends.run_mic_permission_assistant(
+            interactive=True,
+            input_fn=lambda _p: next(answers2),
+            print_fn=logs2.append,
+        )
+    assert res2 is False
+    m_am.assert_called_once_with("com.termux")
+    m_su.assert_called_once_with("com.termux")
+
+
+def test_config_cli_settings_menu_and_diagnostics():
     with tempfile.TemporaryDirectory() as tmp:
         cfg_path = os.path.join(tmp, "config.json")
         store = config.ConfigStore(cfg_path)
         data = store.load()
-        assert data["port"] == 5001
-        data["host"] = "192.168.1.99"
-        data["format"] = "pcm24"
-        store.save()
+        assert data["port"] == 5001 and data["first_run_done"] is False
 
-        store2 = config.ConfigStore(cfg_path)
-        reloaded = store2.load()
-        assert reloaded["host"] == "192.168.1.99" and reloaded["format"] == "pcm24"
-
-        # Narrow 44-col Termux TUI render check
-        snap = streamer.TelemetrySnapshot(
-            state="streaming",
-            status_message="Streaming (UDP)",
-            host="192.168.1.99",
-            port=5001,
-            transport="udp",
-            wire_mode="PM04",
-            sample_rate=48000,
-            format="pcm24",
-            format_label="PCM 24-bit",
-            channels=2,
-            estimated_kbps=2304,
-            gain_db=3.0,
-            backend_name="pulse",
-            capture_source="sles",
-            packets_sent=1234,
-            bytes_sent=456789,
-            packet_rate_hz=100.0,
-            peak_db=-12.3,
-            level=0.24,
-            rms=0.18,
-            spectrum=[0.2 * ((i % 4) + 1) for i in range(16)],
-            local_ips=[discovery.NetworkInterfaceInfo("wlan0", "192.168.1.55", 24, "192.168.1.255", "192.168.1", "wifi")],
-            wakelock_active=True,
-        )
-        out = tui.render_dashboard(snap, show_info=True, meter_style="spectrum", width=44, color=False)
-        assert "STREAMING" in out and "INFO & DEVICE DETAILS" in out and "wlan0:192.168.1.55" in out
-
-        # CLI info --json and receive placeholder
+        # Test aliases and set_value / get_value via CLI `phonemic config`
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = cli.main(["info", "--config", cfg_path, "--json"])
-        assert rc == 0
-        parsed_info = json.loads(buf.getvalue())
-        assert parsed_info["config"]["host"] == "192.168.1.99"
-        assert "PM04 (extended)" in parsed_info["wire_protocols"]
+            assert cli.main(["config", "set", "host", "192.168.1.99", "--config", cfg_path]) == 0
+            assert cli.main(["config", "set", "rate", "balanced", "--config", cfg_path]) == 0
+            assert cli.main(["config", "set", "fmt", "pcm24", "--config", cfg_path]) == 0
+            assert cli.main(["config", "set", "ch", "stereo", "--config", cfg_path]) == 0
+            assert cli.main(["config", "set", "gain", "3.5", "--config", cfg_path]) == 0
+            assert cli.main(["config", "set", "gain", "-3.0", "--config", cfg_path]) == 0
+            assert cli.main(["config", "set", "gain", "3.5", "--config", cfg_path]) == 0
+            assert cli.main(["config", "get", "sample_rate", "--config", cfg_path]) == 0
 
-        buf2 = io.StringIO()
-        with redirect_stdout(buf2):
-            rc2 = cli.main(["receive"])
-        assert rc2 == 0 and "future" in buf2.getvalue().lower()
+        assert "24000" in buf.getvalue()
+        reloaded = config.ConfigStore(cfg_path).load()
+        assert reloaded["host"] == "192.168.1.99"
+        assert reloaded["sample_rate"] == 24000
+        assert reloaded["format"] == "pcm24"
+        assert reloaded["channels"] == 2
+        assert reloaded["gain_db"] == 3.5
+
+        # Interactive numbered settings menu edit + save
+        menu_inputs = iter(["3", "7", "q"])  # toggle UDP->TCP, Stereo->Mono, Quit
+        menu_logs = []
+        assert settings_menu.run_settings_menu(
+            config.ConfigStore(cfg_path),
+            color=False,
+            input_fn=lambda _p: next(menu_inputs),
+            print_fn=menu_logs.append,
+        ) == 0
+        reloaded2 = config.ConfigStore(cfg_path).load()
+        assert reloaded2["transport"] == "tcp" and reloaded2["channels"] == 1
+
+        # Diagnostics JSON & formatted text output
+        diag_rep = diagnostics.run_diagnostics(config_path=cfg_path, run_mic_probe=False, run_discovery=False)
+        assert any(c.name == "Protocol & DSP" and c.status == "PASS" for c in diag_rep.checks)
+        diag_text = diagnostics.format_diagnostics(diag_rep, color=False)
+        assert "Full Diagnostics" in diag_text and "Protocol & DSP:" in diag_text
+
+        buf_diag = io.StringIO()
+        with redirect_stdout(buf_diag):
+            rc_d = cli.main(["diagnostic", "--config", cfg_path, "--no-mic", "--no-scan", "--json"])
+        parsed_diag = json.loads(buf_diag.getvalue())
+        assert "overall" in parsed_diag and any(c["name"] == "Protocol & DSP" for c in parsed_diag["checks"])
+        assert rc_d in (0, 1)
+
+
+def test_tui_responsive_layouts_and_cli_launcher():
+    snap = streamer.TelemetrySnapshot(
+        state="streaming",
+        status_message="Streaming (UDP)",
+        host="192.168.1.99",
+        port=5001,
+        transport="udp",
+        wire_mode="PM04",
+        sample_rate=48000,
+        format="pcm24",
+        format_label="PCM 24-bit",
+        channels=2,
+        frame_samples=480,
+        frame_bytes=2880,
+        estimated_kbps=2304,
+        actual_kbps=2310.4,
+        gain_db=3.0,
+        gain_mult=1.41,
+        backend_name="pulse",
+        capture_source="sles",
+        capture_rate=48000,
+        packets_sent=1234,
+        bytes_sent=456789,
+        packet_rate_hz=100.0,
+        peak_db=-12.3,
+        peak_hold_db=-8.0,
+        rms_db=-16.4,
+        level=0.24,
+        rms=0.15,
+        clips=1,
+        spectrum=[0.2 * ((i % 4) + 1) for i in range(16)],
+        local_ips=[discovery.NetworkInterfaceInfo("wlan0", "192.168.1.55", 24, "192.168.1.255", "192.168.1", "wifi")],
+        wakelock_active=True,
+        last_event="Connected (UDP) -> 192.168.1.99:5001",
+        events=["12:00:01 Starting UDP stream", "12:00:02 Connected (UDP) -> 192.168.1.99:5001"],
+    )
+
+    # Wide 2-column landscape layout (color ON and OFF) with exact box border alignment
+    for use_col in (False, True):
+        wide = tui.render_dashboard(snap, show_info=True, meter_style="spectrum", width=96, color=use_col)
+        assert "INPUT SIGNAL" in wide and "STREAM & TELEMETRY" in wide and "DEVICE, NETWORK & EVENTS" in wide
+        assert "CLIP x1" in wide and "-8.0" in wide and "-16.4" in wide
+        for ln in wide.splitlines():
+            plain = tui._ANSI_RE.sub("", ln)
+            if plain.startswith("┌─ DEVICE"):
+                assert len(plain) == 96, (len(plain), plain)
+            elif plain.startswith("┌─ INPUT SIGNAL"):
+                assert len(plain) == 96, (len(plain), plain)
+
+    # Narrow 44-col Termux layout
+    narrow = tui.render_dashboard(snap, show_info=True, meter_style="wave", width=44, color=False)
+    assert "STREAMING" in narrow and "wlan0:192.168.1.55" in narrow and "WAVE" in narrow
+    for ln in narrow.splitlines():
+        if ln.startswith(("┌", "│", "└")):
+            assert len(ln) == 44, (len(ln), ln)
+
+    # Direct `./phonemic --help` subprocess check
+    launcher = os.path.join(ROOT, "phonemic")
+    proc = subprocess.run([sys.executable, launcher, "--help"], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0
+    assert "usage: phonemic" in proc.stdout
+    assert "diagnostic" in proc.stdout and "permission" in proc.stdout and "config" in proc.stdout
 
 
 if __name__ == "__main__":

@@ -2,4 +2,5 @@
 
 VERSION = "1.4.2"
 APP_NAME = "PhoneMic Termux CLI"
+CMD_NAME = "phonemic"
 DEFAULT_PORT = 5001

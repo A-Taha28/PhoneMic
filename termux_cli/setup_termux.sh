@@ -6,17 +6,40 @@ PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
 BIN_DIR="$PREFIX_DIR/bin"
 
 echo "==> PhoneMic Termux CLI Setup"
+echo
+echo "Packages PhoneMic uses in Termux:"
+echo "  - python      (Required)    Runs the zero-pip CLI streamer"
+echo "  - pulseaudio  (Recommended) Lowest-latency 10 ms live mic capture (OpenSL ES)"
+echo "  - sox         (Fallback)    Lightweight raw PCM capture pipe"
+echo "  - termux-api  (Optional)    Runtime mic permission prompt, wake-lock & battery info"
+echo
 
 if command -v pkg >/dev/null 2>&1; then
-    echo "==> Installing Termux packages (python, pulseaudio, sox)..."
-    pkg update -y || true
-    pkg install -y python pulseaudio sox || pkg install -y python pulseaudio
-    if ! command -v termux-wake-lock >/dev/null 2>&1; then
-        echo "==> Optional: attempting to install termux-api (requires Termux:API app for wake-lock/battery info)..."
-        pkg install -y termux-api || true
-    fi
+    echo "Do you want to install dependencies now?"
+    echo "  [1] Recommended (python + pulseaudio + sox)"
+    echo "  [2] Full        (python + pulseaudio + sox + termux-api)"
+    echo "  [3] Minimal     (python only)"
+    echo "  [N] Skip package installation"
+    read -r -p "Select [1/2/3/N]: " CHOICE || CHOICE="n"
+    case "${CHOICE,,}" in
+        1|y|yes)
+            pkg update -y || true
+            pkg install -y python pulseaudio sox || pkg install -y python pulseaudio
+            ;;
+        2)
+            pkg update -y || true
+            pkg install -y python pulseaudio sox termux-api || pkg install -y python pulseaudio
+            ;;
+        3)
+            pkg update -y || true
+            pkg install -y python
+            ;;
+        *)
+            echo "==> Skipped pkg install."
+            ;;
+    esac
 else
-    echo "Warning: 'pkg' not found. Ensure python3 and pulseaudio/sox are installed manually."
+    echo "Warning: 'pkg' not found. Install python3 and pulseaudio/sox manually if needed."
 fi
 
 if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; then
@@ -26,17 +49,26 @@ if command -v pulseaudio >/dev/null 2>&1 && command -v pactl >/dev/null 2>&1; th
     fi
 fi
 
-chmod +x "$SCRIPT_DIR/phonemic_termux.py"
+chmod +x "$SCRIPT_DIR/phonemic" "$SCRIPT_DIR/phonemic_termux.py"
 if [ -d "$BIN_DIR" ] && [ -w "$BIN_DIR" ]; then
+    cat > "$BIN_DIR/phonemic" <<EOF
+#!/usr/bin/env sh
+exec python3 "$SCRIPT_DIR/phonemic" "\$@"
+EOF
+    chmod +x "$BIN_DIR/phonemic"
+
     cat > "$BIN_DIR/phonemic-termux" <<EOF
 #!/usr/bin/env sh
-exec python3 "$SCRIPT_DIR/phonemic_termux.py" "\$@"
+exec python3 "$SCRIPT_DIR/phonemic" "\$@"
 EOF
     chmod +x "$BIN_DIR/phonemic-termux"
-    echo "==> Installed command: phonemic-termux"
+    echo "==> Installed command: phonemic (and compatibility alias phonemic-termux)"
 fi
 
 echo
-python3 "$SCRIPT_DIR/phonemic_termux.py" check || true
+python3 "$SCRIPT_DIR/phonemic" diagnostic --no-scan --no-mic || true
 echo
-echo "Done! Try: phonemic-termux --scan"
+echo "Done! Next steps:"
+echo "  phonemic permission   # Check / grant Android Microphone access"
+echo "  phonemic config       # Open easy settings menu"
+echo "  phonemic --scan       # Find your PC receiver & start streaming"

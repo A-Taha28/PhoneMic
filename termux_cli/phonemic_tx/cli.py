@@ -1,15 +1,22 @@
-"""CLI parser and subcommand dispatch for PhoneMic Termux CLI."""
+"""CLI parser and subcommand dispatch for `phonemic` (PhoneMic Termux CLI)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 
-from . import APP_NAME, DEFAULT_PORT, VERSION
-from .audio_backends import format_backend_advice, inspect_environment
-from .config import ConfigStore
+from . import APP_NAME, CMD_NAME, DEFAULT_PORT, VERSION
+from .audio_backends import (
+    format_backend_advice,
+    inspect_environment,
+    run_first_run_setup,
+    run_mic_permission_assistant,
+)
+from .config import ConfigStore, DEFAULT_CONFIG
+from .diagnostics import format_diagnostics, run_diagnostics
 from .discovery import discover_receivers, get_local_interfaces
 from .protocol import (
     SUPPORTED_SAMPLE_RATES,
@@ -17,10 +24,40 @@ from .protocol import (
     parse_target_uri,
     resolve_sample_rate,
 )
+from .settings_menu import render_config_summary, run_settings_menu
 from .streamer import MicStreamer, StreamConfig
 from .tui import run_interactive_tui
 
-SUBCOMMANDS = ("send", "discover", "scan", "devices", "check", "doctor", "info", "receive")
+SUBCOMMANDS = (
+    "send",
+    "config",
+    "settings",
+    "diagnostic",
+    "diag",
+    "diagnostics",
+    "permission",
+    "mic",
+    "setup",
+    "discover",
+    "scan",
+    "devices",
+    "check",
+    "doctor",
+    "info",
+    "receive",
+)
+
+
+def _is_interactive_tty() -> bool:
+    return bool(sys.stdin is not None and sys.stdin.isatty() and sys.stdout is not None and sys.stdout.isatty())
+
+
+def _use_color(flag_no_color: bool = False, cfg: dict | None = None) -> bool:
+    if flag_no_color or os.environ.get("NO_COLOR"):
+        return False
+    if cfg is not None and not cfg.get("color", True):
+        return False
+    return bool(sys.stdout is not None and sys.stdout.isatty())
 
 
 def _build_send_parser(parser: argparse.ArgumentParser):
@@ -40,6 +77,7 @@ def _build_send_parser(parser: argparse.ArgumentParser):
     parser.add_argument("--device", "-d", help="Explicit input device / PulseAudio source name")
     parser.add_argument("--no-reconnect", action="store_true", help="Disable automatic reconnect on network drop")
     parser.add_argument("--no-wakelock", action="store_true", help="Do not acquire termux-wake-lock")
+    parser.add_argument("--no-setup", action="store_true", help="Skip first-startup dependency prompt")
     parser.add_argument("--headless", action="store_true", help="Print periodic status lines instead of interactive ANSI UI")
     parser.add_argument("--json", action="store_true", help="Stream newline-delimited JSON telemetry")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
@@ -50,7 +88,7 @@ def _build_send_parser(parser: argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
-        prog="phonemic-termux",
+        prog=CMD_NAME,
         description=f"{APP_NAME} v{VERSION} - Stream phone mic audio from Termux to PhoneMic PC Receiver.",
     )
     root.add_argument("--version", "-V", action="version", version=f"{APP_NAME} {VERSION}")
@@ -58,6 +96,42 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_send = sub.add_parser("send", help="Stream phone microphone to PC receiver (default)")
     _build_send_parser(p_send)
+
+    p_cfg = sub.add_parser(
+        "config",
+        aliases=["settings"],
+        help="Open interactive settings menu or get/set/show/reset configuration values",
+    )
+    p_cfg.add_argument("action", nargs="?", choices=("menu", "show", "list", "get", "set", "reset"), help="Config action (default: menu)")
+    p_cfg.add_argument("key", nargs="?", help="Setting key (for get/set)")
+    p_cfg.add_argument("value", nargs="?", help="Setting value (for set)")
+    p_cfg.add_argument("--config", help="Override path to config.json")
+    p_cfg.add_argument("--json", action="store_true", help="Output config as JSON")
+    p_cfg.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+
+    p_diag = sub.add_parser(
+        "diagnostic",
+        aliases=["diag", "diagnostics"],
+        help="Run full system, mic permission, audio capture, network, and protocol diagnostics",
+    )
+    p_diag.add_argument("--usb", action="store_true", help="Prioritize USB/tether subnet during receiver scan")
+    p_diag.add_argument("--no-mic", action="store_true", help="Skip live 0.3s microphone capture probe")
+    p_diag.add_argument("--no-scan", action="store_true", help="Skip LAN receiver discovery probe")
+    p_diag.add_argument("--config", help="Override path to config.json")
+    p_diag.add_argument("--json", action="store_true", help="Output full diagnostic report as JSON")
+    p_diag.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+
+    p_perm = sub.add_parser(
+        "permission",
+        aliases=["mic"],
+        help="Interactive microphone permission & Termux:API / non-Termux:API access assistant",
+    )
+    p_perm.add_argument("--backend", "-b", default="auto", choices=("auto", "pulse", "sox", "ffmpeg", "sounddevice"), help="Backend to probe")
+    p_perm.add_argument("--non-interactive", action="store_true", help="Probe mic and print guidance without interactive prompts")
+
+    p_setup = sub.add_parser("setup", help="Run dependency overview & interactive package installation prompt")
+    p_setup.add_argument("--config", help="Override path to config.json")
+    p_setup.add_argument("--non-interactive", action="store_true", help="Inspect dependencies without prompting")
 
     p_disc = sub.add_parser("discover", aliases=["scan"], help="Scan network / USB for PhoneMic PC receivers")
     p_disc.add_argument("--port", "-p", type=int, default=DEFAULT_PORT, help=f"Receiver port (default: {DEFAULT_PORT})")
@@ -88,6 +162,105 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     return ["send", *argv]
 
 
+def _cmd_config(args) -> int:
+    store = ConfigStore(args.config)
+    cfg = store.load()
+    color = _use_color(args.no_color, cfg)
+    action = (args.action or ("show" if args.json else ("menu" if _is_interactive_tty() else "show"))).lower()
+
+    if action == "menu":
+        return run_settings_menu(store, color=color)
+
+    if action in ("show", "list"):
+        if args.json:
+            print(json.dumps({"config_path": store.path, "config": cfg, "keys": list(DEFAULT_CONFIG.keys())}, indent=2))
+            return 0
+        print(render_config_summary(store, color=color))
+        return 0
+
+    if action == "get":
+        if not args.key:
+            print(f"Usage: {CMD_NAME} config get <key>", file=sys.stderr)
+            return 2
+        try:
+            canon = store.resolve_key(args.key)
+            val = store.get_value(canon)
+        except KeyError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({canon: val}))
+        else:
+            print(val)
+        return 0
+
+    if action == "set":
+        if not args.key or args.value is None:
+            print(f"Usage: {CMD_NAME} config set <key> <value>", file=sys.stderr)
+            return 2
+        try:
+            canon, val = store.set_value(args.key, args.value)
+        except (KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({canon: val, "config_path": store.path}))
+        else:
+            print(f"Updated {canon} = {val!r} (saved to {store.path})")
+        return 0
+
+    if action == "reset":
+        store.reset(keep_first_run=True)
+        if args.json:
+            print(json.dumps({"reset": True, "config": store.data}))
+        else:
+            print(f"Configuration reset to defaults ({store.path}).")
+        return 0
+
+    return 2
+
+
+def _cmd_diagnostic(args) -> int:
+    store = ConfigStore(args.config)
+    cfg = store.load()
+    rep = run_diagnostics(
+        config_path=args.config,
+        run_mic_probe=not args.no_mic,
+        run_discovery=not args.no_scan,
+        prefer_usb=bool(args.usb),
+    )
+    if args.json:
+        payload = {
+            "app": rep.app,
+            "version": rep.version,
+            "overall": rep.overall,
+            "checks": [asdict(c) for c in rep.checks],
+            "environment": rep.environment,
+            "interfaces": rep.interfaces,
+            "discovered_receivers": rep.discovered_receivers,
+        }
+        print(json.dumps(payload, indent=2))
+        return 1 if rep.overall == "FAILED" else 0
+    print(format_diagnostics(rep, color=_use_color(args.no_color, cfg)))
+    return 1 if rep.overall == "FAILED" else 0
+
+
+def _cmd_permission(args) -> int:
+    interactive = (not args.non_interactive) and _is_interactive_tty()
+    ok = run_mic_permission_assistant(interactive=interactive, backend=args.backend)
+    return 0 if ok else 1
+
+
+def _cmd_setup(args) -> int:
+    store = ConfigStore(args.config)
+    cfg = store.load()
+    interactive = (not args.non_interactive) and _is_interactive_tty()
+    rep = run_first_run_setup(interactive=interactive)
+    cfg["first_run_done"] = True
+    store.save()
+    return 0 if rep.preferred_backend else 1
+
+
 def _cmd_discover(args) -> int:
     hits = discover_receivers(port=args.port, prefer_usb=args.usb, timeout=args.timeout)
     if args.json:
@@ -100,7 +273,7 @@ def _cmd_discover(args) -> int:
     print(f"Found {len(hits)} PhoneMic receiver(s):")
     for h in hits:
         print(f"  * {h.ip}:{h.port}  (Receiver v{h.version}, {h.rtt_ms:.0f} ms)")
-    print(f"\nConnect with: phonemic-termux send --host {hits[0].ip} --port {hits[0].port}")
+    print(f"\nConnect with: {CMD_NAME} --host {hits[0].ip} --port {hits[0].port}")
     return 0
 
 
@@ -181,6 +354,7 @@ def _cmd_info(args) -> int:
     nics = get_local_interfaces()
     payload = {
         "app": APP_NAME,
+        "command": CMD_NAME,
         "version": VERSION,
         "config_path": store.path,
         "config": cfg,
@@ -195,6 +369,7 @@ def _cmd_info(args) -> int:
             "android_release": rep.android_release,
             "preferred_backend": rep.preferred_backend,
             "has_wakelock": rep.has_wakelock,
+            "has_termux_api_mic": rep.has_termux_api_mic,
             "termux_audio_info": rep.termux_audio_info,
             "termux_battery": rep.termux_battery,
         },
@@ -208,7 +383,7 @@ def _cmd_info(args) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    print(f"{APP_NAME} v{VERSION} - Information")
+    print(f"{APP_NAME} v{VERSION} ({CMD_NAME}) - Information")
     print("=" * 56)
     print(f"Config File     : {store.path}")
     print(f"Saved Target    : {cfg['host'] or '(auto-discover)'}:{cfg['port']} ({cfg['transport'].upper()}, {cfg['connection'].upper()})")
@@ -216,8 +391,9 @@ def _cmd_info(args) -> int:
     print(f"Wire Protocols  : PM01 (48k) | PM02 (24k) | PM03 (16k) | PM04 (extended) | Raw TCP")
     print(f"Supported Rates : {', '.join(str(r) for r in SUPPORTED_SAMPLE_RATES)} Hz")
     print(f"Supported Fmts  : pcm16, pcm8, pcm24, float32 (1 or 2 channels)")
-    print(f"Best Backend    : {rep.preferred_backend or 'None (run `phonemic-termux check`)'}")
+    print(f"Best Backend    : {rep.preferred_backend or f'None (run `{CMD_NAME} check`)'}")
     print(f"Wake-Lock       : {'Available' if rep.has_wakelock else 'Unavailable (install termux-api)'}")
+    print(f"Mic Permission  : Run `{CMD_NAME} permission` or `{CMD_NAME} diagnostic` to verify")
     if rep.device_model or rep.android_release:
         print(f"Android Device  : {rep.device_model or '?'} (Android {rep.android_release or '?'})")
     if rep.termux_audio_info:
@@ -232,8 +408,14 @@ def _cmd_info(args) -> int:
 def _cmd_send(args) -> int:
     store = ConfigStore(args.config)
     cfg = store.load()
+    interactive = _is_interactive_tty() and not args.headless and not args.json
 
-    # Check capture readiness early with clear suggestions if missing
+    if not cfg.get("first_run_done", False) and not args.no_setup and interactive:
+        run_first_run_setup(interactive=True)
+        cfg["first_run_done"] = True
+        if not args.no_save:
+            store.save()
+
     env_rep = inspect_environment(auto_start_pulse=True, include_termux_telemetry=True)
     req_backend = (args.backend or cfg["backend"] or "auto").lower()
     if req_backend == "auto" and env_rep.preferred_backend is None:
@@ -273,7 +455,7 @@ def _cmd_send(args) -> int:
         if not hits:
             print(
                 f"Could not auto-detect a PhoneMic receiver on port {port}.\n"
-                "Pass --host <PC_IP> directly, check firewall rules on the PC, or run `phonemic-termux discover`.",
+                f"Pass --host <PC_IP> directly, check firewall rules on the PC, or run `{CMD_NAME} discover`.",
                 file=sys.stderr,
             )
             return 1
@@ -360,6 +542,14 @@ def main(argv: list[str] | None = None) -> int:
     cmd = args.command or "send"
     if cmd == "send":
         return _cmd_send(args)
+    if cmd in ("config", "settings"):
+        return _cmd_config(args)
+    if cmd in ("diagnostic", "diag", "diagnostics"):
+        return _cmd_diagnostic(args)
+    if cmd in ("permission", "mic"):
+        return _cmd_permission(args)
+    if cmd == "setup":
+        return _cmd_setup(args)
     if cmd in ("discover", "scan"):
         return _cmd_discover(args)
     if cmd == "devices":

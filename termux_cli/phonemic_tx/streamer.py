@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+import math
 import socket
 import threading
 import time
@@ -21,6 +23,8 @@ from .protocol import (
     db_to_gain,
     estimated_kbps,
     format_label,
+    frame_payload_bytes,
+    frame_samples,
     normalize_format_name,
     wire_mode_label,
 )
@@ -56,29 +60,39 @@ class TelemetrySnapshot:
     format: str = "pcm16"
     format_label: str = "PCM 16-bit"
     channels: int = 1
+    frame_samples: int = 480
+    frame_bytes: int = 960
     estimated_kbps: int = 768
     gain_db: float = 0.0
     gain_mult: float = 1.0
     muted: bool = False
     remote_muted: bool = False
+    auto_reconnect: bool = True
     backend_name: str = ""
     capture_source: str = ""
+    capture_rate: int = 48000
+    capture_channels: int = 1
     receiver_version: str = ""
     packets_sent: int = 0
     bytes_sent: int = 0
     packet_rate_hz: float = 0.0
+    actual_kbps: float = 0.0
     packets_dropped: int = 0
     reconnects: int = 0
     recoveries: int = 0
+    clips: int = 0
     uptime_sec: float = 0.0
     level: float = 0.0
     rms: float = 0.0
+    rms_db: float = -60.0
     peak_db: float = -60.0
+    peak_hold_db: float = -60.0
     waveform: list[float] = field(default_factory=lambda: [0.0] * 32)
     spectrum: list[float] = field(default_factory=lambda: [0.0] * 16)
     local_ips: list[NetworkInterfaceInfo] = field(default_factory=list)
     wakelock_active: bool = False
     last_event: str = ""
+    events: list[str] = field(default_factory=list)
 
 
 class MicStreamer:
@@ -109,20 +123,35 @@ class MicStreamer:
         self._status_msg = "Ready"
         self._backend_name = ""
         self._capture_source = ""
+        self._capture_rate = self.cfg.sample_rate
+        self._capture_channels = self.cfg.channels
         self._packets_sent = 0
         self._bytes_sent = 0
         self._packet_rate = 0.0
+        self._actual_kbps = 0.0
         self._packets_dropped = 0
         self._reconnects = 0
         self._recoveries = 0
+        self._clips = 0
         self._started_at = 0.0
         self._last_event = ""
+        self._events: deque[str] = deque(maxlen=6)
         self._level = 0.0
         self._rms = 0.0
+        self._rms_db = -60.0
         self._peak_db = -60.0
+        self._peak_hold_db = -60.0
+        self._peak_hold_at = 0.0
         self._waveform = [0.0] * 32
         self._spectrum = [0.0] * 16
         self._local_ips = get_local_interfaces()
+
+    def _record_event_locked(self, text: str):
+        if not text:
+            return
+        self._last_event = text
+        stamp = time.strftime("%H:%M:%S")
+        self._events.append(f"{stamp} {text}")
 
     @property
     def is_running(self) -> bool:
@@ -140,6 +169,7 @@ class MicStreamer:
             self._status_msg = "Opening microphone..."
             self._started_at = time.monotonic()
             self._local_ips = get_local_interfaces()
+            self._record_event_locked(f"Starting {self.cfg.transport.upper()} stream -> {self.cfg.host}:{self.cfg.port}")
         self._thread = threading.Thread(target=self._run_loop, name="PhoneMic-TermuxStream", daemon=True)
         self._thread.start()
 
@@ -154,8 +184,10 @@ class MicStreamer:
             self._state = "stopped"
             self._status_msg = "Stopped"
             self._packet_rate = 0.0
+            self._actual_kbps = 0.0
             self._level = 0.0
             self._rms = 0.0
+            self._rms_db = -60.0
             self._peak_db = -60.0
 
     def _close_active_io(self):
@@ -177,13 +209,14 @@ class MicStreamer:
             self._muted = bool(flag)
             self._remote_muted = bool(flag) if remote else False
             tag = "Muted by PC receiver" if (flag and remote) else ("Muted" if flag else "Live")
-            self._last_event = tag
+            self._record_event_locked(tag)
             if self._state in ("streaming", "muted"):
                 self._state = "muted" if flag else "streaming"
                 self._status_msg = tag
             if flag:
                 self._level = 0.0
                 self._rms = 0.0
+                self._rms_db = -60.0
                 self._peak_db = -60.0
 
     def toggle_mute(self) -> bool:
@@ -197,7 +230,7 @@ class MicStreamer:
         with self._lock:
             self._gain_db = clamped
             self.cfg.gain_db = clamped
-            self._last_event = f"Gain {clamped:+.1f} dB"
+            self._record_event_locked(f"Gain {clamped:+.1f} dB")
         return clamped
 
     def step_gain_db(self, delta: float) -> float:
@@ -212,9 +245,13 @@ class MicStreamer:
             self._packets_dropped = 0
             self._reconnects = 0
             self._recoveries = 0
+            self._clips = 0
             self._packet_rate = 0.0
+            self._actual_kbps = 0.0
+            self._peak_hold_db = -60.0
+            self._peak_hold_at = 0.0
             self._started_at = time.monotonic()
-            self._last_event = "Statistics cleared"
+            self._record_event_locked("Statistics cleared")
 
     def retarget(self, host: str, port: int | None = None, receiver_version: str = ""):
         with self._lock:
@@ -223,7 +260,7 @@ class MicStreamer:
                 self.cfg.port = int(port)
             if receiver_version:
                 self.cfg.receiver_version = receiver_version
-            self._last_event = f"Target switched to {self.cfg.host}:{self.cfg.port}"
+            self._record_event_locked(f"Target switched to {self.cfg.host}:{self.cfg.port}")
         self._retarget_event.set()
         sock = self._active_sock
         if sock is not None:
@@ -234,11 +271,14 @@ class MicStreamer:
 
     def post_event(self, text: str):
         with self._lock:
-            self._last_event = text
+            self._record_event_locked(text)
 
     def snapshot(self) -> TelemetrySnapshot:
         with self._lock:
-            uptime = (time.monotonic() - self._started_at) if self._started_at else 0.0
+            now = time.monotonic()
+            uptime = (now - self._started_at) if self._started_at else 0.0
+            if (now - self._peak_hold_at) > 2.2:
+                self._peak_hold_db = max(self._peak_db, self._peak_hold_db - 1.5)
             return TelemetrySnapshot(
                 state=self._state,
                 status_message=self._status_msg,
@@ -251,29 +291,39 @@ class MicStreamer:
                 format=self.cfg.format,
                 format_label=format_label(self.cfg.format),
                 channels=self.cfg.channels,
+                frame_samples=frame_samples(self.cfg.sample_rate),
+                frame_bytes=frame_payload_bytes(self.cfg.sample_rate, self.cfg.channels, self.cfg.format),
                 estimated_kbps=estimated_kbps(self.cfg.sample_rate, self.cfg.channels, self.cfg.format),
                 gain_db=self._gain_db,
                 gain_mult=db_to_gain(self._gain_db),
                 muted=self._muted,
                 remote_muted=self._remote_muted,
+                auto_reconnect=self.cfg.auto_reconnect,
                 backend_name=self._backend_name,
                 capture_source=self._capture_source,
+                capture_rate=self._capture_rate,
+                capture_channels=self._capture_channels,
                 receiver_version=self.cfg.receiver_version,
                 packets_sent=self._packets_sent,
                 bytes_sent=self._bytes_sent,
                 packet_rate_hz=self._packet_rate,
+                actual_kbps=self._actual_kbps,
                 packets_dropped=self._packets_dropped,
                 reconnects=self._reconnects,
                 recoveries=self._recoveries,
+                clips=self._clips,
                 uptime_sec=uptime,
                 level=self._level,
                 rms=self._rms,
+                rms_db=self._rms_db,
                 peak_db=self._peak_db,
+                peak_hold_db=self._peak_hold_db,
                 waveform=list(self._waveform),
                 spectrum=list(self._spectrum),
                 local_ips=list(self._local_ips),
                 wakelock_active=self._wakelock.active,
                 last_event=self._last_event,
+                events=list(self._events),
             )
 
     def _open_capture(self):
@@ -287,6 +337,8 @@ class MicStreamer:
         with self._lock:
             self._backend_name = cap.backend_name
             self._capture_source = cap.source_label
+            self._capture_rate = cap.rate
+            self._capture_channels = cap.channels
         return cap
 
     def _run_loop(self):
@@ -310,7 +362,7 @@ class MicStreamer:
                         with self._lock:
                             self._state = "error"
                             self._status_msg = err_msg
-                            self._last_event = err_msg
+                            self._record_event_locked(err_msg)
                     break
 
                 if time.monotonic() - attempt_start > 5.0:
@@ -323,7 +375,7 @@ class MicStreamer:
                     self._state = "reconnecting"
                     self._status_msg = f"Reconnecting in {int(backoff)}s (#{attempt})"
                     if err_msg:
-                        self._last_event = err_msg
+                        self._record_event_locked(err_msg)
                 if self._stop_event.wait(backoff):
                     break
                 backoff = min(10.0, backoff * 2.0)
@@ -333,7 +385,7 @@ class MicStreamer:
             with self._lock:
                 self._state = "error"
                 self._status_msg = str(exc)
-                self._last_event = str(exc)
+                self._record_event_locked(str(exc))
         finally:
             if cap is not None:
                 try:
@@ -410,10 +462,12 @@ class MicStreamer:
             with self._lock:
                 self._state = "muted" if self._muted else "streaming"
                 self._status_msg = "Muted" if self._muted else f"Streaming ({self.cfg.transport.upper()})"
+                self._record_event_locked(f"Connected ({self.cfg.transport.upper()}) -> {resolved_ip}:{port}")
 
             silence = build_silence_payload(self.cfg.sample_rate, self.cfg.channels, self.cfg.format)
             seq = 0
             pkts_in_win = 0
+            bytes_in_win = 0
             win_start = time.monotonic()
             last_viz = 0.0
             stall_count = 0
@@ -439,12 +493,15 @@ class MicStreamer:
                         self._packets_sent += 1
                         self._bytes_sent += len(pkt)
                         self._packet_rate = 0.0
+                        self._actual_kbps = 0.0
                         self._level = 0.0
                         self._rms = 0.0
+                        self._rms_db = -60.0
                         self._peak_db = -60.0
                     time.sleep(0.01)
                     win_start = time.monotonic()
                     pkts_in_win = 0
+                    bytes_in_win = 0
                     continue
 
                 raw = cap.read_frame(timeout=1.5)
@@ -454,7 +511,9 @@ class MicStreamer:
                     with self._lock:
                         self._packets_dropped += 1
                         self._recoveries += 1
-                        self._last_event = f"Recovering capture ({err_tail})" if err_tail else "Recovering capture input..."
+                        self._record_event_locked(
+                            f"Recovering capture ({err_tail})" if err_tail else "Recovering capture input..."
+                        )
                     cap.close()
                     cap = None
                     if self._stop_event.wait(0.2):
@@ -499,19 +558,31 @@ class MicStreamer:
                     sock.sendto(pkt, (resolved_ip, port))
 
                 pkts_in_win += 1
+                bytes_in_win += len(pkt)
                 elapsed = now - win_start
+                rms_val = self._processor.last_rms
+                rms_db = max(-60.0, 20.0 * math.log10(rms_val)) if rms_val > 1e-4 else -60.0
+                clipped = level >= 0.995
                 with self._lock:
                     self._packets_sent += 1
                     self._bytes_sent += len(pkt)
                     self._level = level
-                    self._rms = self._processor.last_rms
+                    self._rms = rms_val
+                    self._rms_db = rms_db
                     self._peak_db = peak_db
+                    if peak_db >= self._peak_hold_db:
+                        self._peak_hold_db = peak_db
+                        self._peak_hold_at = now
+                    if clipped:
+                        self._clips += 1
                     if want_viz:
                         self._waveform = wave
                         self._spectrum = spec
                     if elapsed >= 0.5:
                         self._packet_rate = pkts_in_win / elapsed
+                        self._actual_kbps = (bytes_in_win * 8.0) / (elapsed * 1000.0)
                         pkts_in_win = 0
+                        bytes_in_win = 0
                         win_start = now
 
             return True, "", cap
