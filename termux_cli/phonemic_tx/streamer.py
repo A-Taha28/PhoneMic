@@ -9,7 +9,13 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .audio_backends import WakeLockGuard, open_capture_stream
+from .audio_backends import (
+    WakeLockGuard,
+    cycle_audio_source as _cycle_source_id,
+    get_audio_source_profile,
+    normalize_audio_source,
+    open_capture_stream,
+)
 from .discovery import NetworkInterfaceInfo, get_local_interfaces
 from .protocol import (
     CMD_PAUSE,
@@ -40,6 +46,7 @@ class StreamConfig:
     format: str = "pcm16"
     channels: int = 1
     gain_db: float = 0.0
+    audio_source: str = "standard"
     backend: str = "auto"
     input_device: str = ""
     auto_reconnect: bool = True
@@ -69,6 +76,7 @@ class TelemetrySnapshot:
     muted: bool = False
     remote_muted: bool = False
     auto_reconnect: bool = True
+    audio_source: str = "standard"
     backend_name: str = ""
     capture_source: str = ""
     capture_rate: int = 48000
@@ -106,6 +114,7 @@ class MicStreamer:
         self.cfg.transport = "tcp" if str(cfg.transport).lower() == "tcp" else "udp"
         self.cfg.channels = 2 if int(cfg.channels) == 2 else 1
         self.cfg.gain_db = max(-12.0, min(12.0, float(cfg.gain_db)))
+        self.cfg.audio_source = normalize_audio_source(cfg.audio_source)
 
         self._capture_factory = capture_factory
         self._processor = FrameProcessor()
@@ -114,6 +123,7 @@ class MicStreamer:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._retarget_event = threading.Event()
+        self._reopen_capture_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._active_sock = None
         self._active_capture = None
@@ -166,6 +176,7 @@ class MicStreamer:
             return
         self._stop_event.clear()
         self._retarget_event.clear()
+        self._reopen_capture_event.clear()
         self._wakelock.acquire()
         with self._lock:
             self._state = "starting"
@@ -243,6 +254,29 @@ class MicStreamer:
             cur = self._gain_db
         return self.set_gain_db(cur + delta)
 
+    def set_audio_source(self, source: str) -> str:
+        normalized = normalize_audio_source(source)
+        prof = get_audio_source_profile(normalized)
+        with self._lock:
+            changed = normalized != self.cfg.audio_source
+            self.cfg.audio_source = normalized
+            if changed:
+                self._record_event_locked(f"Audio source -> {prof.label} ({prof.code})")
+        if changed:
+            self._reopen_capture_event.set()
+            cap = self._active_capture
+            if cap is not None:
+                try:
+                    cap.close()
+                except Exception:
+                    pass
+        return normalized
+
+    def cycle_audio_source(self) -> str:
+        with self._lock:
+            nxt = _cycle_source_id(self.cfg.audio_source)
+        return self.set_audio_source(nxt)
+
     def reset_stats(self):
         with self._lock:
             self._packets_sent = 0
@@ -305,6 +339,7 @@ class MicStreamer:
                 muted=self._muted,
                 remote_muted=self._remote_muted,
                 auto_reconnect=self.cfg.auto_reconnect,
+                audio_source=self.cfg.audio_source,
                 backend_name=self._backend_name,
                 capture_source=self._capture_source,
                 capture_rate=self._capture_rate,
@@ -334,11 +369,14 @@ class MicStreamer:
             )
 
     def _open_capture(self):
+        with self._lock:
+            req_source = self.cfg.audio_source
         cap = self._capture_factory(
             backend=self.cfg.backend,
             rate=self.cfg.sample_rate,
             channels=self.cfg.channels,
             device=self.cfg.input_device,
+            audio_source=req_source,
         )
         self._active_capture = cap
         with self._lock:
@@ -482,6 +520,17 @@ class MicStreamer:
             stall_count = 0
 
             while not self._stop_event.is_set() and not self._retarget_event.is_set():
+                if self._reopen_capture_event.is_set():
+                    self._reopen_capture_event.clear()
+                    if cap is not None:
+                        try:
+                            cap.close()
+                        except Exception:
+                            pass
+                    cap = self._open_capture()
+                    stall_count = 0
+                    continue
+
                 with self._lock:
                     muted = self._muted
                     gain_db = self._gain_db
@@ -538,6 +587,15 @@ class MicStreamer:
 
                 raw = cap.read_frame(timeout=1.5)
                 if not raw:
+                    if self._reopen_capture_event.is_set():
+                        self._reopen_capture_event.clear()
+                        try:
+                            cap.close()
+                        except Exception:
+                            pass
+                        cap = self._open_capture()
+                        stall_count = 0
+                        continue
                     stall_count += 1
                     err_tail = cap.stderr_tail()
                     with self._lock:

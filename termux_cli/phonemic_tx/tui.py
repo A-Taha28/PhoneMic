@@ -12,7 +12,7 @@ import threading
 import time
 
 from . import APP_NAME, VERSION
-from .audio_backends import run_mic_permission_assistant
+from .audio_backends import get_audio_source_profile, run_mic_permission_assistant
 from .discovery import discover_receivers
 from .settings_menu import run_settings_menu
 from .streamer import MicStreamer, TelemetrySnapshot
@@ -209,8 +209,9 @@ def _build_meter_lines(snap: TelemetrySnapshot, meter_style: str, inner_w: int, 
     clip_badge = _c(color, BOLD + BRIGHT_RED, f"CLIP x{snap.clips}") if snap.clips > 0 else _c(color, GREEN, "NO CLIP")
     gain_col = BRIGHT_CYAN if snap.gain_db > 0 else (YELLOW if snap.gain_db < 0 else WHITE)
     crest = max(0.0, snap.peak_db - snap.rms_db)
+    src_prof = get_audio_source_profile(snap.audio_source)
     if snap.muted:
-        sig_line = f"{_c(color, GRAY, 'Gate  ')} {_c(color, BOLD + YELLOW, 'PAUSED')} · 0 audio pkts ({snap.packets_suppressed:,} skipped)"
+        sig_line = f"{_c(color, GRAY, 'Gate  ')} {_c(color, BOLD + YELLOW, 'PAUSED')} · Silenced (0 audio pkts)"
     else:
         sig_state = (
             _c(color, BRIGHT_RED, "HOT")
@@ -233,6 +234,7 @@ def _build_meter_lines(snap: TelemetrySnapshot, meter_style: str, inner_w: int, 
             f"Headroom {clip_badge}"
         ),
         sig_line,
+        f"Source {_c(color, BRIGHT_CYAN, src_prof.label)} {_c(color, GRAY, f'({src_prof.code})')}",
     ]
 
     if meter_style == "spectrum":
@@ -254,7 +256,7 @@ def _build_stream_lines(snap: TelemetrySnapshot, color: bool) -> list[str]:
     total_attempted = max(1, snap.packets_sent + snap.packets_dropped)
     loss_pct = (snap.packets_dropped * 100.0) / total_attempted
     if snap.muted:
-        tx_line = f"{_c(color, GRAY, 'TX Mode ')} {_c(color, YELLOW, 'Keepalive 0.8s')} · {snap.packets_suppressed:,} pkts saved"
+        tx_line = f"{_c(color, GRAY, 'TX Mode ')} {_c(color, YELLOW, 'Keepalive 0.8s')} · Muted"
     else:
         tx_line = f"{_c(color, GRAY, 'TX Mode ')} {_c(color, BRIGHT_GREEN, 'Live 10 ms/pkt')} · Loss {loss_pct:.2f}%"
 
@@ -371,6 +373,7 @@ def render_dashboard(
         f"{_c(color, BOLD + BRIGHT_CYAN, '[M]')} Mute",
         f"{_c(color, BOLD + BRIGHT_CYAN, '[+/-]')} Gain",
         f"{_c(color, BOLD + BRIGHT_CYAN, '[0]')} 0dB",
+        f"{_c(color, BOLD + BRIGHT_CYAN, '[A]')} Source",
         f"{_c(color, BOLD + BRIGHT_CYAN, '[I]')} Info",
         f"{_c(color, BOLD + BRIGHT_CYAN, '[V]')} Meter",
         f"{_c(color, BOLD + BRIGHT_CYAN, '[F]')} Find PC",
@@ -403,6 +406,7 @@ def snapshot_to_dict(snap: TelemetrySnapshot) -> dict:
         "gain_db": snap.gain_db,
         "muted": snap.muted,
         "remote_muted": snap.remote_muted,
+        "audio_source": snap.audio_source,
         "backend": snap.backend_name,
         "capture_source": snap.capture_source,
         "capture_rate": snap.capture_rate,
@@ -598,6 +602,11 @@ def run_interactive_tui(
                     if cfg_store is not None and save_on_change:
                         cfg_store.data["gain_db"] = g
                         cfg_store.save()
+                elif low == "a":
+                    src_id = streamer.cycle_audio_source()
+                    if cfg_store is not None and save_on_change:
+                        cfg_store.data["audio_source"] = src_id
+                        cfg_store.save()
                 elif low in ("i", "h"):
                     show_info = not show_info
                     if cfg_store is not None and save_on_change:
@@ -621,6 +630,9 @@ def run_interactive_tui(
                     meter_style = str(cfg_store.data.get("meter_style", meter_style))
                     use_color = bool(cfg_store.data.get("color", use_color) and not os.environ.get("NO_COLOR"))
                     streamer.set_gain_db(cfg_store.data.get("gain_db", streamer.cfg.gain_db))
+                    menu_src = str(cfg_store.data.get("audio_source", streamer.cfg.audio_source))
+                    if menu_src != streamer.cfg.audio_source:
+                        streamer.set_audio_source(menu_src)
                     if cfg_store.data.get("host") and (
                         cfg_store.data["host"] != streamer.cfg.host or int(cfg_store.data["port"]) != streamer.cfg.port
                     ):

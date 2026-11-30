@@ -114,7 +114,11 @@ def run_diagnostics(
                 )
             )
         else:
-            probe = probe_mic_capture(backend=cfg.get("backend", "auto"), device=cfg.get("input_device", ""))
+            probe = probe_mic_capture(
+                backend=cfg.get("backend", "auto"),
+                device=cfg.get("input_device", ""),
+                audio_source=cfg.get("audio_source", "standard"),
+            )
             if probe.ok:
                 checks.append(
                     DiagnosticCheck(

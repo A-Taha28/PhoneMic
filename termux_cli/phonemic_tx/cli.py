@@ -10,8 +10,11 @@ from dataclasses import asdict
 
 from . import APP_NAME, CMD_NAME, DEFAULT_PORT, VERSION
 from .audio_backends import (
+    AUDIO_SOURCES,
     format_backend_advice,
+    get_audio_source_profile,
     inspect_environment,
+    normalize_audio_source,
     run_first_run_setup,
     run_mic_permission_assistant,
 )
@@ -73,6 +76,12 @@ def _build_send_parser(parser: argparse.ArgumentParser):
     parser.add_argument("--format", "-f", dest="fmt", help="Sample format: pcm16, pcm8, pcm24, float32")
     parser.add_argument("--channels", "-c", type=int, choices=(1, 2), help="Channels: 1 (mono) or 2 (stereo)")
     parser.add_argument("--gain-db", "-g", type=float, help="Software preamp gain in dB (-12.0 to +12.0)")
+    parser.add_argument(
+        "--source",
+        "--audio-source",
+        dest="audio_source",
+        help="Audio source mode: standard (mic), unprocessed (raw), voice_recognition, voice_communication, camcorder",
+    )
     parser.add_argument("--backend", "-b", choices=("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice"), help="Audio capture backend")
     parser.add_argument("--device", "-d", help="Explicit input device / PulseAudio source name")
     parser.add_argument("--no-reconnect", action="store_true", help="Disable automatic reconnect on network drop")
@@ -127,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Interactive microphone permission & Termux:API / non-Termux:API access assistant",
     )
     p_perm.add_argument("--backend", "-b", default="auto", choices=("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice"), help="Backend to probe")
+    p_perm.add_argument("--source", "--audio-source", dest="audio_source", default="standard", help="Audio source mode to probe")
     p_perm.add_argument("--non-interactive", action="store_true", help="Probe mic and print guidance without interactive prompts")
 
     p_setup = sub.add_parser("setup", help="Run dependency overview & interactive package installation prompt")
@@ -247,7 +257,12 @@ def _cmd_diagnostic(args) -> int:
 
 def _cmd_permission(args) -> int:
     interactive = (not args.non_interactive) and _is_interactive_tty()
-    ok = run_mic_permission_assistant(interactive=interactive, backend=args.backend)
+    try:
+        src = normalize_audio_source(args.audio_source)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    ok = run_mic_permission_assistant(interactive=interactive, backend=args.backend, audio_source=src)
     return 0 if ok else 1
 
 
@@ -360,6 +375,7 @@ def _cmd_info(args) -> int:
         "config": cfg,
         "supported_sample_rates": list(SUPPORTED_SAMPLE_RATES),
         "supported_formats": ["pcm16", "pcm8", "pcm24", "float32"],
+        "supported_audio_sources": [{"id": s.id, "code": s.code, "label": s.label} for s in AUDIO_SOURCES],
         "wire_protocols": ["PM01 (48k)", "PM02 (24k)", "PM03 (16k)", "PM04 (extended)", "RAW TCP"],
         "environment": {
             "is_termux": rep.is_termux,
@@ -383,14 +399,17 @@ def _cmd_info(args) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
+    src_prof = get_audio_source_profile(cfg.get("audio_source", "standard"))
     print(f"{APP_NAME} v{VERSION} ({CMD_NAME}) - Information")
     print("=" * 56)
     print(f"Config File     : {store.path}")
     print(f"Saved Target    : {cfg['host'] or '(auto-discover)'}:{cfg['port']} ({cfg['transport'].upper()}, {cfg['connection'].upper()})")
     print(f"Audio Profile   : {cfg['sample_rate']} Hz, {cfg['format']}, {cfg['channels']} ch, gain {cfg['gain_db']:+.1f} dB")
+    print(f"Audio Source    : {src_prof.label} ({src_prof.code})")
     print(f"Wire Protocols  : PM01 (48k) | PM02 (24k) | PM03 (16k) | PM04 (extended) | Raw TCP")
     print(f"Supported Rates : {', '.join(str(r) for r in SUPPORTED_SAMPLE_RATES)} Hz")
     print(f"Supported Fmts  : pcm16, pcm8, pcm24, float32 (1 or 2 channels)")
+    print(f"Audio Sources   : " + ", ".join(s.id for s in AUDIO_SOURCES))
     print(f"Best Backend    : {rep.preferred_backend or f'None (run `{CMD_NAME} check`)'}")
     print(f"Wake-Lock       : {'Available' if rep.has_wakelock else 'Unavailable (install termux-api)'}")
     print(f"Mic Permission  : Run `{CMD_NAME} permission` or `{CMD_NAME} diagnostic` to verify")
@@ -468,6 +487,7 @@ def _cmd_send(args) -> int:
     try:
         sample_rate = resolve_sample_rate(args.rate or cfg["sample_rate"], args.quality)
         fmt_name = normalize_format_name(args.fmt or cfg["format"])
+        audio_source = normalize_audio_source(args.audio_source if args.audio_source is not None else cfg.get("audio_source", "standard"))
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -490,6 +510,7 @@ def _cmd_send(args) -> int:
                 "format": fmt_name,
                 "channels": channels,
                 "gain_db": gain_db,
+                "audio_source": audio_source,
                 "backend": req_backend,
                 "input_device": input_device,
                 "auto_reconnect": auto_reconnect,
@@ -507,6 +528,7 @@ def _cmd_send(args) -> int:
         format=fmt_name,
         channels=channels,
         gain_db=gain_db,
+        audio_source=audio_source,
         backend=req_backend,
         input_device=input_device,
         auto_reconnect=auto_reconnect,
