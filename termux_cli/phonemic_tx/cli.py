@@ -517,6 +517,10 @@ def _cmd_send(args) -> int:
         "device_model": env_rep.device_model,
         "android_release": env_rep.android_release,
         "battery": env_rep.termux_battery,
+        "is_termux": env_rep.is_termux,
+        "termux_version": env_rep.termux_version,
+        "python_version": env_rep.python_version,
+        "config_path": store.path,
     }
     streamer = MicStreamer(stream_cfg)
     streamer.start()

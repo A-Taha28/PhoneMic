@@ -150,7 +150,7 @@ def _db_ruler(width: int, color: bool) -> str:
 
 
 def _spectrum_strip(bins: list[float], width: int, color: bool) -> str:
-    n_bins = max(16, min(32, width))
+    n_bins = max(16, min(64, width))
     vals = []
     src = bins or [0.0] * 16
     for i in range(n_bins):
@@ -174,7 +174,7 @@ def _spectrum_strip(bins: list[float], width: int, color: bool) -> str:
 
 
 def _wave_strip(wave: list[float], width: int, color: bool) -> str:
-    n = max(12, min(48, width))
+    n = max(12, min(64, width))
     src = wave or [0.0] * 32
     chars = []
     for i in range(n):
@@ -208,6 +208,16 @@ def _build_meter_lines(snap: TelemetrySnapshot, meter_style: str, inner_w: int, 
     peak_col = BRIGHT_RED if snap.peak_db >= -3.0 else (BRIGHT_YELLOW if snap.peak_db >= -12.0 else BRIGHT_GREEN)
     clip_badge = _c(color, BOLD + BRIGHT_RED, f"CLIP x{snap.clips}") if snap.clips > 0 else _c(color, GREEN, "NO CLIP")
     gain_col = BRIGHT_CYAN if snap.gain_db > 0 else (YELLOW if snap.gain_db < 0 else WHITE)
+    crest = max(0.0, snap.peak_db - snap.rms_db)
+    if snap.muted:
+        sig_line = f"{_c(color, GRAY, 'Gate  ')} {_c(color, BOLD + YELLOW, 'PAUSED')} · 0 audio pkts ({snap.packets_suppressed:,} skipped)"
+    else:
+        sig_state = (
+            _c(color, BRIGHT_RED, "HOT")
+            if snap.peak_db >= -3.0
+            else (_c(color, BRIGHT_GREEN, "ACTIVE") if snap.peak_db > -42.0 else _c(color, GRAY, "QUIET"))
+        )
+        sig_line = f"{_c(color, GRAY, 'Signal')} {sig_state} · Crest {crest:4.1f} dB · Hold {snap.peak_hold_db:5.1f} dB"
 
     lines = [
         f"{_c(color, BOLD + WHITE, 'PEAK')}  {bar}",
@@ -222,6 +232,7 @@ def _build_meter_lines(snap: TelemetrySnapshot, meter_style: str, inner_w: int, 
             f"({_c(color, GRAY, f'{snap.gain_mult:.2f}x')})   "
             f"Headroom {clip_badge}"
         ),
+        sig_line,
     ]
 
     if meter_style == "spectrum":
@@ -240,12 +251,19 @@ def _build_stream_lines(snap: TelemetrySnapshot, color: bool) -> list[str]:
     drop_col = BRIGHT_RED if snap.packets_dropped > 0 else BRIGHT_GREEN
     sync_txt = _c(color, YELLOW, "PC Muted") if snap.remote_muted else _c(color, GREEN, "Sync Ready")
     reconn_txt = _c(color, GREEN, "ON") if snap.auto_reconnect else _c(color, GRAY, "OFF")
+    total_attempted = max(1, snap.packets_sent + snap.packets_dropped)
+    loss_pct = (snap.packets_dropped * 100.0) / total_attempted
+    if snap.muted:
+        tx_line = f"{_c(color, GRAY, 'TX Mode ')} {_c(color, YELLOW, 'Keepalive 0.8s')} · {snap.packets_suppressed:,} pkts saved"
+    else:
+        tx_line = f"{_c(color, GRAY, 'TX Mode ')} {_c(color, BRIGHT_GREEN, 'Live 10 ms/pkt')} · Loss {loss_pct:.2f}%"
 
     return [
         f"{_c(color, GRAY, 'Target  ')} {_c(color, BOLD + WHITE, f'{snap.host}:{snap.port}')}{_c(color, CYAN, ver_txt)}",
         f"{_c(color, GRAY, 'Format  ')} {_c(color, BRIGHT_CYAN, sr_txt)} · {snap.format_label} · {ch_txt}",
         f"{_c(color, GRAY, 'Frame   ')} {snap.frame_samples} smp (10 ms) · {snap.frame_bytes} B · {snap.estimated_kbps} kbps",
         f"{_c(color, GRAY, 'TX Rate ')} {_c(color, BRIGHT_GREEN, f'{snap.packet_rate_hz:5.1f} pkt/s')} · {_c(color, CYAN, f'{snap.actual_kbps:6.1f} kbps')}",
+        tx_line,
         f"{_c(color, GRAY, 'Totals  ')} {snap.packets_sent:,} pkts · {fmt_bytes(snap.bytes_sent)} · Drops {_c(color, drop_col, str(snap.packets_dropped))}",
         f"{_c(color, GRAY, 'Link    ')} {snap.connection.upper()} · Reconnect {reconn_txt} ({snap.reconnects}) · {sync_txt}",
     ]
@@ -253,13 +271,19 @@ def _build_stream_lines(snap: TelemetrySnapshot, color: bool) -> list[str]:
 
 def _build_info_lines(snap: TelemetrySnapshot, extra_info: dict | None, color: bool) -> list[str]:
     if snap.local_ips:
-        iface_str = ", ".join(f"{nic.name}:{nic.ip}" for nic in snap.local_ips[:3])
+        iface_str = ", ".join(f"{nic.name}:{nic.ip}" for nic in snap.local_ips[:4])
     else:
         iface_str = "unavailable"
     wl = _c(color, BRIGHT_GREEN, "Active") if snap.wakelock_active else _c(color, GRAY, "Off")
+    rate_path = (
+        f"Direct {snap.capture_rate} Hz"
+        if snap.capture_rate == snap.sample_rate
+        else f"Resample {snap.capture_rate} -> {snap.sample_rate} Hz"
+    )
+    pair_uri = f"phonemic://{snap.host}:{snap.port}?t={snap.transport.upper()}"
     lines = [
-        f"{_c(color, GRAY, 'Capture ')} {_c(color, BRIGHT_CYAN, snap.backend_name or 'probing')} ({snap.capture_source or '-'}) @ {snap.capture_rate}Hz",
-        f"{_c(color, GRAY, 'Local IP')} {iface_str}",
+        f"{_c(color, GRAY, 'Capture ')} {_c(color, BRIGHT_CYAN, snap.backend_name or 'probing')} ({snap.capture_source or '-'}) · {rate_path}",
+        f"{_c(color, GRAY, 'Local IP')} {iface_str} · URI {_c(color, DIM, pair_uri)}",
         f"{_c(color, GRAY, 'Guard   ')} WakeLock {wl} · Recoveries {snap.recoveries} · Status: {snap.status_message}",
     ]
     if extra_info:
@@ -270,12 +294,20 @@ def _build_info_lines(snap: TelemetrySnapshot, extra_info: dict | None, color: b
             hw_parts.append(f"Android {extra_info['android_release']}")
         bat = extra_info.get("battery")
         if isinstance(bat, dict) and "percentage" in bat:
-            hw_parts.append(f"Bat {bat['percentage']}%")
+            bat_st = str(bat.get("status", "")).lower()
+            hw_parts.append(f"Bat {bat['percentage']}%" + (f" ({bat_st})" if bat_st else ""))
+        if extra_info.get("is_termux"):
+            tv = str(extra_info.get("termux_version") or "").strip()
+            hw_parts.append(f"Termux {tv}".strip())
+        if extra_info.get("python_version"):
+            hw_parts.append(f"Py {extra_info['python_version']}")
         if hw_parts:
             lines.append(f"{_c(color, GRAY, 'Device  ')} {' · '.join(hw_parts)}")
+        if extra_info.get("config_path"):
+            lines.append(f"{_c(color, GRAY, 'Config  ')} {_c(color, DIM, str(extra_info['config_path']))}")
     if snap.events:
         lines.append(f"{_c(color, GRAY, 'Events  ')} {_c(color, DIM, snap.events[-1])}")
-        for ev in reversed(snap.events[:-1][-2:]):
+        for ev in reversed(snap.events[:-1][-3:]):
             lines.append(f"         {_c(color, GRAY, ev)}")
     return lines
 
@@ -290,8 +322,8 @@ def render_dashboard(
     extra_info: dict | None = None,
 ) -> str:
     """Render a color-coded, space-efficient Termux dashboard adapting cleanly to terminal width."""
-    term_sz = shutil.get_terminal_size((72, 24))
-    cols = max(42, min(116, int(width or term_sz.columns)))
+    term_sz = shutil.get_terminal_size((80, 28))
+    cols = max(42, min(132, int(width or term_sz.columns)))
     lines: list[str] = []
 
     badge = _state_badge(snap.state, color)
@@ -379,6 +411,7 @@ def snapshot_to_dict(snap: TelemetrySnapshot) -> dict:
         "bytes_sent": snap.bytes_sent,
         "packet_rate_hz": round(snap.packet_rate_hz, 2),
         "packets_dropped": snap.packets_dropped,
+        "packets_suppressed": snap.packets_suppressed,
         "reconnects": snap.reconnects,
         "recoveries": snap.recoveries,
         "clips": snap.clips,

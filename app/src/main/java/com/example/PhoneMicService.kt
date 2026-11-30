@@ -123,6 +123,14 @@ class PhoneMicService : Service() {
 
         private const val CMD_PAUSE = "PMP1"
         private const val CMD_RESUME = "PMR1"
+        internal const val MUTE_KEEPALIVE_INTERVAL_MS = 800L
+
+        internal fun shouldSendMuteKeepalive(
+            wasMuted: Boolean,
+            nowMs: Long,
+            lastKeepaliveMs: Long,
+            intervalMs: Long = MUTE_KEEPALIVE_INTERVAL_MS
+        ): Boolean = !wasMuted || (intervalMs > 0L && (nowMs - lastKeepaliveMs) >= intervalMs)
 
         data class ServiceSnapshot(
             val running: Boolean = false,
@@ -781,6 +789,17 @@ class PhoneMicService : Service() {
 
     private fun isEffectivelyMuted(): Boolean = paused || (pttMode && !pttPressed)
 
+    private fun drainMutedCapture(rec: AudioRecord?, raw44k: ByteArray, scratch: ByteArray) {
+        val target = if (needsResampling44k && raw44k.isNotEmpty()) raw44k else scratch
+        if (rec != null && target.isNotEmpty()) {
+            try {
+                val read = rec.read(target, 0, target.size)
+                if (read > 0) return
+            } catch (_: Exception) {}
+        }
+        sleepPacketMs()
+    }
+
     // ========================================================
     // TCP
     // ========================================================
@@ -855,30 +874,39 @@ class PhoneMicService : Service() {
             var packetsInWindow = 0
             var windowStart = SystemClock.uptimeMillis()
             var consecutiveSilence = 0
+            var wasMuted = false
+            var lastKeepaliveMs = 0L
 
             while (running && !stopRequested && !socket.isClosed && myGeneration == generation) {
                 val activeMuted = isEffectivelyMuted()
                 if (activeMuted) {
                     consecutiveSilence = 0
-                    // Flush stale samples while muted/PTT released by reading or sending silence rhythmically
-                    val writeLen = if (useExtendedPm04) {
-                        AudioProtocol.writePm04Header(
-                            packet, sequence++, streamRate, actualChannels.count, actualFormat.code
-                        )
-                        System.arraycopy(silence, 0, packet, AudioProtocol.PM04_HEADER_SIZE, silence.size)
-                        out.write(packet, 0, packet.size)
-                        packet.size
-                    } else {
-                        out.write(silence, 0, silence.size)
-                        silence.size
+                    // Drain AudioRecord so unmute/PTT has zero stale audio lag, while throttling network packets to 0.8s keepalives
+                    drainMutedCapture(recorder, raw44k, data)
+                    if (socket.isClosed || stopRequested || !running || myGeneration != generation) break
+                    val now = SystemClock.uptimeMillis()
+                    if (shouldSendMuteKeepalive(wasMuted, now, lastKeepaliveMs)) {
+                        val writeLen = if (useExtendedPm04) {
+                            AudioProtocol.writePm04Header(
+                                packet, sequence++, streamRate, actualChannels.count, actualFormat.code
+                            )
+                            System.arraycopy(silence, 0, packet, AudioProtocol.PM04_HEADER_SIZE, silence.size)
+                            out.write(packet, 0, packet.size)
+                            packet.size
+                        } else {
+                            out.write(silence, 0, silence.size)
+                            silence.size
+                        }
+                        totalPacketsSent++
+                        totalBytesSent += writeLen
+                        lastKeepaliveMs = now
                     }
-                    totalPacketsSent++
-                    totalBytesSent += writeLen
+                    wasMuted = true
                     reportAudioLevel(0f, -60f, null)
                     reportTelemetry(totalPacketsSent, totalBytesSent, 0f)
-                    sleepPacketMs()
                     continue
                 }
+                wasMuted = false
 
                 val currentRec = recorder ?: break
                 val read: Int
@@ -1039,6 +1067,8 @@ class PhoneMicService : Service() {
             var packetsInWindow = 0
             var windowStart = SystemClock.uptimeMillis()
             var consecutiveSilence = 0
+            var wasMuted = false
+            var lastKeepaliveMs = 0L
 
             val udpPacket = DatagramPacket(packet, packet.size, address, port)
 
@@ -1046,22 +1076,28 @@ class PhoneMicService : Service() {
                 val activeMuted = isEffectivelyMuted()
                 if (activeMuted) {
                     consecutiveSilence = 0
-                    writeUdpHeader(packet, sequence++, streamRate, legacyTag)
-                    System.arraycopy(silence, 0, packet, headerSize, silence.size)
-                    if (socket.isClosed || stopRequested || !running) break
-                    try {
-                        socket.send(udpPacket)
-                    } catch (se: SocketException) {
-                        if (stopRequested || !running || socket.isClosed || myGeneration != generation) break
-                        throw se
+                    drainMutedCapture(recorder, raw44k, audio)
+                    if (socket.isClosed || stopRequested || !running || myGeneration != generation) break
+                    val now = SystemClock.uptimeMillis()
+                    if (shouldSendMuteKeepalive(wasMuted, now, lastKeepaliveMs)) {
+                        writeUdpHeader(packet, sequence++, streamRate, legacyTag)
+                        System.arraycopy(silence, 0, packet, headerSize, silence.size)
+                        try {
+                            socket.send(udpPacket)
+                        } catch (se: SocketException) {
+                            if (stopRequested || !running || socket.isClosed || myGeneration != generation) break
+                            throw se
+                        }
+                        totalPacketsSent++
+                        totalBytesSent += packet.size
+                        lastKeepaliveMs = now
                     }
-                    totalPacketsSent++
-                    totalBytesSent += packet.size
+                    wasMuted = true
                     reportAudioLevel(0f, -60f, null)
                     reportTelemetry(totalPacketsSent, totalBytesSent, 0f)
-                    sleepPacketMs()
                     continue
                 }
+                wasMuted = false
 
                 val currentRec = recorder ?: break
                 val read: Int

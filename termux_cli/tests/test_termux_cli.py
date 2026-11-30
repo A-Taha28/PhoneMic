@@ -214,9 +214,19 @@ def test_udp_and_tcp_streamer_with_remote_mute_and_gain():
             time.sleep(0.02)
         assert st.snapshot().muted is True and st.snapshot().remote_muted is True
 
+        time.sleep(0.03)
         before_mute_len = len(received)
-        time.sleep(0.06)
-        assert len(received) > before_mute_len
+        time.sleep(0.25)
+        after_short_mute = len(received)
+        # Should NOT stream 100 pkt/s while muted (at most 1 silence flush frame)
+        assert after_short_mute - before_mute_len <= 1, after_short_mute - before_mute_len
+        assert st.snapshot().packets_suppressed >= 5
+        assert received[-1][8:] == b"\x00" * 960
+
+        # Over ~0.85s muted, 1-2 keepalive silence packets arrive to keep PC receiver alive
+        time.sleep(0.85)
+        after_keepalive = len(received)
+        assert 1 <= (after_keepalive - before_mute_len) <= 3, after_keepalive - before_mute_len
         assert received[-1][8:] == b"\x00" * 960
 
         udp_srv.sendto(b"PMR1", client_addr[0])
@@ -585,17 +595,39 @@ def test_tui_responsive_layouts_and_cli_launcher():
         events=["12:00:01 Starting UDP stream", "12:00:02 Connected (UDP) -> 192.168.1.99:5001"],
     )
 
-    # Wide 2-column landscape layout (color ON and OFF) with exact box border alignment
-    for use_col in (False, True):
-        wide = tui.render_dashboard(snap, show_info=True, meter_style="spectrum", width=96, color=use_col)
-        assert "INPUT SIGNAL" in wide and "STREAM & TELEMETRY" in wide and "DEVICE, NETWORK & EVENTS" in wide
-        assert "CLIP x1" in wide and "-8.0" in wide and "-16.4" in wide
-        for ln in wide.splitlines():
-            plain = tui._ANSI_RE.sub("", ln)
-            if plain.startswith("┌─ DEVICE"):
-                assert len(plain) == 96, (len(plain), plain)
-            elif plain.startswith("┌─ INPUT SIGNAL"):
-                assert len(plain) == 96, (len(plain), plain)
+    extra = {
+        "device_model": "Pixel 8",
+        "android_release": "14",
+        "battery": {"percentage": 82, "status": "DISCHARGING"},
+        "is_termux": True,
+        "termux_version": "0.118.1",
+        "python_version": "3.11.2",
+        "config_path": "/data/data/com.termux/files/home/.config/phonemic-termux/config.json",
+    }
+
+    # Wide 2-column landscape layout (96 & 128 cols, color ON and OFF) with exact box border alignment
+    for w_cols in (96, 128):
+        for use_col in (False, True):
+            wide = tui.render_dashboard(snap, show_info=True, meter_style="spectrum", width=w_cols, color=use_col, extra_info=extra)
+            assert "INPUT SIGNAL" in wide and "STREAM & TELEMETRY" in wide and "DEVICE, NETWORK & EVENTS" in wide
+            assert "CLIP x1" in wide and "-8.0" in wide and "-16.4" in wide
+            assert "Live 10 ms/pkt" in wide and "Direct 48000 Hz" in wide and "Pixel 8" in wide
+            for ln in wide.splitlines():
+                plain = tui._ANSI_RE.sub("", ln)
+                if plain.startswith(("┌─ DEVICE", "┌─ INPUT SIGNAL")):
+                    assert len(plain) == w_cols, (w_cols, len(plain), plain)
+
+    # Muted state dashboard check
+    muted_snap = streamer.TelemetrySnapshot(
+        state="muted",
+        status_message="Muted",
+        host="192.168.1.99",
+        port=5001,
+        muted=True,
+        packets_suppressed=240,
+    )
+    muted_out = tui.render_dashboard(muted_snap, show_info=True, meter_style="spectrum", width=96, color=False)
+    assert "PAUSED" in muted_out and "Keepalive 0.8s" in muted_out and "240" in muted_out
 
     # Narrow 44-col Termux layout
     narrow = tui.render_dashboard(snap, show_info=True, meter_style="wave", width=44, color=False)

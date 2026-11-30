@@ -45,6 +45,7 @@ class StreamConfig:
     auto_reconnect: bool = True
     wakelock: bool = True
     receiver_version: str = ""
+    mute_keepalive_sec: float = 0.8
 
 
 @dataclass
@@ -78,6 +79,7 @@ class TelemetrySnapshot:
     packet_rate_hz: float = 0.0
     actual_kbps: float = 0.0
     packets_dropped: int = 0
+    packets_suppressed: int = 0
     reconnects: int = 0
     recoveries: int = 0
     clips: int = 0
@@ -130,6 +132,7 @@ class MicStreamer:
         self._packet_rate = 0.0
         self._actual_kbps = 0.0
         self._packets_dropped = 0
+        self._packets_suppressed = 0
         self._reconnects = 0
         self._recoveries = 0
         self._clips = 0
@@ -218,6 +221,8 @@ class MicStreamer:
                 self._rms = 0.0
                 self._rms_db = -60.0
                 self._peak_db = -60.0
+                self._waveform = [0.0] * 32
+                self._spectrum = [0.0] * 16
 
     def toggle_mute(self) -> bool:
         with self._lock:
@@ -243,6 +248,7 @@ class MicStreamer:
             self._packets_sent = 0
             self._bytes_sent = 0
             self._packets_dropped = 0
+            self._packets_suppressed = 0
             self._reconnects = 0
             self._recoveries = 0
             self._clips = 0
@@ -309,6 +315,7 @@ class MicStreamer:
                 packet_rate_hz=self._packet_rate,
                 actual_kbps=self._actual_kbps,
                 packets_dropped=self._packets_dropped,
+                packets_suppressed=self._packets_suppressed,
                 reconnects=self._reconnects,
                 recoveries=self._recoveries,
                 clips=self._clips,
@@ -470,6 +477,8 @@ class MicStreamer:
             bytes_in_win = 0
             win_start = time.monotonic()
             last_viz = 0.0
+            last_keepalive = 0.0
+            was_muted = False
             stall_count = 0
 
             while not self._stop_event.is_set() and not self._retarget_event.is_set():
@@ -479,30 +488,53 @@ class MicStreamer:
                 gain_mult = db_to_gain(gain_db)
 
                 if muted:
-                    pkt = (
-                        build_tcp_chunk(seq, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, silence)
-                        if use_tcp
-                        else build_udp_packet(seq, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, silence)
-                    )
-                    seq = (seq + 1) & 0xFFFFFFFF
-                    if use_tcp:
-                        sock.sendall(pkt)
+                    now = time.monotonic()
+                    drained = cap.read_frame(timeout=0.04)
+                    if not drained:
+                        time.sleep(0.02)
+
+                    keepalive_interval = max(0.0, float(self.cfg.mute_keepalive_sec))
+                    send_keepalive = False
+                    if not was_muted:
+                        # Single silence frame on mute transition so receiver clears buffer cleanly
+                        send_keepalive = True
+                        was_muted = True
+                    elif keepalive_interval > 0.0 and (now - last_keepalive) >= keepalive_interval:
+                        send_keepalive = True
+
+                    if send_keepalive:
+                        pkt = (
+                            build_tcp_chunk(seq, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, silence)
+                            if use_tcp
+                            else build_udp_packet(seq, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, silence)
+                        )
+                        seq = (seq + 1) & 0xFFFFFFFF
+                        if use_tcp:
+                            sock.sendall(pkt)
+                        else:
+                            sock.sendto(pkt, (resolved_ip, port))
+                        last_keepalive = now
+                        with self._lock:
+                            self._packets_sent += 1
+                            self._bytes_sent += len(pkt)
                     else:
-                        sock.sendto(pkt, (resolved_ip, port))
+                        with self._lock:
+                            self._packets_suppressed += 1
+
                     with self._lock:
-                        self._packets_sent += 1
-                        self._bytes_sent += len(pkt)
                         self._packet_rate = 0.0
                         self._actual_kbps = 0.0
                         self._level = 0.0
                         self._rms = 0.0
                         self._rms_db = -60.0
                         self._peak_db = -60.0
-                    time.sleep(0.01)
-                    win_start = time.monotonic()
+                        self._waveform = [0.0] * 32
+                        self._spectrum = [0.0] * 16
+                    win_start = now
                     pkts_in_win = 0
                     bytes_in_win = 0
                     continue
+                was_muted = False
 
                 raw = cap.read_frame(timeout=1.5)
                 if not raw:

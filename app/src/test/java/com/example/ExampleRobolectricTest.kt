@@ -432,4 +432,43 @@ class ExampleRobolectricTest {
     val rootBounds = composeTestRule.onNodeWithTag("nav_rail").fetchSemanticsNode().boundsInRoot
     assertTrue("Expected Settings to remain to the right of Side Rail", settingsBounds.left >= rootBounds.right - 2f)
   }
+
+  @Test
+  fun `phoneMicService throttles muted packets with 800ms keepalive`() {
+    assertEquals(800L, PhoneMicService.MUTE_KEEPALIVE_INTERVAL_MS)
+
+    // First frame upon entering mute immediately sends one silence flush frame
+    assertTrue(
+      PhoneMicService.shouldSendMuteKeepalive(
+        wasMuted = false,
+        nowMs = 1_000L,
+        lastKeepaliveMs = 0L
+      )
+    )
+
+    // Subsequent frames within 800ms are suppressed (dropped/throttled locally)
+    assertFalse(
+      PhoneMicService.shouldSendMuteKeepalive(
+        wasMuted = true,
+        nowMs = 1_010L,
+        lastKeepaliveMs = 1_000L
+      )
+    )
+    assertFalse(
+      PhoneMicService.shouldSendMuteKeepalive(
+        wasMuted = true,
+        nowMs = 1_799L,
+        lastKeepaliveMs = 1_000L
+      )
+    )
+
+    // Once 800ms elapses, a single silence keepalive packet is allowed
+    assertTrue(
+      PhoneMicService.shouldSendMuteKeepalive(
+        wasMuted = true,
+        nowMs = 1_800L,
+        lastKeepaliveMs = 1_000L
+      )
+    )
+  }
 }
