@@ -1,188 +1,222 @@
 > [!NOTE]
-> **🤖 100% Made With AI**  
-> PhoneMic is an experimental open-source project generated and engineered from scratch using Artificial Intelligence (Google AI Studio Build). Every line of code across both the Android application (Kotlin/Jetpack Compose) and the Windows/cross-platform PC audio engines (Python/Tkinter/CFFI) was authored by AI.
+> **100% Written by AI**
+> Every part of **PhoneMic** — the native Android app (Kotlin / Jetpack Compose), the Termux CLI transmitter (`phonemic`), the desktop GUI & CLI receivers (Python / CustomTkinter / NumPy), the real-time DSP pipeline, installers, packaging scripts, tests, and GitHub Actions workflows — was authored entirely by Artificial Intelligence.
 
-# PhoneMic 🎙️
+> [!IMPORTANT]
+> **Tested Receiver Platforms**
+> The PC receiver has **only been tested on Windows 10/11 and Arch Linux** (with PipeWire / `pipewire-pulse`). Other Linux distributions and macOS include general support in code but are **untested**.
 
-**PhoneMic** turns one or more Android phones into ultra-low-latency studio microphones for your PC over **Wi-Fi** or **USB Tethering**.
+# PhoneMic (`v1.4.3`)
 
-Whether you're streaming on Twitch, gaming on Discord, recording a podcast with friends, or making work calls on Zoom/OBS, PhoneMic captures 16-bit linear PCM audio directly from your phone's microphone hardware and streams it to your computer with sub-25 ms latency.
-
----
-
-## 🌟 Key Features
-
-### 📱 Android Application
-* **Multi-Rate Audio Profiles**:
-  * **Studio (48 kHz)**: Uncompressed 16-bit PCM for pristine broadcast quality (~768 kbps).
-  * **Balanced (24 kHz)**: Crisp voice frequency response up to 12 kHz at half bandwidth (~384 kbps).
-  * **Economy (16 kHz)**: Speech-optimized low-bandwidth profile for congested Wi-Fi / mobile hotspots (~256 kbps).
-* **Multiple Phone Mixing**: Connect 2, 3, or more phones to the exact same receiver IP and port simultaneously.
-* **Auto-Discovery & QR Code Pairing**:
-  * Tap **"Auto-Detect Receiver"** to find your PC on the local network automatically using UDP beacons (`PMD0`).
-  * Or scan the receiver's QR code on screen with instant orientation-independent camera scanning.
-* **Low-Latency Architecture**:
-  * Direct non-blocking AudioRecord loop reading in 10 ms chunks (160 to 480 samples).
-  * Android 14/15/16 foreground service with high-priority wake locks and `WIFI_MODE_FULL_LOW_LATENCY`.
-* **Built-in CLI Receiver Sharing**:
-  * Share the lightweight CLI receiver script directly from your phone to any computer via Android Share Sheet (Bluetooth, Quick Share, Nearby Share, Google Drive, or email).
-* **System Overlay & Quick Tile**:
-  * Floating draggable bubble for muting/unmuting your mic while playing mobile games or browsing.
-  * Android Quick Settings tile for 1-tap connection toggle.
-
-### 💻 Windows & Linux Studio Receivers
-
-#### 1. Full GUI Receiver (`windows_receiver/`)
-* **Cross-Platform Desktop App**: Runs natively on **Windows 10/11** and **Linux (Arch Linux / PipeWire / PulseAudio)** with unified Obsidian Studio UI, XDG desktop launcher, autostart, and system tray support.
-* **Real-time Signal Chain**:
-  * Input -> Low/High-Cut Filter -> Noise Suppression -> Noise Gate -> Auto-Gain -> Voice Changer -> 5-Band Parametric EQ -> De-Esser -> Compressor -> Output.
-* **Multi-Device Mixing**:
-  * Mixes multiple connected devices simultaneously.
-  * **Sum & Soft Limiter**: Sums all voices with a hyperbolic tangent (`tanh`) non-linear soft limiter to eliminate digital clipping.
-  * **Auto-Duck Priority**: Detects primary active speaker and ducks other connected phones by 75% (-12 dB).
-* **Virtual Mic Routing**:
-  * **Windows**: Automatically routes audio into **VB-Audio Virtual Cable (WASAPI)** for zero-setup Discord/OBS selection.
-  * **Linux**: Automatically (or manually) creates a **PipeWire / PulseAudio** `PhoneMic_Sink` + `PhoneMic_Virtual_Mic` pair so apps immediately see a real microphone input.
-* **Tray, Sound Cues & Shortcuts**:
-  * System tray controls, isolated sound cues (via `winsound` on Windows or `pw-play`/`paplay`/`aplay` on Linux), in-app shortcuts everywhere, and Windows global push-to-talk/mute hotkeys.
-
-#### 2. Standalone CLI Receiver (`windows_receiver/phonemic_cli.py`)
-* Lightweight, single-file receiver with **zero GUI dependencies** (runs on Windows, macOS, Linux, and Raspberry Pi).
-* Interactive live ANSI dual-channel volume VU meters for each connected phone.
-* **Real-Time Headphone Monitoring**: Press **`M`** to monitor microphone audio through your headphones without lag.
-* **Interactive Terminal Keybindings**:
-  * `[M]` Toggle Headphone Monitoring
-  * `[X]` Cycle Mix Mode (Sum / Auto-Duck)
-  * `[P]` Toggle Mute
-  * `[+]` / `[-]` Master Digital Preamp Gain
-  * `[0]` Reset Gain to 0 dB
-  * `[C]` Reset Packet Statistics
-  * `[H]` Toggle Detailed Telemetry (kbps, jitter buffer ms, drop %)
-  * `[Q]` Clean Exit
+**PhoneMic** turns one or more Android phones into low-latency microphones for your computer over **Wi-Fi** or **USB Tethering**, using either the native **Android app** or the lightweight **Termux CLI (`phonemic`)**.
 
 ---
 
-## 🚀 Quick Start Guide
+## Key Features
 
-### 1. Computer Setup
+### 1. Android Application (`app/`)
+* **Flexible Audio Formats (`PM01–PM03` & `PM04`)**:
+  * **8–48 kHz** sample rates (including **Studio 48 kHz**, **Balanced 24 kHz**, **Economy 16 kHz**, plus 44.1 / 32 / 22.05 / 11.025 / 8 kHz).
+  * **PCM 8-bit, 16-bit, 24-bit (Android 12+), and 32-bit Float** in Mono or Stereo.
+* **Multiple Phone Mixing**: Connect 2 or more phones to the same receiver IP and port simultaneously.
+* **Auto-Discovery & QR Pairing**:
+  * Automatic LAN/USB receiver discovery (`PMD0` -> `PMA1`) or instant QR code camera scan.
+* **Low-Latency Streaming & Mute Throttling**:
+  * 10 ms `AudioRecord` frame capture with Push-to-Talk, live preamp gain, custom audio source routing (`Standard`, `Unprocessed`, `Voice Recognition`, `Voice Communication`, `Camcorder`), and `800 ms` silence keepalive throttling while muted/paused.
+* **System Overlay, Quick Tile & Companion Sharing**:
+  * Draggable mute overlay bubble, Quick Settings tile, OLED/custom Material 3 themes, 4 live visualizers, and built-in Share Sheet export for `phonemic_cli.py`.
 
-#### Option A: Lightweight CLI Receiver (Recommended for any PC/Mac/Linux)
-Requirements: Python 3.8+ and numpy (`pip install numpy sounddevice`)
+### 2. Termux CLI Transmitter (`termux_cli/` — `phonemic`)
+* **Zero `pip` Dependencies**: Pure Python standard-library CLI transmitter built specifically for Android Termux.
+* **Color-Coded Studio TUI**: Responsive 2-column / portrait ANSI dashboard with VU/peak-hold bar, spectrum/waveform strip, packet & bitrate telemetry, and rolling events.
+* **Multiple Capture Backends & Permission Troubleshooter**:
+  * Ranked capture via **PulseAudio (`parec` / `OpenSL_ES_source`)**, **SoX**, **FFmpeg**, **`termux-api` live bridge** (`termux-microphone-record` + `ffmpeg`, capturing 16 kHz mono AMR-WB and upsampling to stream rate when `com.termux` omits `RECORD_AUDIO`), and **PortAudio (`sounddevice`)**.
+  * Built-in `phonemic permission` wizard, `phonemic config` numbered settings menu, `phonemic diagnostic`, and first-run dependency selector.
+* **Mute Throttling & Remote Sync**: Supports bidirectional PC mute sync (`PMP1`/`PMR1`), live gain (`+`/`-`), wake-lock guard, and `800 ms` silence keepalive throttling while muted.
 
-```bash
-# Clone the repository
-git clone https://github.com/your-username/PhoneMic.git
-cd PhoneMic/windows_receiver
+### 3. Desktop Receivers (`windows_receiver/`)
+*(Tested on **Windows 10/11** and **Arch Linux** only)*
 
-# Run the CLI receiver (Default port: 5001)
-python phonemic_cli.py
-
-# Optional: Run with real-time headphone monitoring enabled
-python phonemic_cli.py --monitor
-
-# Optional: Run with Auto-Duck priority mixing for group calls
-python phonemic_cli.py --mix-mode duck
-```
-
-#### Option B: Full Windows GUI Receiver
-1. Navigate to `windows_receiver/`.
-2. Double-click `start_receiver.bat` (or compile with `build_exe.bat` to generate `PhoneMicReceiver.exe`).
-3. If connecting over USB tethering for the first time, click **"Fix Firewall"** (or run `fix_firewall.bat`).
-
-#### Option C: Full Linux GUI Receiver (Arch Linux / PipeWire)
-1. Run the automated setup script (installs Arch prerequisites `python`, `portaudio`, `tk`, `pipewire-pulse`, creates `.venv`, and registers your desktop menu launcher):
-   ```bash
-   cd windows_receiver
-   ./setup_linux.sh
-   ./start_receiver.sh
-   ```
-   Or build & install the Arch package directly:
-   ```bash
-   cd windows_receiver/linux && makepkg -si
-   phonemic-receiver
-   ```
-2. If UFW or `firewalld` is active, click **Configure Firewall** in the app (or allow UDP/TCP port `5001`).
+* **Full Studio GUI Receiver (`PhoneMicReceiver`)**:
+  * Obsidian Studio UI with tray integration, global hotkeys (Windows), XDG desktop launcher (Linux), and per-device telemetry.
+  * **Real-Time DSP Chain**: Input Gain -> Low/High-Cut Filter -> Noise Suppression -> Noise Gate -> Auto-Gain -> Voice Changer -> 5-Band Parametric EQ -> De-Esser -> Compressor -> Output.
+  * **Multi-Device Mixing**: **Sum + Soft Limiter (`tanh`)** or **Auto-Duck Priority** (-12 dB ducking for secondary mics).
+  * **Virtual Mic Routing**: **VB-Audio Virtual Cable (WASAPI)** on Windows, and automatic **`PhoneMic_Sink` / `PhoneMic Virtual Mic`** creation on Arch Linux PipeWire/PulseAudio.
+* **Standalone CLI Receiver (`windows_receiver/phonemic_cli.py`)**:
+  * Terminal receiver with dual-channel VU meters, headphone monitoring (`[M]`), Sum/Auto-Duck switching (`[X]`), mute sync (`[P]`), and gain (`+`/`-`/`0`).
 
 ---
 
-### 2. Connect Your Phone(s)
+## Connecting Your Phone to Your PC
 
-1. Connect your phone to the same Wi-Fi network as your computer (or plug in a USB cable and enable **USB Tethering** in Android Settings for the lowest latency).
-2. Open the **PhoneMic** app on your phone.
-3. Tap **"Auto-Detect Receiver"** (or scan the QR code on the receiver screen).
-4. Tap **"Start Streaming"**.
-5. Your computer will immediately begin receiving audio!
+1. Connect your phone and computer to the same Wi-Fi network (or enable **USB Tethering** in Android Settings / use `adb reverse tcp:5001 tcp:5001` with TCP).
+2. Start **PhoneMic Receiver** (GUI or `phonemic_cli.py`) on your PC.
+3. On your phone:
+   * **Native Android App**: Tap **Auto-Detect Receiver** (or scan the receiver's QR code), then tap **Start Streaming**.
+   * **Termux CLI**: Run `phonemic --scan` (or `phonemic --host <PC_IP>`).
+4. To connect multiple phones at once, point all phones at the same receiver IP and port.
 
-#### Connecting Multiple Phones
-- Open PhoneMic on Phone 2, 3, etc.
-- Enter the **exact same PC IP address and port**.
-- Tap **"Start Streaming"**.
-- Both voices will mix together in real time.
-
----
-
-### 3. Route Audio to Discord, OBS, Zoom, or Browsers
-
-**Windows:**
-1. Download and install the free [VB-Audio Virtual Cable](https://vb-audio.com/Cable/).
-2. In Windows Sound Settings, verify that **CABLE Input** is set to 48000 Hz.
-3. In PhoneMic Receiver, select **CABLE Input** as your Target Device (selected by default).
-4. In Discord, OBS, Zoom, or Steam, set **Input Device (Microphone)** to `CABLE Output (VB-Audio Virtual Cable)`.
-
-**Linux (Arch Linux / PipeWire / PulseAudio):**
-1. Keep **Auto Virtual Mic** enabled (default), or click **Create Virtual Mic** in **Connections / Audio Devices** (or run `phonemic-receiver --create-virtual-mic`).
-2. PhoneMic routes audio to **`PhoneMic_Sink`**, exposing **`PhoneMic Virtual Mic`** to Discord, OBS, Zoom, and browsers.
-3. Optional tools: click **Sound Mixer** (`pavucontrol`) or **Patchbay** (`qpwgraph`) directly inside the receiver to inspect or customize routing.
+### Audio App Routing (Discord, OBS, Zoom, Browsers)
+* **Windows 10/11**: Select **CABLE Input (VB-Audio Virtual Cable)** in PhoneMic Receiver, then choose **`CABLE Output (VB-Audio Virtual Cable)`** as your microphone in Discord/OBS/Zoom.
+* **Arch Linux (PipeWire)**: Keep **Auto Virtual Mic** enabled in PhoneMic Receiver so it creates **`PhoneMic_Sink`** and **`PhoneMic Virtual Mic`**, then pick **`PhoneMic Virtual Mic`** in your apps.
 
 ---
 
-## 📦 Releases & GitHub Actions (Manual Trigger)
+## Releases & GitHub Actions (Manual Trigger)
 
-Releases are triggered **manually on-demand** from GitHub Actions:
+Releases are triggered manually from the **Actions** tab via **"Manual Release (APK, Termux CLI, Windows & Linux)"**:
 
-1. **Android APK**: Compiled with Gradle (`PhoneMic-debug.apk`).
-2. **Windows Receiver ZIP**: Built with PyInstaller (`PhoneMicReceiver-Windows.zip`) containing `PhoneMicReceiver.exe`, `phonemic_cli.py`, `fix_firewall.bat`, and documentation.
-3. **Linux Receiver Tarball**: Built on Ubuntu with PyInstaller (`PhoneMicReceiver-Linux.tar.gz`) containing standalone `PhoneMicReceiver`, `phonemic_cli.py`, `setup_linux.sh`, `start_receiver.sh`, and `linux/PKGBUILD`.
-
-### How to Create a Release:
-1. In your GitHub repository, go to the **Actions** tab.
-2. Select **"Manual Release (APK, Windows & Linux Receiver)"** from the left sidebar.
-3. Click **"Run workflow"**.
-4. (Optional) Enter your desired release tag (e.g. `v1.4.2`) and title.
-5. Click the green **"Run workflow"** button.
-6. GitHub will build the Android APK, Windows ZIP, and Linux tarball and publish them directly to your repository's **Releases** page!
+1. **`PhoneMic-debug.apk`** — Android application.
+2. **`PhoneMic-Termux-CLI.tar.gz`** — Termux CLI (`phonemic`) package & setup script.
+3. **`PhoneMicReceiver-Windows.zip`** — Windows `PhoneMicReceiver.exe`, `phonemic_cli.py`, and `fix_firewall.bat`.
+4. **`PhoneMicReceiver-Linux.tar.gz`** — Linux `PhoneMicReceiver` binary, `phonemic_cli.py`, `setup_linux.sh`, `start_receiver.sh`, and `linux/PKGBUILD`.
 
 ---
 
-## 🛠️ Architecture & Wire Protocol
+## Architecture & Wire Protocol
 
-```
-+-------------------------------------------------------------+
-|                     Android Phone                           |
-|  [AudioRecord] -> PCM Buffer (10ms frames, 8/16/24/32f)     |
-|         |                                                   |
-|  [Network Header] PM01–PM03 (Legacy) / PM04 (Extended)      |
-+-------------------------------------------------------------+
-                              |
-                     UDP / TCP (Port 5001)
-                              |
-+-------------------------------------------------------------+
-|                   PC Receiver Engine                        |
-|  * UDP Beacon Discovery Responder (PMD0 -> PMA1)            |
-|  * Multi-Client Demuxer & Per-Device Jitter Buffers         |
-|  * Dynamic Resamplers (8–48 kHz -> 48 kHz)                  |
-|  * Real-Time Mixer (Tanh Soft Limiter / Auto-Ducking)       |
-|  * Low-Latency WASAPI (Windows) / PipeWire-Pulse (Linux)    |
-+-------------------------------------------------------------+
-                              |
+```text
++---------------------------------------------------------------+
+|                Android App  OR  Termux CLI                    |
+|  AudioRecord / PulseAudio OpenSL ES / Termux:API -> 10ms PCM  |
+|        |                                                      |
+|  Framing: PM01–PM03 (Legacy) / PM04 (Extended Header)         |
++---------------------------------------------------------------+
+                                |
+                       UDP / TCP (Port 5001)
+                                |
++---------------------------------------------------------------+
+|                   PC Receiver Engine                          |
+|  * UDP Beacon Discovery Responder (PMD0 -> PMA1)              |
+|  * Multi-Client Demuxer & Per-Device Jitter Buffers           |
+|  * Dynamic Resamplers (8–48 kHz -> 48 kHz)                    |
+|  * Real-Time Mixer (Tanh Soft Limiter / Auto-Ducking)         |
+|  * WASAPI (Windows 10/11) / PipeWire-Pulse (Arch Linux)       |
++---------------------------------------------------------------+
+                                |
       VB-Audio Virtual Cable (Win) / PhoneMic Virtual Mic (Linux)
 ```
 
-### Packet Format
-- **Legacy (`PM01`–`PM03`)**: 4-byte magic (`PM01` 48 kHz, `PM02` 24 kHz, `PM03` 16 kHz) + 4-byte big-endian `seq` + 16-bit LE mono PCM.
-- **Extended (`PM04`)**: 16-byte big-endian header (`PM04`, `seq`, `sample_rate`, `channels`, `format_code`, `flags`) + PCM payload (8/16/24-bit or 32-bit Float, Mono or Stereo).
+* **Legacy (`PM01`–`PM03`)**: 4-byte magic (`PM01` 48 kHz, `PM02` 24 kHz, `PM03` 16 kHz) + 4-byte big-endian `seq` + 16-bit LE mono PCM.
+* **Extended (`PM04`)**: 16-byte big-endian header (`PM04`, `seq`, `sample_rate`, `channels`, `format_code`, `flags`) + PCM payload (8/16/24-bit integer or 32-bit float, mono or stereo).
 
 ---
 
-## 📄 License
+## Installation Process by Platform
+
+### 1. Android (Native App)
+
+**Option A: Install from GitHub Releases (Recommended)**
+1. Download **`PhoneMic-debug.apk`** from the repository's **Releases** page onto your phone.
+2. Open the APK and allow **Install unknown apps** when prompted.
+3. Launch **PhoneMic** and grant **Microphone** permission (plus Camera if using QR pairing, Overlay if using the floating bubble, and Notifications on Android 13+).
+
+**Option B: Build from Source**
+```bash
+git clone https://github.com/your-username/PhoneMic.git
+cd PhoneMic
+gradle :app:assembleDebug
+# Output APK: app/build/outputs/apk/debug/app-debug.apk
+```
+*(Requires JDK 21 and Android SDK 36.1.)*
+
+---
+
+### 2. Android via Termux (`phonemic` CLI)
+
+**Option A: Install from GitHub Releases**
+```bash
+# Inside Termux:
+curl -LO https://github.com/your-username/PhoneMic/releases/latest/download/PhoneMic-Termux-CLI.tar.gz
+tar -xzf PhoneMic-Termux-CLI.tar.gz
+cd PhoneMic-Termux-CLI
+bash setup_termux.sh
+```
+
+**Option B: Install from Source**
+```bash
+pkg update && pkg install -y git
+git clone https://github.com/your-username/PhoneMic.git
+cd PhoneMic/termux_cli
+bash setup_termux.sh
+```
+
+**After Setup in Termux:**
+1. `setup_termux.sh` shows each optional package (`python`, `pulseaudio`, `sox`, `ffmpeg`, `termux-api`) and lets you choose what to install, then adds the `phonemic` command to `$PREFIX/bin`.
+2. If Termux cannot access your microphone directly, install the **Termux:API** Android app from the **exact same source** as Termux (both F-Droid or both GitHub), install `pkg install termux-api ffmpeg`, allow **Microphone** in Android Settings -> Apps -> Termux:API, and run:
+   ```bash
+   phonemic permission
+   phonemic diagnostic
+   ```
+3. Stream to your PC:
+   ```bash
+   phonemic --scan
+   ```
+
+---
+
+### 3. Windows 10 / Windows 11 *(Tested)*
+
+**Option A: Pre-built Bundle from Releases (Recommended)**
+1. Install **[VB-Audio Virtual Cable](https://vb-audio.com/Cable/)** and reboot if prompted, then verify in Windows Sound Settings that **`CABLE Input`** is set to **48000 Hz**.
+2. Download and extract **`PhoneMicReceiver-Windows.zip`** from **Releases**.
+3. Run **`fix_firewall.bat`** (right-click -> Run as administrator) so Windows allows UDP/TCP port `5001` on Wi-Fi and USB tethering networks.
+4. Launch **`PhoneMicReceiver.exe`** (or run `python phonemic_cli.py` for CLI-only mode).
+
+**Option B: Run or Build from Source**
+```bat
+git clone https://github.com/your-username/PhoneMic.git
+cd PhoneMic\windows_receiver
+start_receiver.bat
+```
+* `start_receiver.bat` checks Python (`3.10+`), installs `requirements.txt` (`numpy`, `sounddevice`, `customtkinter`, `pystray`, `pillow`) automatically, and opens the GUI.
+* To compile a standalone executable yourself, run **`build_exe.bat`** (outputs `dist\PhoneMicReceiver.exe`) or compile `installer\PhoneMicReceiver.iss` with Inno Setup 6.
+
+---
+
+### 4. Arch Linux *(Tested)* & Other Linux Distros *(Untested)*
+
+> **Note:** Tested only on **Arch Linux** with **PipeWire (`pipewire-pulse`)**. Other distributions (Ubuntu, Debian, Fedora, etc.) are **untested**.
+
+**Option A: Pre-built Tarball from Releases**
+```bash
+tar -xzf PhoneMicReceiver-Linux.tar.gz
+cd PhoneMicReceiver-Linux
+./setup_linux.sh
+./start_receiver.sh        # Or launch "PhoneMic Receiver" from your desktop app menu
+```
+*(You can also run the standalone `./PhoneMicReceiver` binary directly once `portaudio` and `pipewire-pulse` are installed.)*
+
+**Option B: Arch Linux Package (`PKGBUILD`) from Source**
+```bash
+git clone https://github.com/your-username/PhoneMic.git
+cd PhoneMic/windows_receiver/linux
+makepkg -si
+phonemic-receiver          # GUI receiver
+# or: phonemic-cli         # Standalone CLI receiver
+```
+*(Or without AUR/makepkg, run `./setup_linux.sh && ./start_receiver.sh` inside `PhoneMic/windows_receiver`.)*
+
+**Firewall Note (Arch / Linux):** If UFW or `firewalld` is active, click **Configure Firewall** inside PhoneMic Receiver or allow UDP/TCP port `5001`:
+```bash
+sudo ufw allow 5001/udp && sudo ufw allow 5001/tcp
+# or with firewalld:
+sudo firewall-cmd --add-port=5001/udp --add-port=5001/tcp --permanent && sudo firewall-cmd --reload
+```
+
+---
+
+### 5. Standalone CLI Receiver Only (`phonemic_cli.py`)
+*(Works on Windows 10/11 and Arch Linux; other Linux/macOS setups are untested.)*
+
+```bash
+pip install numpy sounddevice
+cd PhoneMic/windows_receiver
+python3 phonemic_cli.py
+# Press M to monitor headphones, P to mute/unmute synced phones, X to toggle Sum/Auto-Duck
+```
+
+---
+
+## License
 This project is open-source and available under the MIT License.

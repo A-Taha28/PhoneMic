@@ -1,16 +1,16 @@
-name: Manual Release (APK, Windows & Linux Receiver)
+name: Manual Release (APK, Termux CLI, Windows & Linux)
 
 on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag Name (e.g. v1.4.2)'
+        description: 'Release Tag Name (e.g. v1.4.3)'
         required: true
-        default: 'v1.4.2'
+        default: 'v1.4.3'
       release_title:
         description: 'Release Title'
         required: false
-        default: 'PhoneMic v1.4.2'
+        default: 'PhoneMic v1.4.3'
       is_draft:
         description: 'Create as Draft Release'
         type: boolean
@@ -204,11 +204,60 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 4. Publish Manual GitHub Release
+  # 4. Package & Test Termux CLI Bundle
+  # ---------------------------------------------------------------------------
+  build-termux:
+    name: Package Termux CLI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg for Termux:API decode tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Verify Termux CLI & run test suite
+        run: |
+          python3 -m py_compile termux_cli/phonemic termux_cli/phonemic_tx/*.py termux_cli/tests/test_termux_cli.py
+          python3 termux_cli/phonemic --version
+          python3 termux_cli/tests/test_termux_cli.py
+
+      - name: Package Termux CLI Tarball
+        run: |
+          mkdir -p release_assets staging/PhoneMic-Termux-CLI
+          cp termux_cli/phonemic staging/PhoneMic-Termux-CLI/
+          cp termux_cli/phonemic_termux.py staging/PhoneMic-Termux-CLI/
+          cp termux_cli/setup_termux.sh staging/PhoneMic-Termux-CLI/
+          cp termux_cli/README.md staging/PhoneMic-Termux-CLI/
+          cp -r termux_cli/phonemic_tx staging/PhoneMic-Termux-CLI/
+          find staging/PhoneMic-Termux-CLI -type d -name "__pycache__" -exec rm -rf {} +
+          chmod +x \
+            staging/PhoneMic-Termux-CLI/phonemic \
+            staging/PhoneMic-Termux-CLI/phonemic_termux.py \
+            staging/PhoneMic-Termux-CLI/setup_termux.sh
+          tar -czf release_assets/PhoneMic-Termux-CLI.tar.gz -C staging PhoneMic-Termux-CLI
+
+      - name: Upload Termux CLI Artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: PhoneMic-Termux-CLI
+          path: release_assets/PhoneMic-Termux-CLI.tar.gz
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 5. Publish Manual GitHub Release
   # ---------------------------------------------------------------------------
   publish-release:
-    name: Publish Release (APK + Windows + Linux)
-    needs: [build-android, build-windows, build-linux]
+    name: Publish Release (APK + Termux CLI + Windows + Linux)
+    needs: [build-android, build-termux, build-windows, build-linux]
     runs-on: ubuntu-latest
 
     steps:
@@ -216,6 +265,12 @@ jobs:
         uses: actions/download-artifact@v5
         with:
           name: PhoneMic-debug-apk
+          path: release_files
+
+      - name: Download Termux CLI Bundle
+        uses: actions/download-artifact@v5
+        with:
+          name: PhoneMic-Termux-CLI
           path: release_files
 
       - name: Download Windows Bundle
@@ -239,25 +294,31 @@ jobs:
           prerelease: false
           files: |
             release_files/PhoneMic-debug.apk
+            release_files/PhoneMic-Termux-CLI.tar.gz
             release_files/PhoneMicReceiver-Windows.zip
             release_files/PhoneMicReceiver-Linux.tar.gz
           generate_release_notes: true
           body: |
             ## PhoneMic Release ${{ github.event.inputs.tag_name }}
 
-            Download the pre-compiled binaries below:
+            > **Note:** This entire project was written by AI. The PC receiver has only been tested on **Windows 10/11** and **Arch Linux**.
+
+            Download the bundles for your platform below:
 
             ### 📱 Android Application
-            * **`PhoneMic-debug.apk`**: Install on your Android phone to stream microphone audio over Wi-Fi or USB tethering. Features the redesigned flat Material 3 UI (Pure OLED Black, custom Theme Color & Palette Styles, 4 live visualizers), Push-to-Talk & UDP/TCP quick controls, and both `PM01–PM03` legacy and `PM04` extended audio streaming (8–48 kHz, 8/16/24-bit & Float32 PCM, Mono/Stereo).
+            * **`PhoneMic-debug.apk`**: Install on your Android phone to stream microphone audio over Wi-Fi or USB tethering. Features Material 3 UI (Pure OLED Black, custom Theme Color & Palette Styles, 4 live visualizers), Push-to-Talk & mute packet throttling, UDP/TCP quick controls, and `PM01–PM03` legacy + `PM04` extended audio streaming (8–48 kHz, 8/16/24-bit & Float32 PCM, Mono/Stereo).
 
-            ### 💻 Windows Receiver
+            ### 🐚 Termux CLI (Android Termux)
+            * **`PhoneMic-Termux-CLI.tar.gz`**: Zero-`pip` Python CLI transmitter (`phonemic`) for Termux on Android. Extract and run `bash setup_termux.sh`. Includes color-coded responsive ANSI studio dashboard, `phonemic config` interactive settings menu, `phonemic diagnostic`, `phonemic permission` microphone troubleshooter (`pulse` OpenSL ES + `termux-api` 16 kHz mono AMR-WB bridge), mute packet throttling, and automatic LAN/USB discovery.
+
+            ### 💻 Windows Receiver (Tested on Windows 10/11)
             * **`PhoneMicReceiver-Windows.zip`**: Includes:
               * **`PhoneMicReceiver.exe`**: Full Windows GUI with real-time signal processing (EQ, Noise Gate, Compressor, Voice Changer, Limiter).
               * **`phonemic_cli.py`**: Lightweight standalone CLI receiver with live terminal VU meters, multi-phone mixing, and real-time headphone monitoring (`M` key).
               * **`fix_firewall.bat`**: One-click Windows firewall configuration for USB tethering and Wi-Fi streaming.
 
-            ### 🐧 Linux Receiver (Arch, Ubuntu, Debian, Fedora, etc.)
+            ### 🐧 Linux Receiver (Tested on Arch Linux)
             * **`PhoneMicReceiver-Linux.tar.gz`**: Includes:
-              * **`PhoneMicReceiver`**: Pre-built standalone Linux executable (requires system PortAudio + PipeWire/PulseAudio, e.g. `libportaudio2 pipewire-pulse`).
+              * **`PhoneMicReceiver`**: Pre-built standalone Linux executable (requires system PortAudio + PipeWire/PulseAudio, e.g. `portaudio pipewire-pulse`).
               * **`phonemic_cli.py`**: Lightweight standalone CLI receiver.
-              * **`setup_linux.sh` / `start_receiver.sh` / `linux/PKGBUILD`**: Automated `.venv` + desktop menu setup for Arch Linux (auto-installs packages) and any other Linux distro (`python3-tk` + PortAudio + PipeWire/PulseAudio).
+              * **`setup_linux.sh` / `start_receiver.sh` / `linux/PKGBUILD`**: Automated `.venv` + desktop menu setup for Arch Linux (tested) and other Linux distros (untested).

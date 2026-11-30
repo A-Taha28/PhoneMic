@@ -146,7 +146,7 @@ def test_discovery_pmd0_to_pma1_loopback():
             except OSError:
                 break
             if b"PMD0" in data or b"PM_DISCOVER" in data:
-                srv.sendto(b"PMA1 1.4.2 127.0.0.1", addr)
+                srv.sendto(b"PMA1 1.4.3 127.0.0.1", addr)
 
     t = threading.Thread(target=responder, daemon=True)
     t.start()
@@ -159,7 +159,7 @@ def test_discovery_pmd0_to_pma1_loopback():
             extra_targets=("127.0.0.1",),
         )
         assert hits, "Expected loopback receiver discovery hit"
-        assert hits[0].ip == "127.0.0.1" and hits[0].version == "1.4.2"
+        assert hits[0].ip == "127.0.0.1" and hits[0].version == "1.4.3"
     finally:
         stop.set()
         srv.close()

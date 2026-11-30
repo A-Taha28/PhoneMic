@@ -1,11 +1,21 @@
 > [!NOTE]
 > **🤖 100% Made With AI**  
-> This entire receiver engine, GUI, DSP chain, and CLI tool were authored using Artificial Intelligence.
+> The entire PhoneMic project — including this receiver engine, GUI, DSP chain, CLI tool, Android app, and Termux transmitter — was written completely by Artificial Intelligence.
 
-# PhoneMic Receiver v1.4.2 (Windows & Linux)
+# PhoneMic Receiver v1.4.3 (Windows & Linux)
 
-Turn your Android phone into a low-latency PC microphone over **Wi-Fi** or **USB tethering** on **Windows 10/11** and **Linux (Arch Linux / PipeWire)**.
-The wire protocol is unchanged, so the Android app needs no update, and settings from earlier versions are carried over.
+Turn your Android phone into a low-latency PC microphone over **Wi-Fi** or **USB tethering** on **Windows 10/11** and **Arch Linux (PipeWire)**.
+The wire protocol is unchanged, so settings from earlier versions are carried over.
+
+> [!IMPORTANT]
+> **Tested Platforms Only:** The receiver has only been tested on **Windows 10/11** and **Arch Linux**. Other Linux distributions and macOS are untested.
+
+---
+
+## What's new in 1.4.3
+
+* **Termux CLI Support & Release Packaging (`v1.4.3`)**: Synced version across Android (`v1.4.3`), Termux CLI (`phonemic`), standalone `phonemic_cli.py`, and Windows/Linux `PhoneMicReceiver`.
+* **Mute Keepalive Throttling**: Matching `800 ms` silence keepalive throttling across both the Android app and Termux CLI while muted or waiting in Push-to-Talk.
 
 ---
 

@@ -1,6 +1,6 @@
 """Protocol, audio and application constants (wire protocol is unchanged from v0.8)."""
 
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 APP_NAME = "PhoneMic Receiver"
 
 # --- Network / wire protocol (must match PhoneMicService.kt) -----------------

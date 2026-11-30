@@ -44,7 +44,7 @@ class ExampleRobolectricTest {
   fun `bundled cli receiver matches app version`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val script = context.assets.open("phonemic_cli.py").bufferedReader().use { it.readText() }
-    assertTrue("Expected bundled phonemic_cli.py to declare VERSION = \"1.4.2\"", script.contains("VERSION = \"1.4.2\""))
+    assertTrue("Expected bundled phonemic_cli.py to declare VERSION = \"1.4.3\"", script.contains("VERSION = \"1.4.3\""))
     assertTrue("Expected bundled phonemic_cli.py to support PM04", script.contains("PM04"))
   }
 
@@ -289,7 +289,7 @@ class ExampleRobolectricTest {
     assertTrue(vm.uiState.value.pushToTalkEnabled)
 
     // Scroll to About section to confirm version readout is present
-    composeTestRule.onNodeWithText("v1.4.2 (Build 6)").performScrollTo().assertIsDisplayed()
+    composeTestRule.onNodeWithText("v1.4.3 (Build 7)").performScrollTo().assertIsDisplayed()
 
     // Navigate back to Home and verify updated visualizer canvas renders
     composeTestRule.onNodeWithTag("settings_back_button").performClick()

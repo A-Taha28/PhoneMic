@@ -24,9 +24,9 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun appVersion_is142() {
-    assertEquals("1.4.2", BuildConfig.VERSION_NAME)
-    assertEquals(6, BuildConfig.VERSION_CODE)
+  fun appVersion_is143() {
+    assertEquals("1.4.3", BuildConfig.VERSION_NAME)
+    assertEquals(7, BuildConfig.VERSION_CODE)
   }
 
   @Test
