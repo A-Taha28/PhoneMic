@@ -40,11 +40,13 @@ from phonemic_tx import (  # noqa: E402
 
 
 class _FakeCapture:
-    def __init__(self, rate=48000, channels=1, amplitude=8000, fail_after=None):
-        self.backend_name = "pulse"
+    def __init__(self, rate=48000, channels=1, amplitude=8000, fail_after=None, hw_rate=None, hw_channels=None, backend_name="pulse"):
+        self.backend_name = backend_name
         self.source_label = "fake-sles-mic"
         self.rate = rate
         self.channels = channels
+        self.hw_rate = rate if hw_rate is None else hw_rate
+        self.hw_channels = channels if hw_channels is None else hw_channels
         self.amplitude = amplitude
         self.fail_after = fail_after
         self.reads = 0
@@ -579,6 +581,7 @@ def test_tui_responsive_layouts_and_cli_launcher():
         backend_name="pulse",
         capture_source="sles",
         capture_rate=48000,
+        capture_channels=2,
         packets_sent=1234,
         bytes_sent=456789,
         packet_rate_hz=100.0,
@@ -617,19 +620,23 @@ def test_tui_responsive_layouts_and_cli_launcher():
                 if plain.startswith(("┌─ DEVICE", "┌─ INPUT SIGNAL")):
                     assert len(plain) == w_cols, (w_cols, len(plain), plain)
 
-    # Muted state dashboard check (must NOT show 'pkts saved' / 'skipped')
+    # Muted state dashboard check (must NOT show 'pkts saved' / 'skipped' or source switcher)
     muted_snap = streamer.TelemetrySnapshot(
         state="muted",
         status_message="Muted",
         host="192.168.1.99",
         port=5001,
+        sample_rate=48000,
+        channels=2,
+        capture_rate=16000,
+        capture_channels=1,
         muted=True,
-        audio_source="camcorder",
         packets_suppressed=240,
     )
     muted_out = tui.render_dashboard(muted_snap, show_info=True, meter_style="spectrum", width=96, color=False)
     assert "PAUSED" in muted_out and "Keepalive 0.8s" in muted_out
-    assert "Camcorder Mic" in muted_out and "[A] Source" in muted_out
+    assert "Mic 16000Hz mono -> Stream 48000Hz stereo" in muted_out
+    assert "[A] Source" not in muted_out
     assert "pkts saved" not in muted_out and "skipped" not in muted_out
 
     # Narrow 44-col Termux layout
@@ -647,82 +654,94 @@ def test_tui_responsive_layouts_and_cli_launcher():
     assert "diagnostic" in proc.stdout and "permission" in proc.stdout and "config" in proc.stdout
 
 
-def test_audio_source_switching_config_live_and_termux_api():
-    assert audio_backends.normalize_audio_source("MIC") == "standard"
-    assert audio_backends.normalize_audio_source("raw") == "unprocessed"
-    assert audio_backends.normalize_audio_source("CAMCORDER") == "camcorder"
-    assert audio_backends.normalize_audio_source("6") == "voice_recognition"
-    assert audio_backends.normalize_audio_source("voice-communication") == "voice_communication"
-    assert audio_backends.cycle_audio_source("standard") == "unprocessed"
-    assert audio_backends.cycle_audio_source("camcorder") == "standard"
-
+def test_termux_api_reports_true_hw_capture_rate_and_channels():
+    # Audio source setting was removed cleanly from config & CLI
+    assert "audio_source" not in config.DEFAULT_CONFIG
     with tempfile.TemporaryDirectory() as tmp:
         cfg_path = os.path.join(tmp, "config.json")
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            assert cli.main(["config", "set", "source", "camcorder", "--config", cfg_path]) == 0
-            assert cli.main(["config", "get", "audio_source", "--config", cfg_path]) == 0
-        assert "camcorder" in buf.getvalue()
+        assert cli.main(["config", "set", "source", "camcorder", "--config", cfg_path]) == 2
 
-        # Interactive settings menu [0] -> [2] Unprocessed (Raw)
-        picks = iter(["0", "2", "q"])
-        logs = []
-        assert settings_menu.run_settings_menu(
-            config.ConfigStore(cfg_path),
-            color=False,
-            input_fn=lambda _p: next(picks),
-            print_fn=logs.append,
-        ) == 0
-        assert config.ConfigStore(cfg_path).load()["audio_source"] == "unprocessed"
-
-    # Live streamer hot-swap via cycle_audio_source reopens capture cleanly without disconnect
+    # MicStreamer tracks true hw_rate/hw_channels independently from decoded PCM output rate/channels
     udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp_srv.bind(("127.0.0.1", 0))
     udp_port = udp_srv.getsockname()[1]
-    opened_sources = []
 
-    def fake_factory(**kw):
-        opened_sources.append(kw.get("audio_source", "standard"))
-        return _FakeCapture(kw["rate"], kw["channels"])
-
-    cfg = streamer.StreamConfig(host="127.0.0.1", port=udp_port, transport="udp", audio_source="standard", wakelock=False)
-    st = streamer.MicStreamer(cfg, capture_factory=fake_factory)
+    cfg = streamer.StreamConfig(
+        host="127.0.0.1",
+        port=udp_port,
+        transport="udp",
+        sample_rate=48000,
+        channels=2,
+        wakelock=False,
+    )
+    st = streamer.MicStreamer(
+        cfg,
+        capture_factory=lambda **kw: _FakeCapture(
+            kw["rate"],
+            kw["channels"],
+            hw_rate=16000,
+            hw_channels=1,
+            backend_name="termux-api",
+        ),
+    )
     st.start()
     try:
         deadline = time.monotonic() + 2.0
-        while not opened_sources and time.monotonic() < deadline:
+        while st.snapshot().packets_sent < 1 and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert opened_sources == ["standard"]
-        nxt = st.cycle_audio_source()
-        assert nxt == "unprocessed"
-        deadline = time.monotonic() + 2.0
-        while len(opened_sources) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert opened_sources[-1] == "unprocessed"
-        assert st.snapshot().audio_source == "unprocessed"
-        assert st.snapshot().reconnects == 0
+        snap = st.snapshot()
+        assert snap.capture_rate == 16000
+        assert snap.capture_channels == 1
+        assert snap.sample_rate == 48000
+        assert snap.channels == 2
+        rendered = tui.render_dashboard(snap, show_info=True, width=96, color=False)
+        assert "Mic 16000Hz mono -> Stream 48000Hz stereo" in rendered
+        assert "Direct 48000 Hz" not in rendered
+        as_dict = tui.snapshot_to_dict(snap)
+        assert as_dict["capture_rate"] == 16000 and as_dict["capture_channels"] == 1
+        assert "audio_source" not in as_dict
     finally:
         st.stop()
         udp_srv.close()
 
-    # Termux:API uses `-s 5` for camcorder when `termux-microphone-record -h` advertises `-s`
+    # `phonemic info` clarifies Termux:API 16 kHz mono AMR-WB capture path
+    fake_rep = audio_backends.EnvironmentReport(
+        is_termux=True,
+        platform="linux",
+        python_version="3.11",
+        termux_version="0.118",
+        android_release="14",
+        device_model="Pixel",
+        binaries={},
+        backends=[],
+        preferred_backend="termux-api",
+        has_termux_api_mic=True,
+        has_wakelock=True,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "config.json")
+        buf = io.StringIO()
+        with mock.patch.object(cli, "inspect_environment", return_value=fake_rep), \
+             redirect_stdout(buf):
+            assert cli.main(["info", "--config", cfg_path]) == 0
+        info_out = buf.getvalue()
+        assert "16 kHz mono AMR-WB (upsampled by FFmpeg to stream rate)" in info_out
+        assert "Audio Source" not in info_out
+
+    # Real Termux:API stream reports rate=48000, channels=2 (PCM pipe) while hw_rate=16000, hw_channels=1
     ff_real = shutil.which("ffmpeg")
     if ff_real:
         with tempfile.TemporaryDirectory() as tmp:
-            amr_target = os.path.join(tmp, "cam.amr")
-            seen_cmds = []
+            amr_target = os.path.join(tmp, "live_48k_2ch.amr")
 
             def fake_which(name):
                 if name == "ffmpeg":
                     return ff_real
                 if name == "termux-microphone-record":
-                    return "/usr/bin/termux-microphone-record-with-s"
+                    return "/usr/bin/termux-microphone-record"
                 return None
 
             def fake_quick(cmd, timeout=2.5, clean_android_env=False):  # noqa: ARG001
-                seen_cmds.append(list(cmd))
-                if "-h" in cmd:
-                    return 0, "Usage: termux-microphone-record [-s source] [-e enc]", ""
                 if "-f" in cmd:
                     out_path = cmd[cmd.index("-f") + 1]
                     frame = b"\x44" + (b"\x55" * 60)
@@ -730,20 +749,20 @@ def test_audio_source_switching_config_live_and_termux_api():
                         fh.write(b"#!AMR-WB\n" + frame * 8)
                 return 0, "", ""
 
-            audio_backends._TMR_SOURCE_FLAG_CACHE.clear()
             with mock.patch("shutil.which", side_effect=fake_which), \
                  mock.patch.object(audio_backends, "probe_termux_api_ipc", return_value=(True, "ok")), \
                  mock.patch.object(audio_backends, "_pick_termux_api_temp_path", return_value=amr_target), \
                  mock.patch.object(audio_backends, "_run_quick", side_effect=fake_quick):
-                cap = audio_backends.open_capture_stream(backend="termux-api", rate=48000, channels=1, audio_source="camcorder")
+                cap = audio_backends.open_capture_stream(backend="termux-api", rate=48000, channels=2)
                 try:
                     pcm = cap.read_frame(timeout=2.0)
-                    assert len(pcm) == 960
-                    assert "Camcorder (-s 5)" in cap.source_label
+                    assert len(pcm) == 1920
+                    assert cap.rate == 48000 and cap.channels == 2
+                    assert cap.hw_rate == 16000 and cap.hw_channels == 1
+                    assert "16k mono" in cap.source_label
                 finally:
                     cap.close()
-            rec_cmds = [c for c in seen_cmds if "-f" in c]
-            assert rec_cmds and "-s" in rec_cmds[0] and rec_cmds[0][rec_cmds[0].index("-s") + 1] == "5"
+
 
 
 if __name__ == "__main__":

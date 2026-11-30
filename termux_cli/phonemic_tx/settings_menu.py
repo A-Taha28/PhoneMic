@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .audio_backends import AUDIO_SOURCES, get_audio_source_profile, inspect_environment, run_mic_permission_assistant
+from .audio_backends import inspect_environment, run_mic_permission_assistant
 from .config import ConfigStore
 from .discovery import discover_receivers
 from .protocol import SUPPORTED_SAMPLE_RATES
@@ -15,13 +15,11 @@ def _c(color: bool, code: str, text: str) -> str:
 def render_config_summary(store: ConfigStore, color: bool = True) -> str:
     d = store.data
     gain_str = f"{d['gain_db']:+.1f} dB"
-    src_prof = get_audio_source_profile(d.get("audio_source", "standard"))
     meter_txt = f"meter={d['meter_style']}, info={'ON' if d['show_info'] else 'OFF'}, color={'ON' if d['color'] else 'OFF'}"
     lines = [
         _c(color, "1;36", "PhoneMic Settings & Configuration"),
         _c(color, "90", f"File: {store.path}"),
         _c(color, "90", "─" * 60),
-        f"  [0] Audio Source      : {_c(color, '32', src_prof.label)} ({src_prof.code})",
         f"  [1] Target Host / IP  : {_c(color, '1;37', d['host'] or '(auto-discover)')}",
         f"  [2] Target Port       : {_c(color, '1;37', str(d['port']))}",
         f"  [3] Transport         : {_c(color, '36', d['transport'].upper())}",
@@ -48,7 +46,7 @@ def run_settings_menu(store: ConfigStore, color: bool = True, input_fn=input, pr
         print_fn("")
         print_fn(render_config_summary(store, color=color))
         try:
-            choice = input_fn("Choose setting [0-9, A, W, V, F, P, R, Q]: ").strip().lower()
+            choice = input_fn("Choose setting [1-9, A, W, V, F, P, R, Q]: ").strip().lower()
         except EOFError:
             return 0
 
@@ -57,22 +55,7 @@ def run_settings_menu(store: ConfigStore, color: bool = True, input_fn=input, pr
             print_fn(_c(color, "32", f"Saved configuration to {store.path}"))
             return 0
         try:
-            if choice == "0":
-                cur_id = get_audio_source_profile(store.data.get("audio_source", "standard")).id
-                print_fn("\nSelect Audio Source:")
-                for idx, src in enumerate(AUDIO_SOURCES, start=1):
-                    mark = _c(color, "32", " *") if src.id == cur_id else "  "
-                    print_fn(f"{mark}[{idx}] {src.label:<21} ({src.code}) - {src.desc}")
-                pick = input_fn("Choose [1-5] or source name (blank to cancel): ").strip()
-                if pick:
-                    if pick.isdigit() and 1 <= int(pick) <= len(AUDIO_SOURCES):
-                        chosen_src = AUDIO_SOURCES[int(pick) - 1]
-                        store.set_value("audio_source", chosen_src.id)
-                    else:
-                        _, saved_id = store.set_value("audio_source", pick)
-                        chosen_src = get_audio_source_profile(saved_id)
-                    print_fn(_c(color, "32", f"Audio source set to {chosen_src.label} ({chosen_src.code})."))
-            elif choice == "1":
+            if choice == "1":
                 val = input_fn("Enter PC IP/host (leave blank for auto-discover): ").strip()
                 store.set_value("host", val)
             elif choice == "2":

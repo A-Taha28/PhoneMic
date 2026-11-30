@@ -7,7 +7,6 @@ import json
 import os
 
 from . import DEFAULT_PORT
-from .audio_backends import normalize_audio_source
 from .protocol import normalize_format_name, resolve_sample_rate
 
 DEFAULT_CONFIG = {
@@ -20,7 +19,6 @@ DEFAULT_CONFIG = {
     "format": "pcm16",
     "channels": 1,
     "gain_db": 0.0,
-    "audio_source": "standard",
     "backend": "auto",
     "input_device": "",
     "auto_reconnect": True,
@@ -38,11 +36,6 @@ KEY_ALIASES = {
     "ch": "channels",
     "gain": "gain_db",
     "gain-db": "gain_db",
-    "source": "audio_source",
-    "audio-source": "audio_source",
-    "mic": "audio_source",
-    "mic-mode": "audio_source",
-    "mic_mode": "audio_source",
     "device": "input_device",
     "input-device": "input_device",
     "reconnect": "auto_reconnect",
@@ -138,11 +131,6 @@ class ConfigStore:
         except (TypeError, ValueError):
             self.data["gain_db"] = 0.0
 
-        try:
-            self.data["audio_source"] = normalize_audio_source(self.data.get("audio_source", "standard"))
-        except ValueError:
-            self.data["audio_source"] = "standard"
-
         backend = str(self.data.get("backend") or "auto").strip().lower()
         self.data["backend"] = backend if backend in ("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice") else "auto"
         self.data["input_device"] = str(self.data.get("input_device") or "").strip()
@@ -199,8 +187,6 @@ class ConfigStore:
                 raise ValueError("Channels must be 1 (mono) or 2 (stereo)")
         elif k == "gain_db":
             val = max(-12.0, min(12.0, round(float(raw_value), 1)))
-        elif k == "audio_source":
-            val = normalize_audio_source(str(raw_value))
         elif k == "backend":
             val = str(raw_value).strip().lower()
             if val not in ("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice"):

@@ -114,18 +114,15 @@ def run_diagnostics(
                 )
             )
         else:
-            probe = probe_mic_capture(
-                backend=cfg.get("backend", "auto"),
-                device=cfg.get("input_device", ""),
-                audio_source=cfg.get("audio_source", "standard"),
-            )
+            probe = probe_mic_capture(backend=cfg.get("backend", "auto"), device=cfg.get("input_device", ""))
             if probe.ok:
+                hw_note = " | 16 kHz mono AMR-WB codec upsampled by FFmpeg" if probe.backend == "termux-api" else ""
                 checks.append(
                     DiagnosticCheck(
                         name="Microphone Capture",
                         status="PASS",
                         summary=f"Captured {probe.frames_read} frames via {probe.backend} (peak {probe.peak_db:.1f} dBFS)",
-                        detail=f"Source: {probe.source}",
+                        detail=f"Source: {probe.source}{hw_note}",
                     )
                 )
             elif probe.all_zero and probe.frames_read > 0:

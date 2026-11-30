@@ -7,7 +7,6 @@ import json
 import math
 import os
 import queue
-import re
 import select
 import shutil
 import subprocess
@@ -20,8 +19,6 @@ from dataclasses import dataclass, field
 from .protocol import frame_samples
 
 BACKEND_ORDER = ("pulse", "sox", "ffmpeg", "termux-api", "sounddevice")
-
-_TMR_SOURCE_FLAG_CACHE: dict[str, bool] = {}
 
 DEPENDENCY_CATALOG = (
     {
@@ -46,99 +43,9 @@ DEPENDENCY_CATALOG = (
         "pkg": "termux-api",
         "binaries": ("termux-microphone-record", "termux-wake-lock", "termux-audio-info"),
         "role": "Termux:API Bridge + WakeLock",
-        "why": "Streams mic via Termux:API when Termux APK lacks RECORD_AUDIO, plus wake-lock & telemetry.",
+        "why": "Streams mic via Termux:API (16 kHz mono AMR-WB) when Termux APK lacks RECORD_AUDIO, plus wake-lock & telemetry.",
     },
 )
-
-
-@dataclass(frozen=True)
-class AudioSourceProfile:
-    id: str
-    android_id: int
-    code: str
-    label: str
-    short_label: str
-    desc: str
-    aliases: tuple[str, ...]
-
-
-AUDIO_SOURCES: tuple[AudioSourceProfile, ...] = (
-    AudioSourceProfile(
-        id="standard",
-        android_id=1,
-        code="MIC",
-        label="Standard Mic",
-        short_label="Standard",
-        desc="Balanced hardware microphone input",
-        aliases=("standard", "mic", "default", "std", "1"),
-    ),
-    AudioSourceProfile(
-        id="unprocessed",
-        android_id=9,
-        code="UNPROCESSED",
-        label="Unprocessed (Raw)",
-        short_label="Unprocessed",
-        desc="Bypasses AGC and phone noise filtering when supported",
-        aliases=("unprocessed", "raw", "9"),
-    ),
-    AudioSourceProfile(
-        id="voice_recognition",
-        android_id=6,
-        code="VOICE_RECOGNITION",
-        label="Voice Recognition",
-        short_label="Voice Rec",
-        desc="Tuned for clear near-field speech",
-        aliases=("voice_recognition", "voice-recognition", "voicerec", "vr", "recognition", "speech", "6"),
-    ),
-    AudioSourceProfile(
-        id="voice_communication",
-        android_id=7,
-        code="VOICE_COMMUNICATION",
-        label="Voice Communication",
-        short_label="Voice Comm",
-        desc="Hardware echo cancellation & voice isolation",
-        aliases=("voice_communication", "voice-communication", "voicecomm", "call", "voip", "comm", "7"),
-    ),
-    AudioSourceProfile(
-        id="camcorder",
-        android_id=5,
-        code="CAMCORDER",
-        label="Camcorder Mic",
-        short_label="Camcorder",
-        desc="Wide dynamic range for room & ambient audio",
-        aliases=("camcorder", "cam", "5"),
-    ),
-)
-
-AUDIO_SOURCE_IDS: tuple[str, ...] = tuple(p.id for p in AUDIO_SOURCES)
-
-
-def normalize_audio_source(raw: str | int | None) -> str:
-    """Normalize any audio source name, alias, Android constant, or numeric ID."""
-    if raw is None or str(raw).strip() == "":
-        return "standard"
-    token = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
-    for prof in AUDIO_SOURCES:
-        if token == prof.id or token == prof.code.lower() or token in prof.aliases:
-            return prof.id
-        if token.replace("_", "") in tuple(a.replace("_", "").replace("-", "") for a in prof.aliases):
-            return prof.id
-    valid = ", ".join(AUDIO_SOURCE_IDS)
-    raise ValueError(f"Unknown audio source '{raw}'. Valid sources: {valid}")
-
-
-def get_audio_source_profile(source: str | int | None) -> AudioSourceProfile:
-    try:
-        sid = normalize_audio_source(source)
-    except ValueError:
-        sid = "standard"
-    return next((p for p in AUDIO_SOURCES if p.id == sid), AUDIO_SOURCES[0])
-
-
-def cycle_audio_source(current: str | int | None) -> str:
-    sid = get_audio_source_profile(current).id
-    idx = AUDIO_SOURCE_IDS.index(sid)
-    return AUDIO_SOURCE_IDS[(idx + 1) % len(AUDIO_SOURCE_IDS)]
 
 
 @dataclass(frozen=True)
@@ -537,8 +444,8 @@ def inspect_environment(auto_start_pulse: bool = False, include_termux_telemetry
                 label="Termux:API Bridge",
                 available=True,
                 ready=True,
-                reason="Ready via `termux-microphone-record` + `ffmpeg` (uses Termux:API app mic permission)",
-                devices=(CaptureDevice("termux-api", "amr_wb", "Termux:API Microphone (AMR-WB)", channels=1, default_rate=16000, is_default=True),),
+                reason="Ready via `termux-microphone-record` + `ffmpeg` (16 kHz mono AMR-WB upsampled to target stream rate)",
+                devices=(CaptureDevice("termux-api", "amr_wb", "Termux:API Microphone (AMR-WB 16 kHz mono)", channels=1, default_rate=16000, is_default=True),),
                 install_hint="pkg install termux-api ffmpeg  (plus Termux:API Android app)",
             )
         )
@@ -754,16 +661,11 @@ def _check_android_pkg_visible(package_name: str) -> bool | None:
     return None
 
 
-def probe_mic_capture(
-    backend: str = "auto",
-    device: str = "",
-    duration_sec: float = 0.30,
-    audio_source: str = "standard",
-) -> MicProbeResult:
+def probe_mic_capture(backend: str = "auto", device: str = "", duration_sec: float = 0.30) -> MicProbeResult:
     """Open live capture briefly and verify frames arrive and are not all zeros."""
     cap = None
     try:
-        cap = open_capture_stream(backend=backend, rate=48000, channels=1, device=device, audio_source=audio_source)
+        cap = open_capture_stream(backend=backend, rate=48000, channels=1, device=device)
         target_frames = max(3, int(round(duration_sec / 0.01)))
         frames = 0
         max_abs = 0
@@ -924,7 +826,6 @@ def _try_root_grant_mic(package_name: str = "com.termux") -> tuple[bool, str]:
 def run_mic_permission_assistant(
     interactive: bool = True,
     backend: str = "auto",
-    audio_source: str = "standard",
     input_fn=input,
     print_fn=print,
     color: bool | None = None,
@@ -944,7 +845,7 @@ def run_mic_permission_assistant(
     print_fn(_c("90", "─" * 62))
 
     if rep.preferred_backend is not None:
-        probe = probe_mic_capture(backend=backend, audio_source=audio_source)
+        probe = probe_mic_capture(backend=backend)
         if probe.ok:
             print_fn(f"{_c('32', '[ OK ]')} Live capture works via {probe.backend} ({probe.source}), peak {probe.peak_db:.1f} dBFS.")
             return True
@@ -1061,7 +962,7 @@ def run_mic_permission_assistant(
                 print_fn("  - Or install the native PhoneMic Android APK (`PhoneMic.apk`), which has RECORD_AUDIO built in.")
         elif ans == "5":
             rep = inspect_environment(auto_start_pulse=True, include_termux_telemetry=False)
-            probe = probe_mic_capture(backend=backend, audio_source=audio_source)
+            probe = probe_mic_capture(backend=backend)
             if probe.ok:
                 print_fn(f"\033[32m[PASS]\033[0m Mic capture succeeded! ({probe.backend}, peak {probe.peak_db:.1f} dBFS)")
                 return True
@@ -1102,6 +1003,8 @@ class CaptureStream:
         source_label: str,
         rate: int,
         channels: int,
+        hw_rate: int | None = None,
+        hw_channels: int | None = None,
         proc: subprocess.Popen | None = None,
         sd_stream=None,
         sd_queue: queue.Queue | None = None,
@@ -1112,6 +1015,8 @@ class CaptureStream:
         self.source_label = source_label
         self.rate = int(rate)
         self.channels = 2 if int(channels) == 2 else 1
+        self.hw_rate = int(hw_rate) if hw_rate is not None else self.rate
+        self.hw_channels = (2 if int(hw_channels) == 2 else 1) if hw_channels is not None else self.channels
         self.frame_bytes = frame_samples(self.rate) * self.channels * 2
         self._proc = proc
         self._sd_stream = sd_stream
@@ -1220,44 +1125,17 @@ class CaptureStream:
                         pass
 
 
-def _select_pulse_source(
-    preferred: str,
-    sources: list[CaptureDevice],
-    audio_source: str = "standard",
-) -> str:
+def _select_pulse_source(preferred: str, sources: list[CaptureDevice]) -> str:
     if preferred:
         return preferred
     non_mon = [d.device_id for d in sources if not d.device_id.endswith(".monitor")]
-    if not non_mon:
-        return ""
-    src_id = get_audio_source_profile(audio_source).id
-    if len(non_mon) > 1 and src_id != "standard":
-        hints = {
-            "camcorder": ("camcorder", "cam"),
-            "unprocessed": ("unprocessed", "raw"),
-            "voice_recognition": ("voice", "speech", "mic"),
-            "voice_communication": ("bluez", "sco", "headset", "comm", "voice"),
-        }.get(src_id, ())
-        for cand in non_mon:
-            low = cand.lower()
-            if any(h in low for h in hints):
-                return cand
-    return non_mon[0]
+    if non_mon:
+        return non_mon[0]
+    return ""
 
 
-def _termux_api_supports_source_flag(tmr_bin: str) -> bool:
-    cached = _TMR_SOURCE_FLAG_CACHE.get(tmr_bin)
-    if cached is not None:
-        return cached
-    rc, out, err = _run_quick([tmr_bin, "-h"], timeout=1.5)
-    txt = f"{out}\n{err}"
-    supported = rc in (0, 1) and bool(re.search(r"(?:^|\s|\[)-s(?:\s|,|=|\]|$)", txt, flags=re.MULTILINE))
-    _TMR_SOURCE_FLAG_CACHE[tmr_bin] = supported
-    return supported
-
-
-def _open_termux_api_stream(rate: int, channels: int, audio_source: str = "standard") -> CaptureStream:
-    """Live stream Termux:API AMR-WB mic recording decoded in real time via FFmpeg."""
+def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
+    """Live stream Termux:API AMR-WB (16 kHz mono) mic recording decoded & resampled via FFmpeg."""
     ff_bin = shutil.which("ffmpeg")
     tmr_bin = shutil.which("termux-microphone-record")
     if not tmr_bin or not ff_bin:
@@ -1266,10 +1144,6 @@ def _open_termux_api_stream(rate: int, channels: int, audio_source: str = "stand
     ipc_ok, ipc_msg = probe_termux_api_ipc(timeout=3.0)
     if not ipc_ok:
         raise RuntimeError(ipc_msg)
-
-    src_profile = get_audio_source_profile(audio_source)
-    has_source_flag = _termux_api_supports_source_flag(tmr_bin)
-    use_source_arg = (src_profile.id != "standard") and has_source_flag
 
     tmp_amr = _pick_termux_api_temp_path(".amr")
     ff_proc = subprocess.Popen(
@@ -1313,22 +1187,8 @@ def _open_termux_api_stream(rate: int, channels: int, audio_source: str = "stand
 
     def _feeder():
         try:
-            base_cmd = [tmr_bin, "-e", "amr_wb", "-l", "0", "-f", tmp_amr]
-            cmd = (
-                [tmr_bin, "-s", str(src_profile.android_id), "-e", "amr_wb", "-l", "0", "-f", tmp_amr]
-                if use_source_arg
-                else base_cmd
-            )
-            rc, out, err = _run_quick(cmd, timeout=5.0)
+            rc, out, err = _run_quick([tmr_bin, "-e", "amr_wb", "-l", "0", "-f", tmp_amr], timeout=5.0)
             msg = _parse_termux_api_output(out, err)
-            if use_source_arg and (
-                rc != 0 or (msg and any(tok in msg.lower() for tok in ("option", "source", "invalid", "unsupported", "error")))
-            ):
-                # Gracefully fall back to default audio source if device/APK rejects `-s <id>`
-                _run_quick([tmr_bin, "-q"], timeout=1.5)
-                rc, out, err = _run_quick(base_cmd, timeout=5.0)
-                msg = _parse_termux_api_output(out, err)
-
             if rc != 0 or (msg and any(tok in msg.lower() for tok in ("error", "denied", "permission"))):
                 err_box[0] = msg or f"termux-microphone-record failed (exit {rc})"
                 return
@@ -1373,19 +1233,14 @@ def _open_termux_api_stream(rate: int, channels: int, audio_source: str = "stand
         except OSError:
             pass
 
-    if src_profile.id == "standard":
-        src_desc = "Termux:API AMR-WB · Standard"
-    elif use_source_arg:
-        src_desc = f"Termux:API AMR-WB · {src_profile.short_label} (-s {src_profile.android_id})"
-    else:
-        src_desc = f"Termux:API AMR-WB · {src_profile.short_label} (default)"
-
     threading.Thread(target=_feeder, name="PhoneMic-TermuxApiFeeder", daemon=True).start()
     return CaptureStream(
         "termux-api",
-        src_desc,
+        "Termux:API AMR-WB (16k mono)",
         rate,
         channels,
+        hw_rate=16000,
+        hw_channels=1,
         proc=ff_proc,
         on_close=_cleanup,
         error_fn=lambda: err_box[0],
@@ -1397,14 +1252,12 @@ def open_capture_stream(
     rate: int = 48000,
     channels: int = 1,
     device: str = "",
-    audio_source: str = "standard",
 ) -> CaptureStream:
     """Open the highest-ranked available live audio capture backend."""
     backend_req = (backend or "auto").strip().lower()
     if backend_req != "auto" and backend_req not in BACKEND_ORDER:
         raise ValueError(f"Unknown backend '{backend}'. Choose from: auto, {', '.join(BACKEND_ORDER)}")
 
-    src_profile = get_audio_source_profile(audio_source)
     order = BACKEND_ORDER if backend_req == "auto" else (backend_req,)
     errors: list[str] = []
     ch = 2 if int(channels) == 2 else 1
@@ -1421,7 +1274,7 @@ def open_capture_stream(
                 errors.append(f"pulse: {msg}")
                 continue
             sources = _list_pulse_sources()
-            src_name = _select_pulse_source(device, sources, audio_source=src_profile.id)
+            src_name = _select_pulse_source(device, sources)
             if termux and not src_name:
                 errors.append("pulse: no Android mic source exposed (com.termux lacks RECORD_AUDIO)")
                 continue
@@ -1436,8 +1289,7 @@ def open_capture_stream(
             if src_name:
                 cmd.append(f"--device={src_name}")
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-            base_label = src_name or "default PulseAudio mic"
-            label = base_label if src_profile.id == "standard" else f"{base_label} · {src_profile.short_label}"
+            label = src_name or "default PulseAudio mic"
             return CaptureStream("pulse", label, rate, ch, proc=proc)
 
         if cand == "sox":
@@ -1447,7 +1299,7 @@ def open_capture_stream(
                 continue
             if termux:
                 ok_p, _ = _ensure_pulse_daemon(auto_start=True)
-                if ok_p and not _select_pulse_source(device, _list_pulse_sources(), audio_source=src_profile.id):
+                if ok_p and not _select_pulse_source(device, _list_pulse_sources()):
                     errors.append("sox: no PulseAudio mic source on Termux")
                     continue
             if os.path.basename(sox_bin) == "rec":
@@ -1466,7 +1318,7 @@ def open_capture_stream(
                 errors.append("ffmpeg: ffmpeg not installed")
                 continue
             pulse_ok, _ = _ensure_pulse_daemon(auto_start=True)
-            if pulse_ok and (not termux or bool(_select_pulse_source(device, _list_pulse_sources(), audio_source=src_profile.id))):
+            if pulse_ok and (not termux or bool(_select_pulse_source(device, _list_pulse_sources()))):
                 in_fmt = "pulse"
                 in_dev = device or "default"
             elif not termux:
@@ -1499,7 +1351,7 @@ def open_capture_stream(
 
         if cand == "termux-api":
             try:
-                return _open_termux_api_stream(rate, ch, audio_source=src_profile.id)
+                return _open_termux_api_stream(rate, ch)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"termux-api: {exc}")
                 continue

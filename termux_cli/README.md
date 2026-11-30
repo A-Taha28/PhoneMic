@@ -32,8 +32,8 @@ Android Termux installations differ in how microphone access works:
      pkg install termux-api ffmpeg
      ```
   3. Open **Android Settings -> Apps -> Termux:API -> Permissions -> Microphone -> Allow** (Android 12+ blocks terminal popups; on Android 13+, tap `⋮` top-right -> **Allow restricted settings** first if Permissions are greyed out) and set **Battery** to **Unrestricted**.
-  4. PhoneMic automatically streams live audio via the **`termux-api`** backend (`phonemic --backend termux-api` or `auto`) whenever `pulseaudio` has no mic source.
-- **Native fallback:** If your Android ROM blocks both Termux and Termux:API completely, use the native **PhoneMic Android app** (`PhoneMic.apk`), which has `RECORD_AUDIO` built in and connects to the same PC Receiver.
+  4. PhoneMic automatically streams live audio via the **`termux-api`** backend (`phonemic --backend termux-api` or `auto`) whenever `pulseaudio` has no mic source. Note that `termux-api` captures **16 kHz mono AMR-WB** via Android's `MediaRecorder` and upsamples via `ffmpeg` to your configured stream rate/channels.
+- **Native fallback:** If you need raw 48 kHz PCM, dual-mic `Camcorder` / `Unprocessed` routing, or Android blocks Termux:API, use the native **PhoneMic Android app** (`PhoneMic.apk`), which has `RECORD_AUDIO` built in and connects to the same PC Receiver.
 
 ---
 
@@ -70,7 +70,6 @@ phonemic config set rate 48000
 phonemic config set format pcm24
 phonemic config set channels 2
 phonemic config set gain +3.0
-phonemic config set source camcorder   # standard | unprocessed | voice_recognition | voice_communication | camcorder
 phonemic config get host
 phonemic config reset
 ```
@@ -99,11 +98,11 @@ phonemic diagnostic --no-scan --no-mic
 ### 6. Audio Quality, Formats, Gain & Headless Mode
 
 ```bash
-# Studio 48 kHz 24-bit Stereo over UDP with Camcorder / Unprocessed source
-phonemic --scan --rate 48000 --format pcm24 --channels 2 --gain-db 3.0 --source camcorder
+# Studio 48 kHz 24-bit Stereo over UDP
+phonemic --scan --rate 48000 --format pcm24 --channels 2 --gain-db 3.0
 
 # Quality shortcuts: studio (48k), balanced (24k), economy (16k)
-phonemic --scan --quality balanced --source unprocessed
+phonemic --scan --quality balanced
 
 # Headless / tmux / JSON telemetry stream
 phonemic --host 192.168.1.42 --headless
@@ -135,7 +134,6 @@ The TUI uses color-coded bordered cards that switch between a 2-column landscape
 | `M` / `P` | Toggle mute (synced bidirectionally with PC receiver) |
 | `+` / `-` | Step software gain (`+1 dB` / `-1 dB`, range `-12` to `+12 dB`) |
 | `0` | Reset gain to `0.0 dB` |
-| `A` | Switch audio source live (`Standard` -> `Unprocessed` -> `Voice Rec` -> `Voice Comm` -> `Camcorder`) |
 | `I` / `H` | Show / hide device, network & rolling event panel |
 | `V` | Cycle meter style (`spectrum` -> `wave` -> `bar`) |
 | `F` | Re-scan network for PC receiver live |
@@ -153,5 +151,5 @@ When `--backend auto` (default) is active, `phonemic` ranks capture backends in 
 1. **PulseAudio (`parec`)** — lowest latency via Termux OpenSL ES (`module-sles-source`) when Termux APK has mic access
 2. **SoX (`rec` / `sox`)** — lightweight raw pipe fallback
 3. **FFmpeg (`ffmpeg`)** — PulseAudio/ALSA raw PCM pipe fallback
-4. **Termux:API (`termux-api` + `ffmpeg`)** — streams via the Termux:API companion app when `com.termux` omits `RECORD_AUDIO`
+4. **Termux:API (`termux-api` + `ffmpeg`)** — streams 16 kHz mono AMR-WB via the Termux:API companion app (upsampled by FFmpeg to stream rate) when `com.termux` omits `RECORD_AUDIO`
 5. **PortAudio (`sounddevice`)** — Python PortAudio fallback when available
