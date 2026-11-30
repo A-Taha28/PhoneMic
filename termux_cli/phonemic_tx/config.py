@@ -132,7 +132,7 @@ class ConfigStore:
             self.data["gain_db"] = 0.0
 
         backend = str(self.data.get("backend") or "auto").strip().lower()
-        self.data["backend"] = backend if backend in ("auto", "pulse", "sox", "ffmpeg", "sounddevice") else "auto"
+        self.data["backend"] = backend if backend in ("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice") else "auto"
         self.data["input_device"] = str(self.data.get("input_device") or "").strip()
         self.data["auto_reconnect"] = bool(self.data.get("auto_reconnect", True))
         self.data["wakelock"] = bool(self.data.get("wakelock", True))
@@ -189,8 +189,8 @@ class ConfigStore:
             val = max(-12.0, min(12.0, round(float(raw_value), 1)))
         elif k == "backend":
             val = str(raw_value).strip().lower()
-            if val not in ("auto", "pulse", "sox", "ffmpeg", "sounddevice"):
-                raise ValueError("Backend must be one of: auto, pulse, sox, ffmpeg, sounddevice")
+            if val not in ("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice"):
+                raise ValueError("Backend must be one of: auto, pulse, sox, ffmpeg, termux-api, sounddevice")
         elif k == "input_device":
             val = str(raw_value or "").strip()
         elif k == "meter_style":

@@ -6,6 +6,7 @@ import array
 import io
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -410,7 +411,88 @@ def test_mic_permission_assistant_termux_api_and_plain_termux():
         )
     assert res2 is False
     m_am.assert_called_once_with("com.termux")
-    m_su.assert_called_once_with("com.termux")
+    m_su.assert_any_call("com.termux")
+    m_su.assert_any_call("com.termux.api")
+
+
+def test_termux_api_live_bridge_and_ipc_diagnostics():
+    # 1. On Termux, if PulseAudio only exposes auto_null.monitor, pulse/sox/ffmpeg are NOT ready
+    #    and `termux-api` (termux-microphone-record + ffmpeg) is automatically selected!
+    bins_map = {
+        "parec": "/usr/bin/parec",
+        "pactl": "/usr/bin/pactl",
+        "pulseaudio": "/usr/bin/pulseaudio",
+        "rec": "/usr/bin/rec",
+        "ffmpeg": shutil.which("ffmpeg"),
+        "termux-microphone-record": "/usr/bin/termux-microphone-record",
+    }
+    mon_only = [audio_backends.CaptureDevice("pulse", "auto_null.monitor", "auto_null.monitor", note="output monitor")]
+    with mock.patch("shutil.which", side_effect=lambda name: bins_map.get(name)), \
+         mock.patch.object(audio_backends, "is_termux_env", return_value=True), \
+         mock.patch.object(audio_backends, "_ensure_pulse_daemon", return_value=(True, "running")), \
+         mock.patch.object(audio_backends, "_list_pulse_sources", return_value=mon_only), \
+         mock.patch.object(audio_backends, "_probe_sounddevice_inputs", return_value=(False, "missing", [])):
+        rep = audio_backends.inspect_environment(auto_start_pulse=False, include_termux_telemetry=False)
+        pulse_b = next(b for b in rep.backends if b.name == "pulse")
+        api_b = next(b for b in rep.backends if b.name == "termux-api")
+        assert pulse_b.ready is False
+        assert api_b.ready is True
+        assert rep.preferred_backend == "termux-api"
+
+    # 2. IPC timeout detects missing / signature-mismatched Termux:API app
+    with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/tmr" if name == "termux-microphone-record" else None), \
+         mock.patch.object(audio_backends, "_run_quick", return_value=(124, "", "Timed out")):
+        ok_ipc, msg_ipc = audio_backends.probe_termux_api_ipc(timeout=0.5)
+        assert ok_ipc is False and "mismatch" in msg_ipc.lower()
+
+    # 3. Clean Android env strips LD_PRELOAD when calling `am start --user 0`
+    captured_calls = []
+
+    def fake_run_quick(cmd, timeout=2.5, clean_android_env=False):
+        captured_calls.append((cmd, clean_android_env))
+        return 0, "Starting: Intent", ""
+
+    with mock.patch.dict(os.environ, {"LD_PRELOAD": "/data/data/com.termux/files/usr/lib/libtermux-exec.so"}), \
+         mock.patch("os.path.exists", side_effect=lambda p: p == "/system/bin/am"), \
+         mock.patch.object(audio_backends, "_run_quick", side_effect=fake_run_quick):
+        ok_am, _ = audio_backends._open_android_app_permissions("com.termux.api")
+        assert ok_am is True
+        assert captured_calls[0][1] is True and "--user" in captured_calls[0][0]
+        assert "LD_PRELOAD" not in audio_backends._android_clean_env()
+
+    # 4. End-to-end Termux:API live AMR-WB stream decode via real FFmpeg (if ffmpeg is installed)
+    ff_real = shutil.which("ffmpeg")
+    if ff_real:
+        with tempfile.TemporaryDirectory() as tmp:
+            amr_target = os.path.join(tmp, "live_mic.amr")
+
+            def fake_which(name):
+                if name == "ffmpeg":
+                    return ff_real
+                if name == "termux-microphone-record":
+                    return "/usr/bin/termux-microphone-record"
+                return None
+
+            def fake_quick(cmd, timeout=2.5, clean_android_env=False):  # noqa: ARG001
+                if "-f" in cmd:
+                    out_path = cmd[cmd.index("-f") + 1]
+                    # Write real AMR-WB frames (9-byte header + 10x 20ms mode-8 frames = 200ms)
+                    frame = b"\x44" + (b"\x55" * 60)
+                    with open(out_path, "wb") as fh:
+                        fh.write(b"#!AMR-WB\n" + frame * 10)
+                return 0, "", ""
+
+            with mock.patch("shutil.which", side_effect=fake_which), \
+                 mock.patch.object(audio_backends, "probe_termux_api_ipc", return_value=(True, "ok")), \
+                 mock.patch.object(audio_backends, "_pick_termux_api_temp_path", return_value=amr_target), \
+                 mock.patch.object(audio_backends, "_run_quick", side_effect=fake_quick):
+                cap = audio_backends.open_capture_stream(backend="termux-api", rate=48000, channels=1)
+                try:
+                    pcm = cap.read_frame(timeout=2.0)
+                    assert cap.backend_name == "termux-api"
+                    assert len(pcm) == 960, len(pcm)
+                finally:
+                    cap.close()
 
 
 def test_config_cli_settings_menu_and_diagnostics():

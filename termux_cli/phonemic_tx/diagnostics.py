@@ -8,7 +8,7 @@ import socket
 import time
 
 from . import APP_NAME, VERSION
-from .audio_backends import inspect_environment, probe_mic_capture
+from .audio_backends import inspect_environment, probe_mic_capture, probe_termux_api_ipc
 from .config import ConfigStore
 from .discovery import discover_receivers, get_local_interfaces
 from .protocol import FrameProcessor, build_tcp_chunk, build_udp_packet
@@ -144,14 +144,24 @@ def run_diagnostics(
                     )
                 )
 
-    # 4. WakeLock & Termux:API check
+    # 4. WakeLock & Termux:API Bridge check
     if rep.is_termux:
+        if rep.has_termux_api_mic:
+            ipc_ok, ipc_msg = probe_termux_api_ipc(timeout=3.0)
+            checks.append(
+                DiagnosticCheck(
+                    name="Termux:API Bridge",
+                    status="PASS" if ipc_ok else "WARN",
+                    summary=ipc_msg,
+                    fix="" if ipc_ok else "Install Termux + Termux:API from the SAME source (both F-Droid or both GitHub) & unrestrict Battery.",
+                )
+            )
         if rep.has_wakelock:
-            checks.append(DiagnosticCheck(name="Termux:API & WakeLock", status="PASS", summary="termux-wake-lock available"))
+            checks.append(DiagnosticCheck(name="Termux:API WakeLock", status="PASS", summary="termux-wake-lock available"))
         else:
             checks.append(
                 DiagnosticCheck(
-                    name="Termux:API & WakeLock",
+                    name="Termux:API WakeLock",
                     status="WARN",
                     summary="termux-wake-lock unavailable (screen-off CPU sleep may throttle audio)",
                     fix="Install Termux:API app and run `pkg install termux-api`.",

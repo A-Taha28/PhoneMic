@@ -11,13 +11,14 @@ echo "Packages PhoneMic uses in Termux:"
 echo "  - python      (Required)    Runs the zero-pip CLI streamer"
 echo "  - pulseaudio  (Recommended) Lowest-latency 10 ms live mic capture (OpenSL ES)"
 echo "  - sox         (Fallback)    Lightweight raw PCM capture pipe"
-echo "  - termux-api  (Optional)    Runtime mic permission prompt, wake-lock & battery info"
+echo "  - ffmpeg      (Recommended) Required decoder for Termux:API mic bridge"
+echo "  - termux-api  (Bridge/Lock) Mic streaming via Termux:API app, wake-lock & telemetry"
 echo
 
 if command -v pkg >/dev/null 2>&1; then
     echo "Do you want to install dependencies now?"
     echo "  [1] Recommended (python + pulseaudio + sox)"
-    echo "  [2] Full        (python + pulseaudio + sox + termux-api)"
+    echo "  [2] Full        (python + pulseaudio + sox + ffmpeg + termux-api)"
     echo "  [3] Minimal     (python only)"
     echo "  [N] Skip package installation"
     read -r -p "Select [1/2/3/N]: " CHOICE || CHOICE="n"
@@ -28,7 +29,7 @@ if command -v pkg >/dev/null 2>&1; then
             ;;
         2)
             pkg update -y || true
-            pkg install -y python pulseaudio sox termux-api || pkg install -y python pulseaudio
+            pkg install -y python pulseaudio sox ffmpeg termux-api || pkg install -y python pulseaudio
             ;;
         3)
             pkg update -y || true

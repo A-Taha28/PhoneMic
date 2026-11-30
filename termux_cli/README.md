@@ -19,15 +19,21 @@ python3 phonemic --scan
 
 ---
 
-## Microphone Permission Assistant (`phonemic permission`)
+## Microphone Permission & Termux:API Streaming (`phonemic permission`)
 
 Android Termux installations differ in how microphone access works:
 
-- **With Termux:API** (`Termux:API` Android app + `pkg install termux-api`):
-  Run `phonemic permission` and select option `[1]` to trigger Android's runtime `RECORD_AUDIO` prompt via `termux-microphone-record`, or `[2]` to open App Settings for `com.termux.api`.
-- **Without Termux:API**:
-  Run `phonemic permission` and choose `[3]` to open Android App Settings (`Apps -> Termux -> Permissions -> Microphone`), or `[4]` on rooted devices to grant `RECORD_AUDIO` via `su pm grant` / `appops set`.
-  If your Termux APK build omits `RECORD_AUDIO` from its manifest (so no Microphone toggle appears in Android Settings), `phonemic permission` detects that automatically and guides you on pairing with Termux:API or a Termux build with mic permissions.
+- **Why standard Termux has no Microphone toggle in Android Settings:**
+  Official F-Droid / GitHub `com.termux` APKs omit `android.permission.RECORD_AUDIO` from their manifest. Android completely hides the Microphone permission for `com.termux`, so `pulseaudio` / `sox` inside Termux cannot access the mic directly (even with root `pm grant`).
+- **Working Termux solution (`termux-api` live capture bridge):**
+  1. Install **Termux** and **Termux:API** Android apps from the **exact same source** (both F-Droid or both GitHub — mixing Play Store Termux with F-Droid Termux:API breaks IPC).
+  2. Install both CLI packages inside Termux:
+     ```bash
+     pkg install termux-api ffmpeg
+     ```
+  3. Open **Android Settings -> Apps -> Termux:API -> Permissions -> Microphone -> Allow** (Android 12+ blocks terminal popups; on Android 13+, tap `⋮` top-right -> **Allow restricted settings** first if Permissions are greyed out) and set **Battery** to **Unrestricted**.
+  4. PhoneMic automatically streams live audio via the **`termux-api`** backend (`phonemic --backend termux-api` or `auto`) whenever `pulseaudio` has no mic source.
+- **Native fallback:** If your Android ROM blocks both Termux and Termux:API completely, use the native **PhoneMic Android app** (`PhoneMic.apk`), which has `RECORD_AUDIO` built in and connects to the same PC Receiver.
 
 ---
 
@@ -142,7 +148,8 @@ The TUI uses color-coded bordered cards that switch between a 2-column landscape
 
 When `--backend auto` (default) is active, `phonemic` ranks capture backends in latency order:
 
-1. **PulseAudio (`parec`)** — lowest latency via Termux OpenSL ES (`module-sles-source`)
+1. **PulseAudio (`parec`)** — lowest latency via Termux OpenSL ES (`module-sles-source`) when Termux APK has mic access
 2. **SoX (`rec` / `sox`)** — lightweight raw pipe fallback
 3. **FFmpeg (`ffmpeg`)** — PulseAudio/ALSA raw PCM pipe fallback
-4. **PortAudio (`sounddevice`)** — Python PortAudio fallback when available
+4. **Termux:API (`termux-api` + `ffmpeg`)** — streams via the Termux:API companion app when `com.termux` omits `RECORD_AUDIO`
+5. **PortAudio (`sounddevice`)** — Python PortAudio fallback when available

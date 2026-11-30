@@ -73,7 +73,7 @@ def _build_send_parser(parser: argparse.ArgumentParser):
     parser.add_argument("--format", "-f", dest="fmt", help="Sample format: pcm16, pcm8, pcm24, float32")
     parser.add_argument("--channels", "-c", type=int, choices=(1, 2), help="Channels: 1 (mono) or 2 (stereo)")
     parser.add_argument("--gain-db", "-g", type=float, help="Software preamp gain in dB (-12.0 to +12.0)")
-    parser.add_argument("--backend", "-b", choices=("auto", "pulse", "sox", "ffmpeg", "sounddevice"), help="Audio capture backend")
+    parser.add_argument("--backend", "-b", choices=("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice"), help="Audio capture backend")
     parser.add_argument("--device", "-d", help="Explicit input device / PulseAudio source name")
     parser.add_argument("--no-reconnect", action="store_true", help="Disable automatic reconnect on network drop")
     parser.add_argument("--no-wakelock", action="store_true", help="Do not acquire termux-wake-lock")
@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["mic"],
         help="Interactive microphone permission & Termux:API / non-Termux:API access assistant",
     )
-    p_perm.add_argument("--backend", "-b", default="auto", choices=("auto", "pulse", "sox", "ffmpeg", "sounddevice"), help="Backend to probe")
+    p_perm.add_argument("--backend", "-b", default="auto", choices=("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice"), help="Backend to probe")
     p_perm.add_argument("--non-interactive", action="store_true", help="Probe mic and print guidance without interactive prompts")
 
     p_setup = sub.add_parser("setup", help="Run dependency overview & interactive package installation prompt")

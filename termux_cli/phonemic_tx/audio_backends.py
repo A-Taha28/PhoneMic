@@ -1,4 +1,4 @@
-"""Ranked Termux/Linux audio capture backends, mic permission assistant, first-run setup, and WakeLock."""
+"""Ranked Termux/Linux audio capture backends, Termux:API streaming, mic permission assistant, and WakeLock."""
 
 from __future__ import annotations
 
@@ -7,23 +7,25 @@ import json
 import math
 import os
 import queue
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 
 from .protocol import frame_samples
 
-BACKEND_ORDER = ("pulse", "sox", "ffmpeg", "sounddevice")
+BACKEND_ORDER = ("pulse", "sox", "ffmpeg", "termux-api", "sounddevice")
 
 DEPENDENCY_CATALOG = (
     {
         "pkg": "pulseaudio",
         "binaries": ("parec", "pactl", "pulseaudio"),
-        "role": "Recommended",
-        "why": "Lowest-latency 10 ms real-time mic capture via Termux OpenSL ES (module-sles-source).",
+        "role": "Recommended (if Termux has mic perm)",
+        "why": "Lowest-latency 10 ms real-time mic capture via OpenSL ES (module-sles-source).",
     },
     {
         "pkg": "sox",
@@ -34,14 +36,14 @@ DEPENDENCY_CATALOG = (
     {
         "pkg": "ffmpeg",
         "binaries": ("ffmpeg",),
-        "role": "Optional",
-        "why": "Alternative raw audio capture pipe and format bridge.",
+        "role": "Recommended / Decoder",
+        "why": "Direct ALSA/Pulse capture and required decoder for the Termux:API mic bridge.",
     },
     {
         "pkg": "termux-api",
         "binaries": ("termux-microphone-record", "termux-wake-lock", "termux-audio-info"),
-        "role": "Optional (Termux:API app)",
-        "why": "Enables Android runtime mic permission prompt, CPU wake-lock, and battery/audio telemetry.",
+        "role": "Termux:API Bridge + WakeLock",
+        "why": "Streams mic via Termux:API when Termux APK lacks RECORD_AUDIO, plus wake-lock & telemetry.",
     },
 )
 
@@ -99,6 +101,15 @@ class MicProbeResult:
     detail: str = ""
 
 
+@dataclass(frozen=True)
+class TermuxApiBridgeStatus:
+    cli_installed: bool
+    app_reachable: bool
+    mic_usable: bool
+    reason: str
+    fix: str = ""
+
+
 def is_termux_env() -> bool:
     prefix = os.environ.get("PREFIX", "")
     return bool(
@@ -108,9 +119,25 @@ def is_termux_env() -> bool:
     )
 
 
-def _run_quick(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+def _android_clean_env() -> dict[str, str]:
+    """Strip Termux LD_PRELOAD / LD_LIBRARY_PATH when invoking Android /system/bin tools like `am`."""
+    env = dict(os.environ)
+    env.pop("LD_PRELOAD", None)
+    if is_termux_env():
+        env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def _run_quick(cmd: list[str], timeout: float = 2.5, clean_android_env: bool = False) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=(_android_clean_env() if clean_android_env else None),
+        )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
         return 124, "", f"Timed out after {timeout:.1f}s"
@@ -246,6 +273,37 @@ def _probe_sounddevice_inputs() -> tuple[bool, str, list[CaptureDevice]]:
         return False, str(exc), []
 
 
+def _parse_termux_api_output(out: str, err: str) -> str:
+    combined = (out or "").strip() or (err or "").strip()
+    if not combined:
+        return ""
+    try:
+        parsed = json.loads(combined)
+        if isinstance(parsed, dict) and parsed.get("error"):
+            return str(parsed["error"])
+    except Exception:
+        pass
+    return combined.splitlines()[0].strip()
+
+
+def probe_termux_api_ipc(timeout: float = 3.0) -> tuple[bool, str]:
+    """Check whether Termux CLI can actually talk to the Termux:API Android companion app."""
+    if not shutil.which("termux-microphone-record"):
+        return False, "`termux-api` package not installed in Termux (`pkg install termux-api`)"
+    rc, out, err = _run_quick(["termux-microphone-record", "-i"], timeout=timeout)
+    if rc == 124:
+        return (
+            False,
+            "Timed out talking to Termux:API app (missing Termux:API APK, battery killed, or Play Store vs F-Droid mismatch)",
+        )
+    msg = _parse_termux_api_output(out, err)
+    if rc != 0:
+        return False, msg or f"termux-microphone-record -i failed (exit {rc})"
+    if msg and ("error" in msg.lower() or "denied" in msg.lower() or "permission" in msg.lower()):
+        return False, msg
+    return True, "Termux:API IPC connected"
+
+
 def inspect_environment(auto_start_pulse: bool = False, include_termux_telemetry: bool = True) -> EnvironmentReport:
     """Inspect Termux/Linux audio tools and rank available live capture backends."""
     termux = is_termux_env()
@@ -262,6 +320,8 @@ def inspect_environment(auto_start_pulse: bool = False, include_termux_telemetry
             "termux-wake-lock",
             "termux-audio-info",
             "termux-battery-status",
+            "termux-open",
+            "termux-open-url",
             "am",
             "pkg",
             "su",
@@ -274,12 +334,21 @@ def inspect_environment(auto_start_pulse: bool = False, include_termux_telemetry
         pulse_ok, pulse_msg = _ensure_pulse_daemon(auto_start=auto_start_pulse)
         sources = _list_pulse_sources() if pulse_ok else []
         mic_sources = [d for d in sources if not d.device_id.endswith(".monitor")]
+        if pulse_ok and not mic_sources and termux and auto_start_pulse and bins["pactl"]:
+            _run_quick(["pactl", "load-module", "module-sles-source"], timeout=2.0)
+            sources = _list_pulse_sources()
+            mic_sources = [d for d in sources if not d.device_id.endswith(".monitor")]
+
         if pulse_ok and mic_sources:
             reason = f"Ready ({len(mic_sources)} mic source(s))"
             ready = True
-        elif pulse_ok:
-            reason = "PulseAudio running, but no mic source reported (check mic permission / module-sles-source)"
+        elif pulse_ok and not termux:
+            reason = "PulseAudio running (default source)"
             ready = True
+        elif pulse_ok:
+            # On Termux, only `.monitor` exists when Android blocks `module-sles-source` (missing RECORD_AUDIO)
+            reason = "No Android mic source (module-sles-source blocked — com.termux lacks RECORD_AUDIO)"
+            ready = False
         else:
             reason = f"parec found, {pulse_msg}"
             ready = False
@@ -308,13 +377,19 @@ def inspect_environment(auto_start_pulse: bool = False, include_termux_telemetry
 
     sox_bin = "rec" if bins["rec"] else ("sox" if bins["sox"] else "")
     if sox_bin:
+        sox_ready = (not termux) or backends[0].ready
+        sox_reason = (
+            f"Ready via `{sox_bin}` raw pipe"
+            if sox_ready
+            else f"`{sox_bin}` installed, but Termux has no OpenSL ES / PulseAudio mic source"
+        )
         backends.append(
             BackendStatus(
                 name="sox",
                 label=f"SoX ({sox_bin})",
                 available=True,
-                ready=True,
-                reason=f"Ready via `{sox_bin}` raw pipe",
+                ready=sox_ready,
+                reason=sox_reason,
                 devices=(CaptureDevice("sox", "default", "SoX Default Input", channels=2, default_rate=48000, is_default=True),),
                 install_hint="pkg install sox",
             )
@@ -332,15 +407,20 @@ def inspect_environment(auto_start_pulse: bool = False, include_termux_telemetry
         )
 
     if bins["ffmpeg"]:
-        pulse_ok = backends[0].ready
-        ff_src = "pulse" if (termux or pulse_ok or bins["parec"]) else "alsa"
+        pulse_ready = backends[0].ready
+        ff_src = "pulse" if (termux or pulse_ready or bins["parec"]) else "alsa"
+        ff_ready = pulse_ready or not termux
         backends.append(
             BackendStatus(
                 name="ffmpeg",
                 label="FFmpeg",
                 available=True,
-                ready=pulse_ok or not termux,
-                reason=f"Ready via `{ff_src}` input" if (pulse_ok or not termux) else "ffmpeg found, waiting for PulseAudio source",
+                ready=ff_ready,
+                reason=(
+                    f"Ready via `{ff_src}` input"
+                    if ff_ready
+                    else "ffmpeg found, waiting for PulseAudio mic source (or use `termux-api` backend)"
+                ),
                 devices=(CaptureDevice("ffmpeg", "default", f"FFmpeg ({ff_src})", channels=2, default_rate=48000, is_default=True),),
                 install_hint="pkg install ffmpeg pulseaudio",
             )
@@ -354,6 +434,35 @@ def inspect_environment(auto_start_pulse: bool = False, include_termux_telemetry
                 ready=False,
                 reason="ffmpeg not installed",
                 install_hint="pkg install ffmpeg pulseaudio",
+            )
+        )
+
+    if bins["termux-microphone-record"] and bins["ffmpeg"]:
+        backends.append(
+            BackendStatus(
+                name="termux-api",
+                label="Termux:API Bridge",
+                available=True,
+                ready=True,
+                reason="Ready via `termux-microphone-record` + `ffmpeg` (uses Termux:API app mic permission)",
+                devices=(CaptureDevice("termux-api", "amr_wb", "Termux:API Microphone (AMR-WB)", channels=1, default_rate=16000, is_default=True),),
+                install_hint="pkg install termux-api ffmpeg  (plus Termux:API Android app)",
+            )
+        )
+    else:
+        missing_parts = []
+        if not bins["termux-microphone-record"]:
+            missing_parts.append("termux-api")
+        if not bins["ffmpeg"]:
+            missing_parts.append("ffmpeg")
+        backends.append(
+            BackendStatus(
+                name="termux-api",
+                label="Termux:API Bridge",
+                available=False,
+                ready=False,
+                reason=f"Needs {' + '.join(missing_parts)} installed",
+                install_hint="pkg install termux-api ffmpeg  (plus Termux:API Android app)",
             )
         )
 
@@ -375,13 +484,10 @@ def inspect_environment(auto_start_pulse: bool = False, include_termux_telemetry
         preferred = next((b.name for b in backends if b.available), None)
 
     notes: list[str] = []
-    if bins["termux-microphone-record"]:
-        notes.append(
-            "Termux:API `termux-microphone-record` is available (can prompt Android mic permission and test audio), "
-            "while PulseAudio (`parec`) or SoX handles real-time 10 ms streaming."
-        )
+    if bins["termux-microphone-record"] and not bins["ffmpeg"]:
+        notes.append("Install `ffmpeg` (`pkg install ffmpeg`) so PhoneMic can stream live audio through Termux:API!")
     if termux and preferred is None:
-        notes.append("Run `phonemic permission` to request Android Microphone access or install a capture backend.")
+        notes.append("Run `phonemic permission` to diagnose Android mic permissions or install backends.")
 
     audio_info = _parse_json_tool("termux-audio-info") if include_termux_telemetry and bins["termux-audio-info"] else None
     battery_info = _parse_json_tool("termux-battery-status") if include_termux_telemetry and bins["termux-battery-status"] else None
@@ -410,34 +516,29 @@ def format_backend_advice(report: EnvironmentReport | None = None) -> str:
     lines = [
         "No ready live microphone capture backend was detected.",
         "",
-        "What you need (choose at least one streaming backend):",
-        "  1. PulseAudio (Recommended - lowest latency, native OpenSL ES mic):",
+        "What you need:",
+        "  1. PulseAudio (Best 10 ms latency — if your Termux APK has mic permission):",
         "       pkg update && pkg install pulseaudio",
         '       pulseaudio --start --load="module-sles-source" --exit-idle-time=-1',
-        "  2. SoX (Lightweight fallback pipe):",
+        "  2. Termux:API + FFmpeg (Works even when standard Termux APK hides Mic permission!):",
+        "       - Install the Termux:API Android app from the SAME source as Termux (both F-Droid or both GitHub)",
+        "       - Grant Microphone permission in Android Settings -> Apps -> Termux:API -> Permissions -> Microphone",
+        "       - Run: pkg install termux-api ffmpeg",
+        "  3. SoX / FFmpeg fallback pipes:",
         "       pkg install sox pulseaudio",
-        "  3. FFmpeg (Alternative stream capture):",
-        "       pkg install ffmpeg pulseaudio",
         "  4. Python sounddevice (PortAudio):",
         "       pkg install portaudio && pip install sounddevice",
     ]
-    if rep.has_termux_api_mic:
+    if rep.has_termux_api_mic and not rep.binaries.get("ffmpeg", False):
         lines.extend([
             "",
-            "Note: `termux-microphone-record` (Termux:API) is installed and can request Android mic",
-            "permission (`phonemic permission`), but writes files instead of 10 ms PCM streams.",
-            "Install `pulseaudio` above for live PhoneMic streaming.",
-        ])
-    else:
-        lines.extend([
-            "",
-            "Optional Termux:API (for runtime mic prompt, wake-lock & device telemetry):",
-            "  Install the Termux:API Android app, then run: pkg install termux-api",
+            "Tip: `termux-microphone-record` (Termux:API) is already installed!",
+            "Run `pkg install ffmpeg` so PhoneMic can use the `termux-api` live stream bridge.",
         ])
     if rep.is_termux:
         lines.extend([
             "",
-            "If Termux lacks mic permission, run: phonemic permission",
+            "Run `phonemic permission` to check why Android is blocking microphone access.",
         ])
     return "\n".join(lines)
 
@@ -471,7 +572,7 @@ def run_first_run_setup(
 
     print_fn("\033[1;36mPhoneMic Termux CLI — First-Time Dependency & Audio Check\033[0m")
     print_fn("\033[90m" + ("─" * 62) + "\033[0m")
-    print_fn("PhoneMic streams 10 ms live PCM audio with Python stdlib (no heavy pip packages).")
+    print_fn("PhoneMic streams live PCM audio with Python stdlib (no heavy pip packages).")
     print_fn("Here is what each Termux package provides:")
     print_fn("")
     for r in rows:
@@ -493,7 +594,7 @@ def run_first_run_setup(
 
     print_fn("Would you like to install missing dependencies now?")
     print_fn("  [1] Recommended capture setup  (pulseaudio + sox)")
-    print_fn("  [2] Full Termux setup          (pulseaudio + sox + termux-api)")
+    print_fn("  [2] Full Termux + API bridge   (pulseaudio + sox + ffmpeg + termux-api)")
     print_fn("  [3] Custom choice              (pick packages)")
     print_fn("  [N] No, skip installation      (continue without installing)")
     try:
@@ -505,7 +606,7 @@ def run_first_run_setup(
     if choice in ("1", "y", "yes"):
         to_install = [p for p in ("pulseaudio", "sox") if not any(r["pkg"] == p and r["installed"] for r in rows)]
     elif choice == "2":
-        to_install = [p for p in ("pulseaudio", "sox", "termux-api") if not any(r["pkg"] == p and r["installed"] for r in rows)]
+        to_install = [p for p in ("pulseaudio", "sox", "ffmpeg", "termux-api") if not any(r["pkg"] == p and r["installed"] for r in rows)]
     elif choice == "3":
         for r in missing:
             try:
@@ -540,7 +641,7 @@ def _check_termux_manifest_mic_declared() -> tuple[bool | None, str]:
     """Best-effort check whether com.termux declares RECORD_AUDIO on this Android build."""
     if not shutil.which("dumpsys"):
         return None, "dumpsys unavailable"
-    rc, out, err = _run_quick(["dumpsys", "package", "com.termux"], timeout=2.5)
+    rc, out, err = _run_quick(["dumpsys", "package", "com.termux"], timeout=2.5, clean_android_env=True)
     if rc != 0 or not out:
         return None, (err or "cannot query package manager from non-shell UID").strip()
     has_decl = "android.permission.RECORD_AUDIO" in out
@@ -549,6 +650,15 @@ def _check_termux_manifest_mic_declared() -> tuple[bool | None, str]:
             return True, "RECORD_AUDIO declared and granted to com.termux"
         return True, "RECORD_AUDIO declared on com.termux (not yet granted)"
     return False, "com.termux APK manifest does not declare RECORD_AUDIO"
+
+
+def _check_android_pkg_visible(package_name: str) -> bool | None:
+    if not shutil.which("pm"):
+        return None
+    rc, out, _ = _run_quick(["pm", "path", package_name], timeout=2.0, clean_android_env=True)
+    if rc == 0 and "package:" in out:
+        return True
+    return None
 
 
 def probe_mic_capture(backend: str = "auto", device: str = "", duration_sec: float = 0.30) -> MicProbeResult:
@@ -560,7 +670,7 @@ def probe_mic_capture(backend: str = "auto", device: str = "", duration_sec: flo
         frames = 0
         max_abs = 0
         for _ in range(target_frames):
-            raw = cap.read_frame(timeout=1.2)
+            raw = cap.read_frame(timeout=1.5)
             if not raw:
                 break
             frames += 1
@@ -574,7 +684,7 @@ def probe_mic_capture(backend: str = "auto", device: str = "", duration_sec: flo
                     max_abs = a
         if frames == 0:
             err_tail = cap.stderr_tail()
-            perm_suspect = any(tok in err_tail.lower() for tok in ("permission", "denied", "not allowed", "open", "audio"))
+            perm_suspect = any(tok in err_tail.lower() for tok in ("permission", "denied", "not allowed", "open", "audio", "termux:api"))
             return MicProbeResult(
                 ok=False,
                 backend=cap.backend_name,
@@ -617,56 +727,100 @@ def probe_mic_capture(backend: str = "auto", device: str = "", duration_sec: flo
             cap.close()
 
 
-def _prompt_termux_api_mic_permission(print_fn=print) -> tuple[bool, str]:
-    """Trigger Android's runtime RECORD_AUDIO prompt via Termux:API if installed."""
-    if not shutil.which("termux-microphone-record"):
-        return False, "`termux-microphone-record` (termux-api) is not installed."
-    fd, tmp_wav = tempfile.mkstemp(prefix="phonemic_perm_", suffix=".m4a")
+def _pick_termux_api_temp_path(suffix: str = ".amr") -> str:
+    """Pick a writable path reachable by both Termux and Termux:API."""
+    candidates = [tempfile.gettempdir()]
+    if os.path.isdir("/sdcard") and os.access("/sdcard", os.W_OK):
+        candidates.append("/sdcard")
+    base = candidates[0]
+    fd, path = tempfile.mkstemp(prefix="phonemic_mic_", suffix=suffix, dir=base)
     os.close(fd)
     try:
-        os.unlink(tmp_wav)
+        os.unlink(path)
     except OSError:
         pass
-    print_fn("Triggering Termux:API microphone test — tap 'Allow' if Android prompts for Microphone access...")
-    try:
-        rc, out, err = _run_quick(["termux-microphone-record", "-l", "1", "-f", tmp_wav], timeout=10.0)
-        time.sleep(0.4)
-        _run_quick(["termux-microphone-record", "-q"], timeout=3.0)
-        ok_file = os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) > 0
-        if rc == 0 and ok_file:
-            return True, "Termux:API microphone permission is granted and recording succeeded."
-        if rc == 124:
-            return False, "Termux:API timed out (make sure the Termux:API Android companion app is installed and not battery-restricted)."
-        detail = (err or out or f"exit code {rc}").strip()
-        return False, f"Termux:API test did not record audio: {detail}"
-    finally:
+    return path
+
+
+def _prompt_termux_api_mic_permission(print_fn=print) -> tuple[bool, str]:
+    """Test Termux:API IPC and trigger/verify microphone recording via `termux-microphone-record`."""
+    if not shutil.which("termux-microphone-record"):
+        return False, "`termux-microphone-record` (`pkg install termux-api`) is not installed."
+
+    ipc_ok, ipc_msg = probe_termux_api_ipc(timeout=3.5)
+    if not ipc_ok:
+        return False, ipc_msg
+
+    # Try $TMPDIR first; if Termux & Termux:API don't share UID and /sdcard is writable, retry /sdcard
+    dirs_to_try = [tempfile.gettempdir()]
+    if os.path.isdir("/sdcard") and os.access("/sdcard", os.W_OK):
+        dirs_to_try.append("/sdcard")
+
+    print_fn("Testing Termux:API recording — tap 'Allow' if Android shows a Microphone prompt...")
+    last_err = ""
+    for d in dirs_to_try:
+        fd, tmp_file = tempfile.mkstemp(prefix="phonemic_perm_", suffix=".amr", dir=d)
+        os.close(fd)
         try:
-            if os.path.exists(tmp_wav):
-                os.unlink(tmp_wav)
-        except OSError:
-            pass
+            try:
+                os.unlink(tmp_file)
+            except OSError:
+                pass
+            rc, out, err = _run_quick(["termux-microphone-record", "-e", "amr_wb", "-l", "2", "-f", tmp_file], timeout=6.0)
+            msg = _parse_termux_api_output(out, err)
+            if rc == 124:
+                return False, "Termux:API timed out (companion app missing, different APK signature than Termux, or battery-killed)."
+            if msg and any(tok in msg.lower() for tok in ("permission", "denied", "error", "grant")):
+                _run_quick(["termux-microphone-record", "-q"], timeout=2.0)
+                return False, f"Termux:API denied/error: {msg}"
+            # Give MediaRecorder up to 1.4s to write AMR-WB frames
+            for _ in range(14):
+                time.sleep(0.1)
+                if os.path.exists(tmp_file) and os.path.getsize(tmp_file) > 16:
+                    _run_quick(["termux-microphone-record", "-q"], timeout=2.0)
+                    return True, f"Termux:API microphone access works! (wrote {os.path.getsize(tmp_file)} bytes)"
+            _run_quick(["termux-microphone-record", "-q"], timeout=2.0)
+            last_err = msg or f"Recording file stayed empty in {d} (exit {rc})"
+        finally:
+            try:
+                if os.path.exists(tmp_file):
+                    os.unlink(tmp_file)
+            except OSError:
+                pass
+
+    return (
+        False,
+        f"{last_err}. On Android 12+, background terminals cannot trigger popups: open Android Settings -> "
+        "Apps -> Termux:API -> Permissions -> Microphone -> Allow (and tap 3-dot -> 'Allow restricted settings' if greyed out).",
+    )
 
 
 def _open_android_app_permissions(package_name: str) -> tuple[bool, str]:
-    if not shutil.which("am"):
-        return False, "`am` command is unavailable in this environment."
-    rc, _, err = _run_quick(
-        ["am", "start", "-a", "android.settings.APPLICATION_DETAILS_SETTINGS", "-d", f"package:{package_name}"],
-        timeout=4.0,
-    )
-    if rc == 0:
-        return True, f"Opened Android App Settings for `{package_name}`. Go to Permissions -> Microphone -> Allow."
-    return False, (err or f"Could not open Android Settings for {package_name}").strip()
+    """Open Android App Info settings cleanly from Termux without LD_PRELOAD crashes."""
+    am_bins = [p for p in ("/system/bin/am", shutil.which("am") or "") if p and os.path.exists(p)]
+    if not am_bins and shutil.which("am"):
+        am_bins = ["am"]
+
+    last_err = ""
+    for am_bin in am_bins:
+        for extra in (["--user", "0"], []):
+            cmd = [am_bin, "start", *extra, "-a", "android.settings.APPLICATION_DETAILS_SETTINGS", "-d", f"package:{package_name}"]
+            rc, out, err = _run_quick(cmd, timeout=4.0, clean_android_env=True)
+            if rc == 0 and "error:" not in (out + err).lower():
+                return True, f"Opened Android App Settings for `{package_name}`. Go to Permissions -> Microphone -> Allow."
+            last_err = (err or out or f"exit {rc}").strip()
+
+    return False, last_err or "`am` could not open Android Settings (open Settings -> Apps manually)."
 
 
 def _try_root_grant_mic(package_name: str = "com.termux") -> tuple[bool, str]:
     if not shutil.which("su"):
         return False, "`su` (root) is not available."
-    rc1, _, err1 = _run_quick(["su", "-c", f"pm grant {package_name} android.permission.RECORD_AUDIO"], timeout=4.0)
-    rc2, _, err2 = _run_quick(["su", "-c", f"appops set {package_name} RECORD_AUDIO allow"], timeout=4.0)
+    rc1, out1, err1 = _run_quick(["su", "-c", f"pm grant {package_name} android.permission.RECORD_AUDIO"], timeout=4.0, clean_android_env=True)
+    rc2, out2, err2 = _run_quick(["su", "-c", f"appops set {package_name} RECORD_AUDIO allow"], timeout=4.0, clean_android_env=True)
     if rc1 == 0 or rc2 == 0:
-        return True, f"Root permission/appops granted for {package_name}."
-    return False, (err1 or err2 or "Root grant failed (package may not declare RECORD_AUDIO)").strip()
+        return True, f"Root permission/appops applied for {package_name}."
+    return False, (err1 or out1 or err2 or out2 or "Root grant failed (package may not declare RECORD_AUDIO)").strip()
 
 
 def run_mic_permission_assistant(
@@ -674,45 +828,88 @@ def run_mic_permission_assistant(
     backend: str = "auto",
     input_fn=input,
     print_fn=print,
+    color: bool | None = None,
 ) -> bool:
-    """Guide and attempt microphone permission acquisition both with and without Termux:API."""
+    """Diagnose why Android blocks Termux mic access and guide all real recovery paths."""
+    use_color = (
+        bool(sys.stdout is not None and sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
+        if color is None
+        else bool(color)
+    )
+
+    def _c(code: str, txt: str) -> str:
+        return f"\033[{code}m{txt}\033[0m" if use_color else txt
+
     rep = inspect_environment(auto_start_pulse=True, include_termux_telemetry=False)
-    print_fn("\033[1;36mPhoneMic Microphone Permission Assistant\033[0m")
-    print_fn("\033[90m" + ("─" * 56) + "\033[0m")
+    print_fn(_c("1;36", "PhoneMic Microphone Permission & Audio Troubleshooter"))
+    print_fn(_c("90", "─" * 62))
 
     if rep.preferred_backend is not None:
         probe = probe_mic_capture(backend=backend)
         if probe.ok:
-            print_fn(f"\033[32m[ OK ]\033[0m Live capture works via {probe.backend} ({probe.source}), peak {probe.peak_db:.1f} dBFS.")
+            print_fn(f"{_c('32', '[ OK ]')} Live capture works via {probe.backend} ({probe.source}), peak {probe.peak_db:.1f} dBFS.")
             return True
-        print_fn(f"\033[33m[WARN]\033[0m Capture probe ({probe.backend}) issue: {probe.detail or probe.error}")
+        raw_err = (probe.error or probe.detail or "capture failed").strip()
+        short_err = raw_err.splitlines()[-1].strip() if raw_err else "capture failed"
+        print_fn(f"{_c('33', '[WARN]')} Capture probe ({probe.backend}) failed: {short_err}")
     else:
-        print_fn("\033[33m[WARN]\033[0m No live audio capture backend is ready yet.")
+        print_fn(f"{_c('33', '[WARN]')} No working live audio capture backend is ready.")
 
     declared, decl_msg = _check_termux_manifest_mic_declared()
-    if declared is False:
-        print_fn(f"\033[33mNote:\033[0m {decl_msg}.")
-        print_fn("      Standard F-Droid/GitHub Termux APKs omit RECORD_AUDIO from their manifest,")
-        print_fn("      so Android Settings will not show a Microphone toggle for Termux itself.")
+    pulse_st = next((b for b in rep.backends if b.name == "pulse"), None)
+    if declared is False or (pulse_st and pulse_st.available and not pulse_st.ready):
+        print_fn("\033[33m[FACT]\033[0m Standard Termux APKs (F-Droid / GitHub) do NOT include RECORD_AUDIO in their")
+        print_fn("       manifest. That is why Android Settings hides Microphone for Termux and why")
+        print_fn("       PulseAudio/SoX inside Termux cannot open the mic directly.")
+    elif declared is True:
+        print_fn(f"\033[36m[INFO]\033[0m {decl_msg}.")
+
+    # Diagnose Termux:API right away so user sees the exact blocker
+    if rep.has_termux_api_mic:
+        ipc_ok, ipc_msg = probe_termux_api_ipc(timeout=3.0)
+        badge = "\033[32m[ OK ]\033[0m" if ipc_ok else "\033[31m[FAIL]\033[0m"
+        print_fn(f"{badge} Termux:API IPC: {ipc_msg}")
+        if not ipc_ok:
+            print_fn("       Fix checklist:")
+            print_fn("       1. Both 'Termux' AND 'Termux:API' Android APKs must be installed from the SAME source")
+            print_fn("          (both F-Droid, or both GitHub — mixing Play Store + F-Droid breaks IPC!).")
+            print_fn("       2. Open the Termux:API app info -> Battery -> set to 'Unrestricted'.")
+        elif not rep.binaries.get("ffmpeg", False):
+            print_fn("\033[33m[NEED]\033[0m Install `ffmpeg` (`pkg install ffmpeg`) so PhoneMic can stream audio via Termux:API!")
+    else:
+        api_apk_seen = _check_android_pkg_visible("com.termux.api")
+        if api_apk_seen:
+            print_fn("\033[33m[NEED]\033[0m Termux:API Android app is installed, but Termux package `termux-api` is missing!")
+            print_fn("       Run: pkg install termux-api ffmpeg")
+        else:
+            print_fn("\033[33m[INFO]\033[0m Termux:API CLI (`pkg install termux-api`) is not installed.")
 
     if not interactive:
-        print_fn("\nAvailable permission paths:")
-        print_fn("  * With Termux:API : run `phonemic permission` interactively to trigger Android's prompt.")
-        print_fn("  * Without Termux:API: open Android Settings -> Apps -> Termux -> Permissions -> Microphone,")
-        print_fn("    or grant via ADB/root (`pm grant` / `appops set`), or pair with Termux:API / external PULSE_SERVER.")
+        print_fn("\nHow to fix microphone access:")
+        print_fn("  1. Best Termux path (works even when Termux APK hides Mic permission):")
+        print_fn("       a) Install Termux + Termux:API from the SAME source (both F-Droid or both GitHub)")
+        print_fn("       b) Run in Termux: pkg install termux-api ffmpeg")
+        print_fn("       c) Android Settings -> Apps -> Termux:API -> Permissions -> Microphone -> Allow")
+        print_fn("          (Android 13+: tap 3-dot top-right in App Info -> 'Allow restricted settings' first)")
+        print_fn("  2. ADB (only if your Termux APK itself declares RECORD_AUDIO):")
+        print_fn("       adb shell cmd appops set com.termux RECORD_AUDIO allow")
+        print_fn("  3. Alternative: install the native PhoneMic Android APK (includes built-in RECORD_AUDIO).")
         return False
 
     while True:
-        print_fn("\nChoose how to grant or fix microphone access:")
+        print_fn("\nActions:")
         if rep.has_termux_api_mic:
-            print_fn("  [1] Trigger Termux:API runtime mic permission dialog (termux-microphone-record)")
-            print_fn("  [2] Open Android App Settings for Termux:API (com.termux.api)")
+            print_fn("  [1] Test Termux:API microphone recording (`termux-microphone-record`)")
+            print_fn("  [2] Open Android Settings for Termux:API (grant Microphone + Unrestricted Battery)")
         else:
-            print_fn("  [1] Show how to install Termux:API (needed when Termux APK hides Mic permission)")
-        print_fn("  [3] Open Android App Settings for Termux (com.termux -> Permissions -> Microphone)")
+            print_fn("  [1] Install `termux-api` + `ffmpeg` now (`pkg install`)")
+            print_fn("  [2] Open Android Settings for Termux:API (if companion APK is installed)")
+        print_fn("  [3] Open Android Settings for Termux (`com.termux`)")
         if rep.binaries.get("su"):
-            print_fn("  [4] Attempt root permission grant (su pm grant / appops set)")
-        print_fn("  [5] Re-test live microphone capture now")
+            print_fn("  [4] Root grant (`su pm grant` + `appops set` for com.termux & com.termux.api)")
+        else:
+            print_fn("  [4] Show ADB commands & why standard Termux hides Microphone permission")
+        print_fn("  [5] Re-test live microphone capture (`phonemic` stream probe)")
         print_fn("  [Q] Back / Done")
 
         try:
@@ -726,35 +923,50 @@ def run_mic_permission_assistant(
             if rep.has_termux_api_mic:
                 ok, msg = _prompt_termux_api_mic_permission(print_fn=print_fn)
                 print_fn(("\033[32m" if ok else "\033[33m") + msg + "\033[0m")
-                if ok:
-                    print_fn("Note: if `parec` inside plain Termux still reads silence because `com.termux` omits")
-                    print_fn("RECORD_AUDIO, check option [3] or use Termux built with RECORD_AUDIO / USB/PULSE_SERVER.")
+                if ok and not rep.binaries.get("ffmpeg", False):
+                    print_fn("Next: run `pkg install ffmpeg` (or pick [1] after restarting) to enable `termux-api` streaming.")
             else:
-                print_fn("\nTo use Termux:API mic permission prompting:")
-                print_fn("  1. Install the 'Termux:API' companion app (same source as Termux: F-Droid or GitHub).")
-                print_fn("  2. In Termux, run: pkg install termux-api")
-                print_fn("  3. Run `phonemic permission` again and choose option [1].")
-        elif ans == "2" and rep.has_termux_api_mic:
+                if shutil.which("pkg"):
+                    print_fn("Installing `termux-api` and `ffmpeg`...")
+                    subprocess.run(["pkg", "install", "-y", "termux-api", "ffmpeg"], check=False)
+                    rep = inspect_environment(auto_start_pulse=True, include_termux_telemetry=False)
+                else:
+                    print_fn("`pkg` not available. Run: pkg install termux-api ffmpeg")
+        elif ans == "2":
             ok, msg = _open_android_app_permissions("com.termux.api")
             print_fn(msg)
+            if not ok:
+                print_fn("Open Android Settings -> Apps -> Termux:API -> Permissions -> Microphone -> Allow.")
+            print_fn("Android 13+ tip: if Permissions are greyed out, tap the 3-dot menu (⋮) -> 'Allow restricted settings'.")
         elif ans == "3":
             ok, msg = _open_android_app_permissions("com.termux")
             print_fn(msg)
-            if ok:
-                print_fn("If 'Microphone' is missing from Termux -> Permissions:")
-                print_fn("  - Your Termux APK build does not declare RECORD_AUDIO in its AndroidManifest.")
-                print_fn("  - Solutions: install Termux:API (companion app + `pkg install termux-api`),")
-                print_fn("    use a Termux build that declares RECORD_AUDIO, or stream from an external PULSE_SERVER.")
-        elif ans == "4" and rep.binaries.get("su"):
-            ok, msg = _try_root_grant_mic("com.termux")
-            print_fn(msg)
+            print_fn("Note: if 'Microphone' is missing inside Termux -> Permissions, your Termux APK omitted")
+            print_fn("RECORD_AUDIO at build time. Use Termux:API (options [1]+[2]) or the native PhoneMic APK instead.")
+        elif ans == "4":
+            if rep.binaries.get("su"):
+                ok1, msg1 = _try_root_grant_mic("com.termux")
+                ok2, msg2 = _try_root_grant_mic("com.termux.api")
+                print_fn(f"com.termux    : {msg1}")
+                print_fn(f"com.termux.api: {msg2}")
+                if not ok1 and not ok2:
+                    print_fn("Note: even root cannot grant RECORD_AUDIO if the APK manifest omits it.")
+            else:
+                print_fn("\nADB commands from your PC (if your Termux APK declares RECORD_AUDIO):")
+                print_fn("  adb shell pm grant com.termux android.permission.RECORD_AUDIO")
+                print_fn("  adb shell cmd appops set com.termux RECORD_AUDIO allow")
+                print_fn("  adb shell pm grant com.termux.api android.permission.RECORD_AUDIO")
+                print_fn("  adb shell cmd appops set com.termux.api RECORD_AUDIO allow")
+                print_fn("\nIf both Termux and Termux:API still cannot access mic:")
+                print_fn("  - Ensure Termux & Termux:API came from the SAME store (both F-Droid or both GitHub).")
+                print_fn("  - Or install the native PhoneMic Android APK (`PhoneMic.apk`), which has RECORD_AUDIO built in.")
         elif ans == "5":
             rep = inspect_environment(auto_start_pulse=True, include_termux_telemetry=False)
             probe = probe_mic_capture(backend=backend)
             if probe.ok:
                 print_fn(f"\033[32m[PASS]\033[0m Mic capture succeeded! ({probe.backend}, peak {probe.peak_db:.1f} dBFS)")
                 return True
-            print_fn(f"\033[31m[FAIL]\033[0m {probe.detail or probe.error}")
+            print_fn(f"\033[31m[FAIL]\033[0m {probe.error or probe.detail}")
         else:
             print_fn("Invalid choice.")
 
@@ -794,6 +1006,8 @@ class CaptureStream:
         proc: subprocess.Popen | None = None,
         sd_stream=None,
         sd_queue: queue.Queue | None = None,
+        on_close=None,
+        error_fn=None,
     ):
         self.backend_name = backend_name
         self.source_label = source_label
@@ -803,6 +1017,8 @@ class CaptureStream:
         self._proc = proc
         self._sd_stream = sd_stream
         self._sd_queue = sd_queue
+        self._on_close = on_close
+        self._error_fn = error_fn
         self._buf = bytearray()
         self._closed = False
 
@@ -826,9 +1042,17 @@ class CaptureStream:
 
         assert self._proc is not None and self._proc.stdout is not None
         stdout = self._proc.stdout
+        fd = stdout.fileno()
+        deadline = time.monotonic() + max(0.05, float(timeout))
         while len(self._buf) < self.frame_bytes and not self._closed:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return b""
+            r, _, _ = select.select([fd], [], [], rem)
+            if not r:
+                return b""
             need = self.frame_bytes - len(self._buf)
-            chunk = stdout.read(need)
+            chunk = os.read(fd, need)
             if not chunk:
                 return b""
             self._buf.extend(chunk)
@@ -837,18 +1061,31 @@ class CaptureStream:
         return out
 
     def stderr_tail(self) -> str:
-        if self._proc is None or self._proc.stderr is None:
-            return ""
-        try:
-            data = self._proc.stderr.read()
-            if isinstance(data, bytes):
-                return data.decode("utf-8", errors="ignore").strip()
-            return str(data).strip()
-        except Exception:
-            return ""
+        parts = []
+        if self._error_fn is not None:
+            try:
+                custom = self._error_fn()
+                if custom:
+                    parts.append(str(custom))
+            except Exception:
+                pass
+        if self._proc is not None and self._proc.stderr is not None:
+            try:
+                data = self._proc.stderr.read()
+                txt = data.decode("utf-8", errors="ignore").strip() if isinstance(data, bytes) else str(data).strip()
+                if txt:
+                    parts.append(txt)
+            except Exception:
+                pass
+        return " | ".join(parts)
 
     def close(self):
         self._closed = True
+        if self._on_close is not None:
+            try:
+                self._on_close()
+            except Exception:
+                pass
         if self._sd_stream is not None:
             try:
                 self._sd_stream.stop()
@@ -876,7 +1113,7 @@ class CaptureStream:
                     proc.kill()
                 except Exception:
                     pass
-            for pipe in (proc.stdout, proc.stderr):
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None:
                     try:
                         pipe.close()
@@ -891,6 +1128,117 @@ def _select_pulse_source(preferred: str, sources: list[CaptureDevice]) -> str:
     if non_mon:
         return non_mon[0]
     return ""
+
+
+def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
+    """Live stream Termux:API AMR-WB mic recording decoded in real time via FFmpeg."""
+    ff_bin = shutil.which("ffmpeg")
+    tmr_bin = shutil.which("termux-microphone-record")
+    if not tmr_bin or not ff_bin:
+        raise RuntimeError("termux-api backend requires both `termux-api` (`termux-microphone-record`) and `ffmpeg`.")
+
+    ipc_ok, ipc_msg = probe_termux_api_ipc(timeout=3.0)
+    if not ipc_ok:
+        raise RuntimeError(ipc_msg)
+
+    tmp_amr = _pick_termux_api_temp_path(".amr")
+    ff_proc = subprocess.Popen(
+        [
+            ff_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "512",
+            "-analyzeduration",
+            "0",
+            "-f",
+            "amr",
+            "-i",
+            "pipe:0",
+            "-ac",
+            str(channels),
+            "-ar",
+            str(rate),
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+
+    stop_evt = threading.Event()
+    err_box = [""]
+
+    def _feeder():
+        try:
+            rc, out, err = _run_quick([tmr_bin, "-e", "amr_wb", "-l", "0", "-f", tmp_amr], timeout=5.0)
+            msg = _parse_termux_api_output(out, err)
+            if rc != 0 or (msg and any(tok in msg.lower() for tok in ("error", "denied", "permission"))):
+                err_box[0] = msg or f"termux-microphone-record failed (exit {rc})"
+                return
+
+            deadline = time.monotonic() + 3.5
+            while not stop_evt.is_set() and time.monotonic() < deadline:
+                if os.path.exists(tmp_amr) and os.path.getsize(tmp_amr) > 9:
+                    break
+                time.sleep(0.03)
+
+            if not (os.path.exists(tmp_amr) and os.path.getsize(tmp_amr) > 9):
+                err_box[0] = (
+                    "Termux:API created no audio data — grant Microphone permission in "
+                    "Android Settings -> Apps -> Termux:API -> Permissions -> Microphone"
+                )
+                return
+
+            with open(tmp_amr, "rb") as fh:
+                while not stop_evt.is_set() and ff_proc.poll() is None:
+                    chunk = fh.read(4096)
+                    if chunk:
+                        assert ff_proc.stdin is not None
+                        ff_proc.stdin.write(chunk)
+                        ff_proc.stdin.flush()
+                    else:
+                        time.sleep(0.02)
+        except Exception as exc:  # noqa: BLE001
+            err_box[0] = str(exc)
+        finally:
+            if ff_proc.stdin is not None:
+                try:
+                    ff_proc.stdin.close()
+                except OSError:
+                    pass
+
+    def _cleanup():
+        stop_evt.set()
+        _run_quick([tmr_bin, "-q"], timeout=2.0)
+        try:
+            if os.path.exists(tmp_amr):
+                os.unlink(tmp_amr)
+        except OSError:
+            pass
+
+    threading.Thread(target=_feeder, name="PhoneMic-TermuxApiFeeder", daemon=True).start()
+    return CaptureStream(
+        "termux-api",
+        "Termux:API (AMR-WB)",
+        rate,
+        channels,
+        proc=ff_proc,
+        on_close=_cleanup,
+        error_fn=lambda: err_box[0],
+    )
 
 
 def open_capture_stream(
@@ -908,6 +1256,7 @@ def open_capture_stream(
     errors: list[str] = []
     ch = 2 if int(channels) == 2 else 1
     rate = int(rate)
+    termux = is_termux_env()
 
     for cand in order:
         if cand == "pulse":
@@ -920,6 +1269,9 @@ def open_capture_stream(
                 continue
             sources = _list_pulse_sources()
             src_name = _select_pulse_source(device, sources)
+            if termux and not src_name:
+                errors.append("pulse: no Android mic source exposed (com.termux lacks RECORD_AUDIO)")
+                continue
             cmd = [
                 "parec",
                 "--raw",
@@ -930,12 +1282,7 @@ def open_capture_stream(
             ]
             if src_name:
                 cmd.append(f"--device={src_name}")
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
             label = src_name or "default PulseAudio mic"
             return CaptureStream("pulse", label, rate, ch, proc=proc)
 
@@ -944,6 +1291,11 @@ def open_capture_stream(
             if not sox_bin:
                 errors.append("sox: rec/sox not installed")
                 continue
+            if termux:
+                ok_p, _ = _ensure_pulse_daemon(auto_start=True)
+                if ok_p and not _select_pulse_source(device, _list_pulse_sources()):
+                    errors.append("sox: no PulseAudio mic source on Termux")
+                    continue
             if os.path.basename(sox_bin) == "rec":
                 cmd = [sox_bin, "-q", "-t", "raw", "-r", str(rate), "-c", str(ch), "-e", "signed-integer", "-b", "16", "-L", "-"]
             else:
@@ -951,13 +1303,7 @@ def open_capture_stream(
             env = dict(os.environ)
             if device:
                 env["AUDIODEV"] = device
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                env=env,
-            )
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
             return CaptureStream("sox", device or os.path.basename(sox_bin), rate, ch, proc=proc)
 
         if cand == "ffmpeg":
@@ -966,14 +1312,14 @@ def open_capture_stream(
                 errors.append("ffmpeg: ffmpeg not installed")
                 continue
             pulse_ok, _ = _ensure_pulse_daemon(auto_start=True)
-            if pulse_ok:
+            if pulse_ok and (not termux or bool(_select_pulse_source(device, _list_pulse_sources()))):
                 in_fmt = "pulse"
                 in_dev = device or "default"
-            elif not is_termux_env():
+            elif not termux:
                 in_fmt = "alsa"
                 in_dev = device or "default"
             else:
-                errors.append("ffmpeg: PulseAudio daemon unavailable on Termux")
+                errors.append("ffmpeg: no PulseAudio mic source on Termux")
                 continue
             cmd = [
                 ff_bin,
@@ -996,6 +1342,13 @@ def open_capture_stream(
             ]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
             return CaptureStream("ffmpeg", f"{in_fmt}:{in_dev}", rate, ch, proc=proc)
+
+        if cand == "termux-api":
+            try:
+                return _open_termux_api_stream(rate, ch)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"termux-api: {exc}")
+                continue
 
         if cand == "sounddevice":
             sd_ok, sd_msg, sd_devs = _probe_sounddevice_inputs()
