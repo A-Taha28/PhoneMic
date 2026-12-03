@@ -113,7 +113,7 @@ Releases are triggered manually from the **Actions** tab via **"Manual Release (
 
 **Option B: Build from Source**
 ```bash
-git clone https://github.com/your-username/PhoneMic.git
+git clone https://github.com/Taha4727/PhoneMic.git
 cd PhoneMic
 gradle :app:assembleDebug
 # Output APK: app/build/outputs/apk/debug/app-debug.apk
@@ -127,7 +127,7 @@ gradle :app:assembleDebug
 **Option A: Install from GitHub Releases**
 ```bash
 # Inside Termux:
-curl -LO https://github.com/your-username/PhoneMic/releases/latest/download/PhoneMic-Termux-CLI.tar.gz
+curl -LO https://github.com/Taha4727/PhoneMic/releases/latest/download/PhoneMic-Termux-CLI.tar.gz
 tar -xzf PhoneMic-Termux-CLI.tar.gz
 cd PhoneMic-Termux-CLI
 bash setup_termux.sh
@@ -136,7 +136,7 @@ bash setup_termux.sh
 **Option B: Install from Source**
 ```bash
 pkg update && pkg install -y git
-git clone https://github.com/your-username/PhoneMic.git
+git clone https://github.com/Taha4727/PhoneMic.git
 cd PhoneMic/termux_cli
 bash setup_termux.sh
 ```
@@ -152,6 +152,11 @@ bash setup_termux.sh
    ```bash
    phonemic --scan
    ```
+4. Update Termux CLI anytime from GitHub:
+   ```bash
+   phonemic update          # check GitHub Releases (or git checkout) & update in place
+   phonemic update --check  # check only without installing
+   ```
 
 ---
 
@@ -165,7 +170,7 @@ bash setup_termux.sh
 
 **Option B: Run or Build from Source**
 ```bat
-git clone https://github.com/your-username/PhoneMic.git
+git clone https://github.com/Taha4727/PhoneMic.git
 cd PhoneMic\windows_receiver
 start_receiver.bat
 ```
@@ -189,7 +194,7 @@ cd PhoneMicReceiver-Linux
 
 **Option B: Arch Linux Package (`PKGBUILD`) from Source**
 ```bash
-git clone https://github.com/your-username/PhoneMic.git
+git clone https://github.com/Taha4727/PhoneMic.git
 cd PhoneMic/windows_receiver/linux
 makepkg -si
 phonemic-receiver          # GUI receiver

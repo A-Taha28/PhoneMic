@@ -23,28 +23,31 @@ class PhoneMicTileService : TileService() {
                 action = PhoneMicService.ACTION_TOGGLE_PAUSE
             }
             try {
-                androidx.core.content.ContextCompat.startForegroundService(this, intent)
-            } catch (_: Exception) {}
-        } else {
-            val appIntent = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            }
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val pendingIntent = android.app.PendingIntent.getActivity(
-                        this,
-                        0,
-                        appIntent,
-                        android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                    )
-                    startActivityAndCollapse(pendingIntent)
-                } else {
-                    @Suppress("DEPRECATION")
-                    startActivityAndCollapse(appIntent)
-                }
+                startService(intent)
+                updateTileState()
+                return
             } catch (_: Exception) {
-                startActivity(appIntent)
+                // Service stopped between snapshot check and click; open app cleanly below.
             }
+        }
+        val appIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pendingIntent = android.app.PendingIntent.getActivity(
+                    this,
+                    0,
+                    appIntent,
+                    android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                startActivityAndCollapse(pendingIntent)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(appIntent)
+            }
+        } catch (_: Exception) {
+            startActivity(appIntent)
         }
         updateTileState()
     }

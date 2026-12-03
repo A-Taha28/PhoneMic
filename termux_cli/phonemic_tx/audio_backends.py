@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import array
+import atexit
 import json
 import math
 import os
 import queue
+import re
 import select
 import shutil
 import subprocess
@@ -189,6 +191,29 @@ def _ensure_pulse_daemon(auto_start: bool = True) -> tuple[bool, str]:
     return False, detail
 
 
+def _parse_pulse_sample_spec(spec: str) -> tuple[int, int]:
+    """Extract (channels, sample_rate) from a PulseAudio sample_spec string."""
+    rate = 48000
+    ch = 1
+    if spec:
+        m_rate = re.search(r"(\d+)\s*Hz", spec, re.IGNORECASE)
+        if m_rate:
+            try:
+                parsed_r = int(m_rate.group(1))
+                if 8000 <= parsed_r <= 192000:
+                    rate = parsed_r
+            except ValueError:
+                pass
+        m_ch = re.search(r"(\d+)\s*ch", spec, re.IGNORECASE)
+        if m_ch:
+            try:
+                parsed_c = int(m_ch.group(1))
+                ch = 2 if parsed_c >= 2 else 1
+            except ValueError:
+                pass
+    return ch, rate
+
+
 def _list_pulse_sources() -> list[CaptureDevice]:
     rc, out, _ = _run_quick(["pactl", "list", "short", "sources"], timeout=2.0)
     if rc != 0 or not out.strip():
@@ -203,6 +228,7 @@ def _list_pulse_sources() -> list[CaptureDevice]:
             continue
         name = cols[1].strip()
         spec = " ".join(cols[3:5]) if len(cols) >= 4 else ""
+        hw_ch, hw_rate = _parse_pulse_sample_spec(spec)
         is_mon = name.endswith(".monitor")
         note = "output monitor (loopback)" if is_mon else "microphone source"
         if spec:
@@ -211,8 +237,8 @@ def _list_pulse_sources() -> list[CaptureDevice]:
             backend="pulse",
             device_id=name,
             name=name,
-            channels=1,
-            default_rate=48000,
+            channels=hw_ch,
+            default_rate=hw_rate,
             is_default=False,
             note=note,
         )
@@ -669,8 +695,9 @@ def probe_mic_capture(backend: str = "auto", device: str = "", duration_sec: flo
         target_frames = max(3, int(round(duration_sec / 0.01)))
         frames = 0
         max_abs = 0
-        for _ in range(target_frames):
-            raw = cap.read_frame(timeout=1.5)
+        for i in range(target_frames):
+            frame_timeout = max(1.5, float(getattr(cap, "startup_timeout", 1.5))) if i == 0 else 1.5
+            raw = cap.read_frame(timeout=frame_timeout)
             if not raw:
                 break
             frames += 1
@@ -727,11 +754,32 @@ def probe_mic_capture(backend: str = "auto", device: str = "", duration_sec: flo
             cap.close()
 
 
+def _sweep_stale_termux_api_temps(dirs: list[str] | tuple[str, ...], max_age_sec: float = 60.0) -> None:
+    """Remove stale orphaned phonemic_mic_*.amr / phonemic_perm_*.amr files from crashed sessions."""
+    now = time.time()
+    for base in dirs:
+        if not base or not os.path.isdir(base):
+            continue
+        try:
+            for name in os.listdir(base):
+                if (name.startswith("phonemic_mic_") or name.startswith("phonemic_perm_")) and name.endswith(".amr"):
+                    path = os.path.join(base, name)
+                    try:
+                        st = os.stat(path)
+                        if (now - st.st_mtime) >= max_age_sec:
+                            os.unlink(path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+
 def _pick_termux_api_temp_path(suffix: str = ".amr") -> str:
     """Pick a writable path reachable by both Termux and Termux:API."""
     candidates = [tempfile.gettempdir()]
     if os.path.isdir("/sdcard") and os.access("/sdcard", os.W_OK):
         candidates.append("/sdcard")
+    _sweep_stale_termux_api_temps(candidates)
     base = candidates[0]
     fd, path = tempfile.mkstemp(prefix="phonemic_mic_", suffix=suffix, dir=base)
     os.close(fd)
@@ -1010,6 +1058,7 @@ class CaptureStream:
         sd_queue: queue.Queue | None = None,
         on_close=None,
         error_fn=None,
+        startup_timeout: float = 1.5,
     ):
         self.backend_name = backend_name
         self.source_label = source_label
@@ -1017,6 +1066,7 @@ class CaptureStream:
         self.channels = 2 if int(channels) == 2 else 1
         self.hw_rate = int(hw_rate) if hw_rate is not None else self.rate
         self.hw_channels = (2 if int(hw_channels) == 2 else 1) if hw_channels is not None else self.channels
+        self.startup_timeout = max(1.5, float(startup_timeout))
         self.frame_bytes = frame_samples(self.rate) * self.channels * 2
         self._proc = proc
         self._sd_stream = sd_stream
@@ -1226,6 +1276,10 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
 
     def _cleanup():
         stop_evt.set()
+        try:
+            atexit.unregister(_cleanup)
+        except Exception:
+            pass
         _run_quick([tmr_bin, "-q"], timeout=2.0)
         try:
             if os.path.exists(tmp_amr):
@@ -1233,6 +1287,7 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
         except OSError:
             pass
 
+    atexit.register(_cleanup)
     threading.Thread(target=_feeder, name="PhoneMic-TermuxApiFeeder", daemon=True).start()
     return CaptureStream(
         "termux-api",
@@ -1244,6 +1299,7 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
         proc=ff_proc,
         on_close=_cleanup,
         error_fn=lambda: err_box[0],
+        startup_timeout=4.5,
     )
 
 
@@ -1278,6 +1334,9 @@ def open_capture_stream(
             if termux and not src_name:
                 errors.append("pulse: no Android mic source exposed (com.termux lacks RECORD_AUDIO)")
                 continue
+            src_dev = next((d for d in sources if d.device_id == src_name), None)
+            hw_rate = src_dev.default_rate if src_dev is not None else rate
+            hw_channels = src_dev.channels if src_dev is not None else ch
             cmd = [
                 "parec",
                 "--raw",
@@ -1290,7 +1349,7 @@ def open_capture_stream(
                 cmd.append(f"--device={src_name}")
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
             label = src_name or "default PulseAudio mic"
-            return CaptureStream("pulse", label, rate, ch, proc=proc)
+            return CaptureStream("pulse", label, rate, ch, hw_rate=hw_rate, hw_channels=hw_channels, proc=proc)
 
         if cand == "sox":
             sox_bin = shutil.which("rec") or shutil.which("sox")

@@ -480,6 +480,7 @@ class MicStreamer:
             last_keepalive = 0.0
             was_muted = False
             stall_count = 0
+            got_first_frame = False
 
             while not self._stop_event.is_set() and not self._retarget_event.is_set():
                 with self._lock:
@@ -536,7 +537,8 @@ class MicStreamer:
                     continue
                 was_muted = False
 
-                raw = cap.read_frame(timeout=1.5)
+                frame_timeout = 1.5 if got_first_frame else max(1.5, float(getattr(cap, "startup_timeout", 1.5)))
+                raw = cap.read_frame(timeout=frame_timeout)
                 if not raw:
                     stall_count += 1
                     err_tail = cap.stderr_tail()
@@ -548,6 +550,7 @@ class MicStreamer:
                         )
                     cap.close()
                     cap = None
+                    got_first_frame = False
                     if self._stop_event.wait(0.2):
                         return True, "", None
                     cap = self._open_capture()
@@ -555,6 +558,7 @@ class MicStreamer:
                         return False, "Audio capture stalled repeatedly", cap
                     continue
                 stall_count = 0
+                got_first_frame = True
 
                 payload = convert_pcm16_to_target(
                     raw,

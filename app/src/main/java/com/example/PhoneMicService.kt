@@ -164,6 +164,7 @@ class PhoneMicService : Service() {
     @Volatile private var paused = false
     @Volatile private var connected = false
     @Volatile private var stopRequested = false
+    @Volatile private var isForegroundStarted = false
     @Volatile private var stateMessage = "Idle"
     @Volatile private var connectedLabel = "Connected"
     @Volatile private var generation = 0
@@ -308,7 +309,7 @@ class PhoneMicService : Service() {
     private fun setState(conn: Boolean, text: String) {
         connected = conn
         stateMessage = text
-        if (conn) {
+        if (conn && !paused && !text.startsWith("Paused")) {
             connectedLabel = text
         }
         sendState()
@@ -405,7 +406,7 @@ class PhoneMicService : Service() {
     fun pauseStreaming() {
         if (running) {
             paused = true
-            setState(false, "Paused")
+            setState(connected, "Paused")
             reportAudioLevel(0f, -60f, null)
         }
     }
@@ -413,7 +414,13 @@ class PhoneMicService : Service() {
     fun resumeStreaming() {
         if (running) {
             paused = false
-            val msg = if (pttMode && !pttPressed) "PTT Ready (Hold to Talk)" else if (connected) connectedLabel else "Streaming"
+            val msg = if (pttMode && !pttPressed) {
+                "PTT Ready (Hold to Talk)"
+            } else if (connectedLabel.isNotBlank()) {
+                connectedLabel
+            } else {
+                "Streaming"
+            }
             setState(connected, msg)
         }
     }
@@ -661,7 +668,10 @@ class PhoneMicService : Service() {
                     attempt++
                     totalPacketsDropped++
                     val waitSec = max(1, (backoffMs / 1000L).toInt())
-                    setState(false, "Reconnecting in ${waitSec}s (#$attempt)…")
+                    setState(
+                        false,
+                        if (paused) "Paused · Reconnecting in ${waitSec}s (#$attempt)…" else "Reconnecting in ${waitSec}s (#$attempt)…"
+                    )
                     var slept = 0L
                     while (running && !stopRequested && myGeneration == generation && slept < backoffMs) {
                         try {
@@ -755,22 +765,32 @@ class PhoneMicService : Service() {
         recorder = null
     }
 
-    private fun recoverSilentRecorder(preferredMicId: Int, frameBytes: Int) {
+    private fun recoverSilentRecorder(micSource: Int, preferredMicId: Int, frameBytes: Int) {
         try {
             recorder?.stop()
             recorder?.release()
-            val recBufSize = max(frameBytes * 4, AudioRecord.getMinBufferSize(
+            val encoding = actualFormat.toAndroidEncoding()
+            val recBufSize = max(
+                frameBytes * 4,
+                AudioRecord.getMinBufferSize(actualSampleRate, actualChannels.androidMask, encoding) * 2
+            )
+            var newRec = AudioRecord(
+                micSource,
                 actualSampleRate,
                 actualChannels.androidMask,
-                actualFormat.toAndroidEncoding()
-            ) * 2)
-            val newRec = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                actualSampleRate,
-                actualChannels.androidMask,
-                actualFormat.toAndroidEncoding(),
+                encoding,
                 recBufSize
             )
+            if (newRec.state != AudioRecord.STATE_INITIALIZED && micSource != MediaRecorder.AudioSource.MIC) {
+                newRec.release()
+                newRec = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    actualSampleRate,
+                    actualChannels.androidMask,
+                    encoding,
+                    recBufSize
+                )
+            }
             if (newRec.state == AudioRecord.STATE_INITIALIZED) {
                 applyPreferredMicDevice(newRec, preferredMicId)
                 recorder = newRec
@@ -830,8 +850,9 @@ class PhoneMicService : Service() {
                 Log.w(TAG, "TCP startRecording retry: ${e.message}")
             }
 
-            val connStatus = if (pttMode && !pttPressed) "PTT Ready (Hold to Talk)" else "Connected (TCP)"
-            setState(true, connStatus)
+            val connLabel = if (pttMode && !pttPressed) "PTT Ready (Hold to Talk)" else "Connected (TCP)"
+            connectedLabel = connLabel
+            setState(true, if (paused) "Paused" else connLabel)
 
             val ctrlThread = Thread({
                 val cmdBuf = ByteArray(4)
@@ -944,7 +965,7 @@ class PhoneMicService : Service() {
                         consecutiveSilence++
                         if (consecutiveSilence == 40) {
                             Log.w(TAG, "Silence detected in TCP stream, recovering recorder")
-                            recoverSilentRecorder(preferredMicId, payloadSize)
+                            recoverSilentRecorder(micSource, preferredMicId, payloadSize)
                         }
                     } else {
                         consecutiveSilence = 0
@@ -1023,8 +1044,9 @@ class PhoneMicService : Service() {
                 Log.w(TAG, "UDP startRecording retry: ${e.message}")
             }
 
-            val connStatus = if (pttMode && !pttPressed) "PTT Ready (Hold to Talk)" else "Sending (UDP)"
-            setState(true, connStatus)
+            val connLabel = if (pttMode && !pttPressed) "PTT Ready (Hold to Talk)" else "Sending (UDP)"
+            connectedLabel = connLabel
+            setState(true, if (paused) "Paused" else connLabel)
             Log.i(TAG, "Starting UDP stream to $address:$port (pm04=$useExtendedPm04, rate=${effectiveStreamRate()}, ch=${actualChannels.count}, fmt=${actualFormat.id})")
 
             val ctrlThread = Thread({
@@ -1144,7 +1166,7 @@ class PhoneMicService : Service() {
                     consecutiveSilence++
                     if (consecutiveSilence == 40) {
                         Log.w(TAG, "Silence detected in UDP stream, recovering recorder")
-                        recoverSilentRecorder(preferredMicId, payloadSize)
+                        recoverSilentRecorder(micSource, preferredMicId, payloadSize)
                     }
                 } else {
                     consecutiveSilence = 0
@@ -1340,14 +1362,23 @@ class PhoneMicService : Service() {
                 android.Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasMic) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (hasMic) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                    isForegroundStarted = true
+                } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIFICATION_ID, notification)
+                    isForegroundStarted = true
+                } else {
+                    Log.w(TAG, "Skipping foreground start on API 34+ without RECORD_AUDIO")
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
+                isForegroundStarted = true
             }
         } catch (e: Exception) {
             Log.e(TAG, "Foreground service start failed", e)
@@ -1355,6 +1386,7 @@ class PhoneMicService : Service() {
     }
 
     private fun stopForegroundCompat() {
+        isForegroundStarted = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {

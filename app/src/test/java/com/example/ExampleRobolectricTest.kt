@@ -471,4 +471,67 @@ class ExampleRobolectricTest {
       )
     )
   }
+
+  @Test
+  fun `viewModel updates isOverlayEnabled live when floating overlay updates preference`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val prefs = app.getSharedPreferences(PhoneMicViewModel.PREFS_NAME, Context.MODE_PRIVATE)
+    prefs.edit().clear().commit()
+
+    val vm = PhoneMicViewModel(app)
+    assertFalse(vm.uiState.value.isOverlayEnabled)
+
+    // Turning overlay on and closing via FloatingMicOverlayService SharedPreferences updates UI state live
+    prefs.edit().putBoolean(PhoneMicViewModel.PREF_OVERLAY, true).commit()
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertTrue(vm.uiState.value.isOverlayEnabled)
+
+    prefs.edit().putBoolean(PhoneMicViewModel.PREF_OVERLAY, false).commit()
+    org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    assertFalse(vm.uiState.value.isOverlayEnabled)
+  }
+
+  @Test
+  fun `phoneMicService guards start without mic permission and pause preserves connection status`() {
+    val controller = org.robolectric.Robolectric.buildService(PhoneMicService::class.java).create()
+    val service = controller.get()
+
+    // Starting on API 36 without RECORD_AUDIO must abort cleanly instead of throwing SecurityException
+    val startIntent = android.content.Intent(
+      ApplicationProvider.getApplicationContext(),
+      PhoneMicService::class.java
+    ).apply {
+      action = PhoneMicService.ACTION_START
+    }
+    service.onStartCommand(startIntent, 0, 1)
+    assertFalse(service.isRunning())
+    assertEquals("Microphone permission required", service.getStateMessage())
+
+    // Simulate active connected service and verify pause/resume preserves connected=true & Paused state
+    val runningField = PhoneMicService::class.java.getDeclaredField("running").apply { isAccessible = true }
+    val setStateMethod = PhoneMicService::class.java.getDeclaredMethod(
+      "setState",
+      Boolean::class.javaPrimitiveType,
+      String::class.java
+    ).apply { isAccessible = true }
+
+    runningField.setBoolean(service, true)
+    setStateMethod.invoke(service, true, "Connected · TCP")
+    assertTrue(service.isConnected())
+
+    service.pauseStreaming()
+    assertTrue(service.isPaused())
+    assertTrue(service.isConnected())
+    assertEquals("Paused", service.getStateMessage())
+    assertTrue(PhoneMicService.serviceSnapshot.value.connected)
+    assertEquals("Paused", PhoneMicService.serviceSnapshot.value.message)
+
+    service.resumeStreaming()
+    assertFalse(service.isPaused())
+    assertTrue(service.isConnected())
+    assertEquals("Connected · TCP", service.getStateMessage())
+
+    runningField.setBoolean(service, false)
+    controller.destroy()
+  }
 }

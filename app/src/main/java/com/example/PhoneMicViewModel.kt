@@ -129,7 +129,7 @@ data class PhoneMicUiState(
 class PhoneMicViewModel(application: Application) : AndroidViewModel(application), PhoneMicService.Listener {
 
     companion object {
-        private const val PREFS_NAME = "PhoneMicSettings"
+        internal const val PREFS_NAME = "PhoneMicSettings"
         private const val PREF_IP = "ip"
         private const val PREF_WIFI_IP = "wifi_ip"
         private const val PREF_USB_IP = "usb_ip"
@@ -139,7 +139,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         private const val PREF_MIC = "mic"
         private const val PREF_GAIN = "gain"
         private const val PREF_KEEP_SCREEN_AWAKE = "keep_screen_awake"
-        private const val PREF_OVERLAY = "floating_overlay"
+        internal const val PREF_OVERLAY = "floating_overlay"
         private const val PREF_AUDIO_QUALITY = "audio_quality"
         private const val PREF_SAMPLE_RATE = "sample_rate_hz"
         private const val PREF_AUDIO_FORMAT = "audio_format"
@@ -243,10 +243,20 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private val overlayPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+        if (key == PREF_OVERLAY) {
+            val enabled = sp.getBoolean(PREF_OVERLAY, false)
+            _uiState.update { current ->
+                if (current.isOverlayEnabled == enabled) current else current.copy(isOverlayEnabled = enabled)
+            }
+        }
+    }
+
     init {
         checkBatteryOptimization()
         checkPermissions()
         refreshAvailableMics()
+        prefs.registerOnSharedPreferenceChangeListener(overlayPrefListener)
         try {
             val am = application.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             am?.registerAudioDeviceCallback(audioDeviceCallback, uiHandler)
@@ -903,6 +913,9 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         stopElapsedTicker()
+        try {
+            prefs.unregisterOnSharedPreferenceChangeListener(overlayPrefListener)
+        } catch (_: Exception) {}
         try {
             val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             am?.unregisterAudioDeviceCallback(audioDeviceCallback)

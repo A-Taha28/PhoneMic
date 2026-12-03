@@ -112,6 +112,16 @@ def resample_linear_to_48k(x: np.ndarray, sample_rate: int) -> np.ndarray:
     return np.interp(x_eval, xp, x).astype(np.float32)
 
 
+def _is_digital_silence(pcm, fmt_code: int = FMT_PCM_16) -> bool:
+    """Fast check for exact digital silence payloads (mute keepalives)."""
+    if not pcm:
+        return False
+    fill = b"\x80" if fmt_code == FMT_PCM_8 else b"\x00"
+    if isinstance(pcm, (bytes, bytearray)):
+        return not pcm.strip(fill)
+    return not bytes(pcm).strip(fill)
+
+
 class ClientSession:
     def __init__(self, addr, transport, sample_rate, jb, channels=1, fmt_code=FMT_PCM_16):
         self.addr = addr
@@ -179,6 +189,7 @@ class Stats:
         self.last_packet = 0.0
         self.last_arrival = 0.0
         self.last_seq = None
+        self._suppress_next_jitter = False
         self.plc_frames = 0
         self.underruns = 0       # sound-card ring starved while streaming
         self.dropped_drift = 0
@@ -288,6 +299,18 @@ class JitterBuffer:
     def _oldest(self):
         base = self.next_seq
         return min(self.frames, key=lambda s: (s - base) & MASK32)
+
+    def note_keepalive(self, seq) -> bool:
+        """Advance expected sequence across sparse mute keepalives without waking an idle buffer."""
+        if seq is None:
+            return False
+        with self.lock:
+            if self.idle and not self.frames:
+                self.next_seq = (seq + 1) & MASK32
+                self._late_run = 0
+                self.misses = 0
+                return True
+        return False
 
     def push(self, seq, pcm):
         """seq=None for header-less (raw / TCP) audio."""
@@ -1629,8 +1652,16 @@ class Receiver:
                     self._transfer_jb_state(session.jb, self.jb)
                     session.jb = self.jb
 
-            # Single push to this session's JitterBuffer (primary session owns self.jb directly)
-            session.jb.push(seq, pcm)
+            # Single push to this session's JitterBuffer (primary session owns self.jb directly).
+            # Sparse digital-silence keepalives during mute/pause keep session alive without waking an idle buffer.
+            dt_prev = (now - st.last_arrival) if st.last_arrival > 0 else 0.0
+            is_keepalive = _is_digital_silence(pcm, fmt_code) and (
+                self.paused or (dt_prev >= 0.25 and session.jb.idle)
+            )
+            if not is_new_primary and is_keepalive and session.jb.note_keepalive(seq):
+                pass
+            else:
+                session.jb.push(seq, pcm)
 
         # Primary client metadata & stats assignment
         if is_new_primary:
@@ -1649,13 +1680,30 @@ class Receiver:
         st.bytes += len(pcm)
         st.last_packet = now
 
-        # sequence accounting + RFC3550-style jitter
-        if seq is not None:
+        # sequence accounting + RFC3550-style jitter (skip sparse mute keepalives & first resume packet)
+        if not is_new_primary and is_keepalive:
+            st._suppress_next_jitter = True
+            if seq is not None:
+                if st.last_seq is not None:
+                    step = (seq - st.last_seq) & MASK32
+                    if 1 <= step < 1000:
+                        st.lost += step - 1
+                        st.last_seq = seq
+                    elif step > 0xFFFFF000:
+                        st.reordered += 1
+                        st.lost = max(0, st.lost - 1)
+                    elif step != 0:
+                        st.last_seq = seq
+                else:
+                    st.last_seq = seq
+        elif seq is not None:
             if st.last_seq is not None:
                 step = (seq - st.last_seq) & MASK32
                 if 1 <= step < 1000:
                     st.lost += step - 1
-                    if st.last_arrival and step < 50:
+                    if st._suppress_next_jitter:
+                        st._suppress_next_jitter = False
+                    elif st.last_arrival and step < 50:
                         d = (now - st.last_arrival) * 1000.0 - step * FRAME_MS
                         st.jitter_ms += (abs(d) - st.jitter_ms) / 16.0
                     st.last_seq = seq
@@ -1665,11 +1713,15 @@ class Receiver:
                     st.reordered += 1
                     st.lost = max(0, st.lost - 1)
                 else:
+                    st._suppress_next_jitter = False
                     st.last_seq = seq
             else:
+                st._suppress_next_jitter = False
                 st.last_seq = seq
         else:
-            if st.last_arrival:
+            if st._suppress_next_jitter:
+                st._suppress_next_jitter = False
+            elif st.last_arrival:
                 d = (now - st.last_arrival) * 1000.0 - len(pcm) * 500.0 / SAMPLE_RATE
                 st.jitter_ms += (abs(d) - st.jitter_ms) / 16.0
         st.last_arrival = now
@@ -1928,7 +1980,8 @@ class Receiver:
                     self._after_gap = True
             else:                                           # packet lost: repeat + fade the last block
                 self._plc_run += 1
-                self.stats.plc_frames += 1
+                if not self.paused:
+                    self.stats.plc_frames += 1
                 base = self._last_raw
                 if base is None or audio_cfg["plc_mode"] == "silence" or self._plc_run > 2:
                     x = _ZERO_FRAME

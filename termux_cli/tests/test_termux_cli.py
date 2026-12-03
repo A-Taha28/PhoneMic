@@ -11,10 +11,12 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -36,6 +38,7 @@ from phonemic_tx import (  # noqa: E402
     settings_menu,
     streamer,
     tui,
+    updater,
 )
 
 
@@ -763,6 +766,235 @@ def test_termux_api_reports_true_hw_capture_rate_and_channels():
                 finally:
                     cap.close()
 
+
+
+def test_posix_key_swallows_escape_sequences_and_pulse_hw_spec():
+    def poll_seq(seq_str):
+        chars = list(seq_str)
+        return tui._read_posix_key(
+            lambda _t: bool(chars),
+            lambda n: ("".join(chars[:n]), chars.__delitem__(slice(0, n)))[0],
+            timeout=0.0,
+        )
+
+    for esc in ("\x1b[C", "\x1b[F", "\x1b[A", "\x1b[15~", "\x1bOP"):
+        assert poll_seq(esc) == "", repr(esc)
+    assert poll_seq("c") == "c"
+    assert poll_seq("m") == "m"
+
+    # PulseAudio sample spec parser & CaptureStream propagation
+    assert audio_backends._parse_pulse_sample_spec("s16le 2ch 44100Hz") == (2, 44100)
+    assert audio_backends._parse_pulse_sample_spec("float32le 1ch 48000Hz") == (1, 48000)
+    assert audio_backends._parse_pulse_sample_spec("invalid") == (1, 48000)
+
+    fake_pactl = (
+        "0\tOpenSL_ES_source\tmodule-sles-source.c\ts16le 2ch 44100Hz\tRUNNING\n"
+    )
+    with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/pactl" if name == "pactl" else None), \
+         mock.patch.object(audio_backends, "_ensure_pulse_daemon", return_value=(True, "ok")), \
+         mock.patch.object(audio_backends, "_run_quick", return_value=(0, fake_pactl, "")):
+        devs = audio_backends._list_pulse_sources()
+        assert len(devs) == 1
+        assert devs[0].default_rate == 44100 and devs[0].channels == 2
+
+
+def test_termux_api_startup_timeout_and_stale_temp_sweep():
+    with tempfile.TemporaryDirectory() as tmp:
+        old_amr = os.path.join(tmp, "phonemic_mic_old.amr")
+        fresh_amr = os.path.join(tmp, "phonemic_mic_fresh.amr")
+        other = os.path.join(tmp, "unrelated.txt")
+        for p in (old_amr, fresh_amr, other):
+            with open(p, "wb") as f:
+                f.write(b"x")
+        stale_ts = time.time() - 180.0
+        os.utime(old_amr, (stale_ts, stale_ts))
+        audio_backends._sweep_stale_termux_api_temps([tmp], max_age_sec=60.0)
+        assert not os.path.exists(old_amr)
+        assert os.path.exists(fresh_amr)
+        assert os.path.exists(other)
+
+    # MicStreamer applies capture.startup_timeout (4.5s) on first read, then 1.5s steady-state
+    observed_timeouts = []
+
+    class _SlowFirstCapture(_FakeCapture):
+        def __init__(self, rate, channels):
+            super().__init__(rate, channels, backend_name="termux-api")
+            self.startup_timeout = 4.5
+
+        def read_frame(self, timeout=1.5):
+            observed_timeouts.append(timeout)
+            return super().read_frame(timeout=timeout)
+
+    udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_srv.bind(("127.0.0.1", 0))
+    udp_port = udp_srv.getsockname()[1]
+    cfg = streamer.StreamConfig(
+        host="127.0.0.1",
+        port=udp_port,
+        transport="udp",
+        sample_rate=48000,
+        channels=1,
+        wakelock=False,
+    )
+    st = streamer.MicStreamer(cfg, capture_factory=lambda **kw: _SlowFirstCapture(kw["rate"], kw["channels"]))
+    st.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while len(observed_timeouts) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(observed_timeouts) >= 2
+        assert observed_timeouts[0] >= 4.0, observed_timeouts
+        assert observed_timeouts[1] == 1.5, observed_timeouts
+    finally:
+        st.stop()
+        udp_srv.close()
+
+
+def test_self_updater_release_and_git_modes():
+    assert updater.is_newer_version("v1.4.4", "1.4.3")
+    assert updater.is_newer_version("1.5.0", "1.4.9")
+    assert not updater.is_newer_version("v1.4.3", "1.4.3")
+    assert not updater.is_newer_version("1.4.2", "1.4.3")
+    assert updater.is_newer_version("1.5.0", "1.5.0-rc1")
+    assert not updater.is_newer_version("1.5.0-rc1", "1.5.0")
+    assert updater.normalize_repo_slug("https://github.com/Taha4727/PhoneMic.git") == "Taha4727/PhoneMic"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        install_dir = tmp_p / "PhoneMic-Termux-CLI"
+        pkg_dir = install_dir / "phonemic_tx"
+        pkg_dir.mkdir(parents=True)
+        (install_dir / "phonemic").write_text("#!/usr/bin/env python3\n# old\n", encoding="utf-8")
+        (pkg_dir / "__init__.py").write_text('VERSION = "1.4.3"\n', encoding="utf-8")
+
+        prefix_dir = tmp_p / "usr"
+        (prefix_dir / "bin").mkdir(parents=True)
+
+        # Build a release tarball containing v1.4.4
+        src_bundle = tmp_p / "src" / "PhoneMic-Termux-CLI"
+        (src_bundle / "phonemic_tx").mkdir(parents=True)
+        (src_bundle / "phonemic").write_text("#!/usr/bin/env python3\n# v1.4.4\n", encoding="utf-8")
+        (src_bundle / "phonemic_termux.py").write_text("# compat\n", encoding="utf-8")
+        (src_bundle / "setup_termux.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        (src_bundle / "README.md").write_text("# updated\n", encoding="utf-8")
+        (src_bundle / "phonemic_tx" / "__init__.py").write_text('VERSION = "1.4.4"\n', encoding="utf-8")
+
+        tar_path = tmp_p / "PhoneMic-Termux-CLI.tar.gz"
+        with tarfile.open(tar_path, "w:gz") as tf:
+            tf.add(src_bundle, arcname="PhoneMic-Termux-CLI")
+        tar_bytes = tar_path.read_bytes()
+
+        release_json = json.dumps({
+            "tag_name": "v1.4.4",
+            "name": "PhoneMic v1.4.4",
+            "html_url": "https://github.com/Taha4727/PhoneMic/releases/tag/v1.4.4",
+            "assets": [
+                {
+                    "name": "PhoneMic-Termux-CLI.tar.gz",
+                    "browser_download_url": "https://github.com/Taha4727/PhoneMic/releases/download/v1.4.4/PhoneMic-Termux-CLI.tar.gz",
+                }
+            ],
+        }).encode("utf-8")
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def fake_urlopen(req, timeout=10.0):  # noqa: ARG001
+            url = getattr(req, "full_url", str(req))
+            if "api.github.com" in url:
+                return _FakeResp(release_json)
+            return _FakeResp(tar_bytes)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            # 1) --check does not modify files
+            chk, res = updater.perform_update(
+                check_only=True,
+                repo="Taha4727/PhoneMic",
+                method="release",
+                install_dir=install_dir,
+                prefix_dir=prefix_dir,
+            )
+            assert chk.update_available and chk.latest_version == "1.4.4"
+            assert res is None
+            assert 'VERSION = "1.4.3"' in (pkg_dir / "__init__.py").read_text(encoding="utf-8")
+
+            # 2) Confirmed update installs new files & refreshes $PREFIX/bin wrappers
+            chk2, res2 = updater.perform_update(
+                auto_yes=True,
+                repo="Taha4727/PhoneMic",
+                method="release",
+                install_dir=install_dir,
+                prefix_dir=prefix_dir,
+            )
+            assert chk2.update_available
+            assert res2 is not None and res2.updated and res2.new_version == "1.4.4"
+            assert 'VERSION = "1.4.4"' in (pkg_dir / "__init__.py").read_text(encoding="utf-8")
+            assert "# v1.4.4" in (install_dir / "phonemic").read_text(encoding="utf-8")
+            wrapper = prefix_dir / "bin" / "phonemic"
+            assert wrapper.is_file() and str(install_dir / "phonemic") in wrapper.read_text(encoding="utf-8")
+
+        # 3) Path traversal archive must be blocked
+        bad_tar = tmp_p / "evil.tar.gz"
+        with tarfile.open(bad_tar, "w:gz") as tf:
+            info = tarfile.TarInfo("../evil.py")
+            data = b"print(1)"
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+        try:
+            updater._safe_extract_tar_gz(bad_tar, tmp_p / "out")
+            raise AssertionError("Expected traversal tar entry to be rejected")
+        except updater.UpdateError:
+            pass
+
+        # 4) CLI `phonemic update --check --json` works cleanly
+        buf = io.StringIO()
+        fake_check = updater.UpdateCheckResult(
+            repo="Taha4727/PhoneMic",
+            current_version="1.4.3",
+            latest_version="1.4.5",
+            update_available=True,
+            install_dir=str(install_dir),
+            install_mode="release",
+            release=updater.ReleaseInfo(
+                tag_name="v1.4.5",
+                version="1.4.5",
+                name="PhoneMic v1.4.5",
+                html_url="https://github.com/Taha4727/PhoneMic/releases/tag/v1.4.5",
+                asset_name="PhoneMic-Termux-CLI.tar.gz",
+                download_url="https://example.invalid/asset.tar.gz",
+            ),
+        )
+        with mock.patch.object(cli, "perform_update", return_value=(fake_check, None)), \
+             redirect_stdout(buf):
+            assert cli.main(["update", "--check", "--json"]) == 0
+        cli_payload = json.loads(buf.getvalue())
+        assert cli_payload["ok"] is True
+        assert cli_payload["check"]["latest_version"] == "1.4.5"
+
+        # 5) Git update refuses dirty repo without --force, succeeds when clean
+        dirty_proc = mock.Mock(returncode=0, stdout=" M phonemic_tx/cli.py\n", stderr="")
+        with mock.patch("subprocess.run", return_value=dirty_proc):
+            try:
+                updater.apply_git_update(install_dir, install_dir, force=False, prefix_dir=prefix_dir)
+                raise AssertionError("Expected dirty git checkout to raise UpdateError")
+            except updater.UpdateError:
+                pass
+
+        git_responses = [
+            mock.Mock(returncode=0, stdout="", stderr=""),           # git status --porcelain
+            mock.Mock(returncode=0, stdout="aaa111\n", stderr=""),   # rev-parse HEAD before
+            mock.Mock(returncode=0, stdout="Updating aaa..bbb\n", stderr=""),  # git pull --ff-only
+            mock.Mock(returncode=0, stdout="bbb222\n", stderr=""),   # rev-parse HEAD after
+        ]
+        with mock.patch("subprocess.run", side_effect=git_responses):
+            changed, ver, detail = updater.apply_git_update(
+                install_dir, install_dir, force=False, prefix_dir=prefix_dir
+            )
+            assert changed is True and ver == "1.4.4" and "Updating" in detail
 
 
 if __name__ == "__main__":

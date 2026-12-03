@@ -304,6 +304,147 @@ def test_cli_pm04_formats():
         phonemic_cli.sd = orig_sd
 
 
+def test_cli_keypoller_swallows_escape_sequences():
+    def run_seq(seq_str):
+        chars = list(seq_str)
+
+        def wait_fn(_t):
+            return bool(chars)
+
+        def read_fn(n):
+            out = "".join(chars[:n])
+            del chars[:n]
+            return out
+
+        return phonemic_cli._read_posix_key(wait_fn, read_fn, timeout=0.0)
+
+    # Arrow keys / Home / End / Function keys must be swallowed completely (never trigger C/F/P/M)
+    for esc in ("\x1b[C", "\x1b[F", "\x1b[A", "\x1b[15~", "\x1bOP"):
+        assert run_seq(esc) is None, repr(esc)
+    # Normal keys still decode uppercase
+    assert run_seq("c") == "C"
+    assert run_seq("p") == "P"
+    assert run_seq("+") == "+"
+
+
+def test_cli_client_stream_locking_and_snapshot():
+    import threading
+    cs = phonemic_cli.ClientStream(("192.168.1.10", 5001), sample_rate=48000)
+    errors = []
+
+    def writer():
+        try:
+            for seq in range(50):
+                cs.push(b"\x00" * 960, 48000, seq=seq)
+        except Exception as exc:
+            errors.append(exc)
+
+    def reader():
+        try:
+            for _ in range(50):
+                snap = cs.snapshot()
+                assert "packet_count" in snap and "buffer_ms" in snap
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=writer)
+    t2 = threading.Thread(target=reader)
+    t1.start()
+    t2.start()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert not errors, errors
+    assert cs.snapshot()["packet_count"] == 50
+
+    cs.reset_stats()
+    snap = cs.snapshot()
+    assert snap["packet_count"] == 0 and snap["lost_packets"] == 0
+
+
+def test_cli_remote_control_udp_and_tcp():
+    # UDP control dispatch on toggle_mute / set_muted
+    rx_u = phonemic_cli.CliReceiver(port=0, use_tcp=False)
+    sent_udp = []
+
+    class _FakeUdpSock:
+        def sendto(self, data, addr):
+            sent_udp.append((data, addr))
+
+    client_addr = ("192.168.1.77", 54321)
+    rx_u._udp_sock = _FakeUdpSock()
+    rx_u.clients[client_addr] = phonemic_cli.ClientStream(client_addr)
+    assert rx_u.toggle_mute() is True
+    assert rx_u.toggle_mute() is False
+    assert sent_udp == [(b"PMP1", client_addr), (b"PMR1", client_addr)], sent_udp
+
+    # TCP control dispatch over loopback TCP sockets
+    s_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s_srv.bind(("127.0.0.1", 0))
+    s_srv.listen(1)
+    port = s_srv.getsockname()[1]
+    c_peer = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+    c_srv, c_addr = s_srv.accept()
+    c_peer.settimeout(1.0)
+    try:
+        rx_t = phonemic_cli.CliReceiver(port=port, use_tcp=True)
+        with rx_t._tcp_lock:
+            rx_t._tcp_conns.add(c_srv)
+            rx_t._tcp_conns_by_addr[c_addr] = c_srv
+        assert rx_t.set_muted(True) is True
+        assert c_peer.recv(4) == b"PMP1"
+        assert rx_t.set_muted(False) is False
+        assert c_peer.recv(4) == b"PMR1"
+    finally:
+        c_srv.close()
+        c_peer.close()
+        s_srv.close()
+
+
+def test_cli_output_stereo_and_latency_fallback():
+    class _MockStream:
+        def __init__(self, **kw):
+            self.kw = kw
+            self.started = False
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.started = False
+
+        def close(self):
+            self.started = False
+
+    attempts = []
+
+    class _StereoOnlySd:
+        default = type("D", (), {"device": (0, 0)})()
+
+        @staticmethod
+        def query_devices():
+            return [{"name": "StereoOnly Sink", "max_output_channels": 2}]
+
+        @staticmethod
+        def OutputStream(**kw):
+            attempts.append((kw["channels"], kw["blocksize"], kw["latency"]))
+            # Reject mono (channels=1) and blocksize=480 on channels=2; succeed on (2, 0, "low")
+            if kw["channels"] == 1 or kw["blocksize"] != 0:
+                raise RuntimeError("Invalid number of channels / buffer size")
+            return _MockStream(**kw)
+
+    orig_sd = phonemic_cli.sd
+    phonemic_cli.sd = _StereoOnlySd
+    try:
+        rx = phonemic_cli.CliReceiver(port=0)
+        rx._start_main_audio()
+        assert rx.main_stream is not None and rx.main_stream.started
+        assert rx.main_channels == 2
+        assert (1, 480, "low") in attempts and (2, 0, "low") in attempts
+        rx.stop()
+    finally:
+        phonemic_cli.sd = orig_sd
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

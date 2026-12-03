@@ -142,8 +142,44 @@ def parse_args(argv):
     return p.parse_args(argv)
 
 
+_CONSOLE_FLAGS = frozenset({
+    "--cli", "--no-gui", "--check", "--list-devices", "--selftest", "--version",
+    "--virtual-mic-status", "--create-virtual-mic", "--remove-virtual-mic",
+    "-h", "--help",
+})
+
+
+def _ensure_windows_console(argv, force: bool = False, _is_win=None, _frozen=None, _k32=None, _open_fn=open) -> bool:
+    """On frozen Windows GUI builds (`console=False`), attach/allocate a console for CLI invocations."""
+    is_win = system.IS_WIN if _is_win is None else bool(_is_win)
+    frozen = getattr(sys, "frozen", False) if _frozen is None else bool(_frozen)
+    if not is_win or not frozen:
+        return False
+    if not force and not any(str(a).split("=", 1)[0] in _CONSOLE_FLAGS for a in (argv or ())):
+        return False
+    try:
+        if _k32 is None:
+            import ctypes
+            _k32 = ctypes.windll.kernel32
+        attached = bool(_k32.AttachConsole(-1))
+        if not attached:
+            attached = bool(_k32.AllocConsole())
+        if attached:
+            if sys.stdout is None:
+                sys.stdout = _open_fn("CONOUT$", "w", encoding="utf-8", buffering=1)
+            if sys.stderr is None:
+                sys.stderr = _open_fn("CONOUT$", "w", encoding="utf-8", buffering=1)
+            if sys.stdin is None:
+                sys.stdin = _open_fn("CONIN$", "r", encoding="utf-8")
+        return attached
+    except Exception:
+        return False
+
+
 def main(argv=None):
-    args = parse_args(sys.argv[1:] if argv is None else argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    _ensure_windows_console(raw_argv)
+    args = parse_args(raw_argv)
     if args.version:
         print(f"{APP_NAME} {VERSION}")
         return 0
@@ -178,6 +214,7 @@ def main(argv=None):
         try:
             import tkinter  # noqa: F401
         except Exception:
+            _ensure_windows_console(raw_argv, force=True)
             print("tkinter is not available - falling back to console mode.")
             use_gui = False
 

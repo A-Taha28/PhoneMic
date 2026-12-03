@@ -109,6 +109,19 @@ phonemic --host 192.168.1.42 --headless
 phonemic --host 192.168.1.42 --json
 ```
 
+### 7. Updating from GitHub (`phonemic update`)
+
+```bash
+# Check GitHub Releases (or pull git checkout if cloned) and update in place:
+phonemic update
+
+# Only check whether a newer release is available:
+phonemic update --check
+
+# Update without confirmation prompt (preserves saved config.json):
+phonemic update --yes
+```
+
 ### Command Reference
 
 | Command | Purpose |
@@ -122,6 +135,7 @@ phonemic --host 192.168.1.42 --json
 | `phonemic devices` | List detected capture backends, PulseAudio sources, and local IPs |
 | `phonemic check` | Quick capture backend inspection and setup advice |
 | `phonemic info` | Show hardware, network, protocol, and saved config details |
+| `phonemic update` | Check `github.com/Taha4727/PhoneMic` and self-update while preserving config |
 
 ---
 

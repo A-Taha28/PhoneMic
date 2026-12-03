@@ -427,6 +427,36 @@ def snapshot_to_dict(snap: TelemetrySnapshot) -> dict:
     }
 
 
+def _read_posix_key(wait_fn, read_fn, timeout: float = 0.08) -> str:
+    """Read one logical key, swallowing ANSI/CSI/SS3 escape sequences (arrows, Home/End, F-keys)."""
+    if not wait_fn(timeout):
+        return ""
+    ch = read_fn(1)
+    if not ch:
+        return ""
+    if ch != "\x1b":
+        return ch
+
+    # Drain trailing escape sequence bytes cleanly so e.g. Right Arrow (\x1b[C) never triggers 'C'
+    if wait_fn(0.015):
+        nxt = read_fn(1)
+        if nxt in ("[", "O"):
+            for _ in range(16):
+                if not wait_fn(0.015):
+                    break
+                b = read_fn(1)
+                if not b:
+                    break
+                if ("A" <= b <= "Z") or ("a" <= b <= "z") or b == "~":
+                    break
+        else:
+            # Drain any leftover short Meta sequence byte
+            while wait_fn(0.005):
+                if not read_fn(1):
+                    break
+    return ""
+
+
 class _RawKeyReader:
     """Non-blocking single-key reader for POSIX terminals (Termux/Linux)."""
 
@@ -471,10 +501,12 @@ class _RawKeyReader:
             time.sleep(timeout)
             return ""
         try:
-            r, _, _ = select.select([self._fd], [], [], timeout)
-            if r:
-                ch = os.read(self._fd, 1).decode("utf-8", errors="ignore")
-                return ch
+            fd = self._fd
+            return _read_posix_key(
+                lambda t: bool(select.select([fd], [], [], t)[0]),
+                lambda n: os.read(fd, n).decode("utf-8", errors="ignore"),
+                timeout=timeout,
+            )
         except Exception:
             time.sleep(timeout)
         return ""

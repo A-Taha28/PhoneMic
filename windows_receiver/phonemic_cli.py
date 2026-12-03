@@ -42,6 +42,8 @@ VERSION = "1.4.3"
 DEFAULT_PORT = 5001
 DISCOVERY_PROBE = b"PM_DISCOVER"
 DISCOVERY_REPLY = b"PMA1"
+CMD_PAUSE = b"PMP1"
+CMD_RESUME = b"PMR1"
 FRAME_48K = 480       # 10 ms at 48 kHz
 FRAME_24K = 240       # 10 ms at 24 kHz
 FRAME_16K = 160       # 10 ms at 16 kHz
@@ -126,6 +128,35 @@ def enable_ansi():
 # -----------------------------------------------------------------------------
 # Cross-Platform Non-Blocking Keyboard Input
 # -----------------------------------------------------------------------------
+def _read_posix_key(wait_fn, read_fn, timeout: float = 0.0):
+    """Read one logical key, swallowing ANSI/CSI/SS3 escape sequences (arrows, Home/End, F-keys)."""
+    if not wait_fn(timeout):
+        return None
+    ch = read_fn(1)
+    if not ch:
+        return None
+    if ch != "\x1b":
+        return ch.upper()
+
+    # Drain trailing escape sequence bytes cleanly so e.g. Right Arrow (\x1b[C) or End (\x1b[F) never triggers hotkeys
+    if wait_fn(0.015):
+        nxt = read_fn(1)
+        if nxt in ("[", "O"):
+            for _ in range(16):
+                if not wait_fn(0.015):
+                    break
+                b = read_fn(1)
+                if not b:
+                    break
+                if ("A" <= b <= "Z") or ("a" <= b <= "z") or b == "~":
+                    break
+        else:
+            while wait_fn(0.005):
+                if not read_fn(1):
+                    break
+    return None
+
+
 class KeyPoller:
     def __init__(self):
         self.is_windows = os.name == "nt"
@@ -168,12 +199,14 @@ class KeyPoller:
             return None
         else:
             import select
-            if sys.stdin.isatty():
+            if sys.stdin is not None and sys.stdin.isatty():
                 try:
-                    dr, _, _ = select.select([sys.stdin], [], [], 0)
-                    if dr:
-                        ch = sys.stdin.read(1)
-                        return ch.upper()
+                    fd = sys.stdin.fileno()
+                    return _read_posix_key(
+                        lambda t: bool(select.select([fd], [], [], t)[0]),
+                        lambda n: os.read(fd, n).decode("latin1", errors="ignore"),
+                        timeout=0.0,
+                    )
                 except Exception:
                     return None
             return None
@@ -508,6 +541,7 @@ class ClientStream:
         self.current_peak = 0.0
         self.current_db = -60.0
         self.buffering = True
+        self.lock = threading.Lock()
 
         # Bandwidth calculation (sliding 1-sec window)
         self.rate_bytes = 0
@@ -516,44 +550,47 @@ class ClientStream:
 
     def push(self, pcm_bytes: bytes, sample_rate: int, seq: int = -1, channels: int = 1, fmt_code: int = FMT_PCM_16):
         now = time.monotonic()
-        self.last_seen = now
-        self.packet_count += 1
+        ch_norm = 2 if channels == 2 else 1
         nbytes = len(pcm_bytes)
-        self.bytes_count += nbytes
-        self.rate_bytes += nbytes
-        self.sample_rate = sample_rate
-        self.channels = 2 if channels == 2 else 1
-        self.fmt_code = fmt_code
+        with self.lock:
+            self.last_seen = now
+            self.packet_count += 1
+            self.bytes_count += nbytes
+            self.rate_bytes += nbytes
+            self.sample_rate = sample_rate
+            self.channels = ch_norm
+            self.fmt_code = fmt_code
 
-        # Sequence gap check (uint32 sequence numbers)
-        if seq >= 0 and self.last_seq >= 0:
-            diff = (seq - self.last_seq) & MASK32
-            if 1 < diff < 1000:
-                self.lost_packets += (diff - 1)
-        if seq >= 0:
-            self.last_seq = seq
+            # Sequence gap check (uint32 sequence numbers)
+            if seq >= 0 and self.last_seq >= 0:
+                diff = (seq - self.last_seq) & MASK32
+                if 1 < diff < 1000:
+                    self.lost_packets += (diff - 1)
+            if seq >= 0:
+                self.last_seq = seq
 
-        # Calculate bit-rate
-        dt = now - self.last_rate_calc
-        if dt >= 1.0:
-            self.kbps = (self.rate_bytes * 8.0) / (dt * 1000.0)
-            self.rate_bytes = 0
-            self.last_rate_calc = now
+            # Calculate bit-rate
+            dt = now - self.last_rate_calc
+            if dt >= 1.0:
+                self.kbps = (self.rate_bytes * 8.0) / (dt * 1000.0)
+                self.rate_bytes = 0
+                self.last_rate_calc = now
 
-        self.queue.append((pcm_bytes, sample_rate, self.channels, fmt_code))
-        if self.buffering and len(self.queue) >= self.target_packets:
-            self.buffering = False
+            self.queue.append((pcm_bytes, sample_rate, ch_norm, fmt_code))
+            if self.buffering and len(self.queue) >= self.target_packets:
+                self.buffering = False
 
     def pop_48k(self) -> np.ndarray:
-        if self.buffering:
-            return _ZERO_FRAME
-        if not self.queue:
-            self.buffering = True
-            self.current_peak = 0.0
-            self.current_db = -60.0
-            return _ZERO_FRAME
+        with self.lock:
+            if self.buffering:
+                return _ZERO_FRAME
+            if not self.queue:
+                self.buffering = True
+                self.current_peak = 0.0
+                self.current_db = -60.0
+                return _ZERO_FRAME
+            pcm, sr, ch, fmt_code = self.queue.popleft()
 
-        pcm, sr, ch, fmt_code = self.queue.popleft()
         bps = FMT_BYTES_PER_SAMPLE.get(fmt_code, 2)
         stride = ch * bps
         usable = len(pcm) - (len(pcm) % stride)
@@ -592,18 +629,50 @@ class ClientStream:
             samples = samples[:FRAME_48K]
 
         peak = float(np.max(np.abs(samples)))
-        self.current_peak = peak
-        self.current_db = 20.0 * float(np.log10(peak)) if peak > 1e-4 else -60.0
+        db = 20.0 * float(np.log10(peak)) if peak > 1e-4 else -60.0
+        with self.lock:
+            self.current_peak = peak
+            self.current_db = db
         return samples
+
+    def reset_stats(self):
+        with self.lock:
+            self.packet_count = 0
+            self.lost_packets = 0
+            self.bytes_count = 0
+            self.rate_bytes = 0
+            self.kbps = 0.0
+            self.last_rate_calc = time.monotonic()
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            secs = max(0, int(time.monotonic() - self.connected_at))
+            m, s = divmod(secs, 60)
+            h, m = divmod(m, 60)
+            dur = f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+            return {
+                "addr": self.addr,
+                "ip": self.ip,
+                "port": self.port,
+                "sample_rate": self.sample_rate,
+                "channels": self.channels,
+                "current_db": self.current_db,
+                "kbps": self.kbps,
+                "buffer_ms": len(self.queue) * 10.0,
+                "packet_count": self.packet_count,
+                "lost_packets": self.lost_packets,
+                "duration_str": dur,
+            }
 
     @property
     def buffer_ms(self) -> float:
         # Each frame is 10 ms
-        return len(self.queue) * 10.0
+        with self.lock:
+            return len(self.queue) * 10.0
 
     @property
     def duration_str(self) -> str:
-        secs = int(time.monotonic() - self.connected_at)
+        secs = max(0, int(time.monotonic() - self.connected_at))
         m, s = divmod(secs, 60)
         h, m = divmod(m, 60)
         return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
@@ -644,10 +713,13 @@ class CliReceiver:
         self._wake_event = threading.Event()
         self._cb_epoch = 0
         self._mix_sum = np.empty(FRAME_48K, dtype=np.float32) if np is not None else None
+        self._main_cb_buf = np.zeros(FRAME_48K * 8, dtype=np.float32) if np is not None else None
+        self._mon_cb_buf = np.zeros(FRAME_48K * 8, dtype=np.float32) if np is not None else None
 
         # Thread / socket tracking for deterministic shutdown
         self._tcp_lock = threading.Lock()
         self._tcp_conns = set()
+        self._tcp_conns_by_addr = {}
         self._tcp_threads = []
         self._net_thread = None
         self._mixer_thread = None
@@ -659,6 +731,8 @@ class CliReceiver:
         # Output Streams
         self.main_stream = None
         self.monitor_stream = None
+        self.main_channels = 1
+        self.monitor_channels = 1
         self.main_dev_info = "None"
         self.monitor_dev_info = "None"
 
@@ -692,6 +766,7 @@ class CliReceiver:
         with self._tcp_lock:
             conns = list(self._tcp_conns)
             self._tcp_conns.clear()
+            self._tcp_conns_by_addr.clear()
             tcp_threads = list(self._tcp_threads)
             self._tcp_threads.clear()
         for c in conns:
@@ -750,6 +825,34 @@ class CliReceiver:
                 return idx, d["name"]
         return None, "No output device found"
 
+    def _open_output_stream(self, dev_idx, callback):
+        max_ch = 2
+        try:
+            devices = sd.query_devices()
+            if dev_idx is not None and 0 <= dev_idx < len(devices):
+                max_ch = int(devices[dev_idx].get("max_output_channels", 2))
+        except Exception:
+            max_ch = 2
+        chans = [1, 2] if max_ch >= 2 else [1]
+        last_err = None
+        for ch in chans:
+            for blocksize, latency in ((FRAME_48K, "low"), (0, "low"), (0, "high")):
+                try:
+                    st = sd.OutputStream(
+                        samplerate=48000,
+                        channels=ch,
+                        dtype="float32",
+                        blocksize=blocksize,
+                        latency=latency,
+                        device=dev_idx,
+                        callback=callback,
+                    )
+                    st.start()
+                    return st, ch
+                except Exception as exc:
+                    last_err = exc
+        raise last_err if last_err is not None else RuntimeError("Unable to open audio output stream")
+
     def _start_main_audio(self):
         if sd is None:
             self.main_dev_info = f"Disabled ({_SD_ERR})"
@@ -758,16 +861,9 @@ class CliReceiver:
         idx, name = self._find_device_idx(self.device_name, prefer_cable=True)
         self.main_dev_info = name
         try:
-            self.main_stream = sd.OutputStream(
-                samplerate=48000,
-                channels=1,
-                dtype="float32",
-                blocksize=FRAME_48K,
-                device=idx,
-                callback=self._main_audio_callback
-            )
-            self.main_stream.start()
+            self.main_stream, self.main_channels = self._open_output_stream(idx, self._main_audio_callback)
         except Exception as e:
+            self.main_stream = None
             self.main_dev_info = f"Failed ({e})"
 
     def _start_monitor_audio(self):
@@ -779,18 +875,11 @@ class CliReceiver:
         idx, name = self._find_device_idx(self.monitor_device_name, prefer_cable=False, prefer_headphones=True)
         self.monitor_dev_info = name
         try:
-            self.monitor_stream = sd.OutputStream(
-                samplerate=48000,
-                channels=1,
-                dtype="float32",
-                blocksize=FRAME_48K,
-                device=idx,
-                callback=self._monitor_audio_callback
-            )
-            self.monitor_stream.start()
+            self.monitor_stream, self.monitor_channels = self._open_output_stream(idx, self._monitor_audio_callback)
             self.monitoring = True
             return True
         except Exception as e:
+            self.monitor_stream = None
             self.monitor_dev_info = f"Failed ({e})"
             self.monitoring = False
             return False
@@ -810,13 +899,27 @@ class CliReceiver:
         else:
             return self._start_monitor_audio()
 
+    def _fill_from_ring(self, ring, scratch_attr, outdata, frames):
+        if outdata.shape[1] == 1:
+            ring.read_into(outdata[:, 0])
+            return
+        scratch = getattr(self, scratch_attr, None)
+        if scratch is None or len(scratch) < frames:
+            if np is None:
+                outdata.fill(0.0)
+                return
+            scratch = np.zeros(max(frames * 2, FRAME_48K * 8), dtype=np.float32)
+            setattr(self, scratch_attr, scratch)
+        ring.read_into(scratch[:frames])
+        outdata[:] = scratch[:frames, None]
+
     def _main_audio_callback(self, outdata, frames, time_info, status):
         """Real-time audio callback: never acquires clients_lock and never calls Event.set()."""
         try:
             if self.muted:
                 outdata.fill(0.0)
             else:
-                self.main_ring.read_into(outdata[:, 0])
+                self._fill_from_ring(self.main_ring, "_main_cb_buf", outdata, frames)
             self._cb_epoch += 1
         except Exception:
             outdata.fill(0.0)
@@ -827,9 +930,43 @@ class CliReceiver:
             if not self.monitoring or self.muted:
                 outdata.fill(0.0)
             else:
-                self.monitor_ring.read_into(outdata[:, 0])
+                self._fill_from_ring(self.monitor_ring, "_mon_cb_buf", outdata, frames)
         except Exception:
             outdata.fill(0.0)
+
+    # -- Remote Mute / Pause Control -------------------------------------------
+    def send_control(self, cmd: bytes) -> bool:
+        """Broadcast pause/resume control packet (`PMP1` / `PMR1`) to connected phones."""
+        sent = False
+        if self.use_tcp:
+            with self._tcp_lock:
+                conns = list(self._tcp_conns)
+            for conn in conns:
+                try:
+                    conn.sendall(cmd)
+                    sent = True
+                except Exception:
+                    pass
+        else:
+            sock = self._udp_sock
+            if sock is not None:
+                with self.clients_lock:
+                    addrs = list(self.clients.keys())
+                for addr in addrs:
+                    try:
+                        sock.sendto(cmd, addr)
+                        sent = True
+                    except Exception:
+                        pass
+        return sent
+
+    def set_muted(self, muted: bool) -> bool:
+        self.muted = bool(muted)
+        self.send_control(CMD_PAUSE if self.muted else CMD_RESUME)
+        return self.muted
+
+    def toggle_mute(self) -> bool:
+        return self.set_muted(not self.muted)
 
     # -- Discovery Subnet Cache ------------------------------------------------
     def _reply_for_remote(self, remote_ip: str) -> bytes:
@@ -990,6 +1127,7 @@ class CliReceiver:
                             pass
                         continue
                     self._tcp_conns.add(conn)
+                    self._tcp_conns_by_addr[addr] = conn
                     t = threading.Thread(target=self._handle_tcp_client, args=(conn, addr), name=f"PM-CLI-TCP-{addr[1]}", daemon=True)
                     self._tcp_threads.append(t)
                     t.start()
@@ -1022,6 +1160,8 @@ class CliReceiver:
         finally:
             with self._tcp_lock:
                 self._tcp_conns.discard(conn)
+                if self._tcp_conns_by_addr.get(addr) is conn:
+                    del self._tcp_conns_by_addr[addr]
             try:
                 conn.close()
             except Exception:
@@ -1149,8 +1289,8 @@ class CliReceiver:
                             status_msg = f"[X] Mixing Mode: {self.mix_mode.upper()} ({'Auto-Duck Priority' if self.mix_mode == 'duck' else 'Sum & Soft Limiter'})"
                             status_until = now + 2.5
                         elif key == "P":
-                            self.muted = not self.muted
-                            status_msg = f"[P] Output Mute: {'MUTED' if self.muted else 'ACTIVE'}"
+                            is_muted = self.toggle_mute()
+                            status_msg = f"[P] Output Mute: {'MUTED' if is_muted else 'ACTIVE'}"
                             status_until = now + 2.5
                         elif key in ("+", "="):
                             self.gain_db = min(18.0, self.gain_db + 1.0)
@@ -1166,10 +1306,9 @@ class CliReceiver:
                             status_until = now + 2.0
                         elif key == "C":
                             with self.clients_lock:
-                                for c in self.clients.values():
-                                    c.packet_count = 0
-                                    c.lost_packets = 0
-                                    c.bytes_count = 0
+                                cur_clients = list(self.clients.values())
+                            for c in cur_clients:
+                                c.reset_stats()
                             status_msg = "[C] Packet counters cleared"
                             status_until = now + 2.0
                         elif key == "H":
@@ -1178,7 +1317,8 @@ class CliReceiver:
 
                     now = time.monotonic()
                     with self.clients_lock:
-                        clients_list = list(self.clients.values())
+                        cur_clients = list(self.clients.values())
+                    client_snaps = [c.snapshot() for c in cur_clients]
                     m_db = self.master_db
                     is_muted = self.muted
                     mon_active = self.monitoring
@@ -1198,25 +1338,28 @@ class CliReceiver:
                     lines.append("--------------------------------------------------------------------------------")
 
                     # Live Connected Devices
-                    if not clients_list:
+                    if not client_snaps:
                         lines.append("  \033[33m[Waiting for connection...]\033[0m Point PhoneMic app to this PC's IP address.")
                         lines.append("  (Discovery beacon is ACTIVE - or use QR Code / Auto-Detect on phone)")
                     else:
-                        lines.append(f"  \033[1mConnected Phones ({len(clients_list)} active):\033[0m")
-                        for idx, c in enumerate(clients_list, 1):
+                        lines.append(f"  \033[1mConnected Phones ({len(client_snaps)} active):\033[0m")
+                        for idx, cs in enumerate(client_snaps, 1):
                             # VU Meter Bar
-                            ratio = max(0.0, min(1.0, (c.current_db + 60.0) / 60.0))
+                            cdb = cs["current_db"]
+                            ratio = max(0.0, min(1.0, (cdb + 60.0) / 60.0))
                             filled = int(round(ratio * meter_len))
                             bar = "#" * filled + "-" * (meter_len - filled)
-                            sr_khz = f"{c.sample_rate / 1000.0:g}k"
-                            ch_tag = " ST" if c.channels == 2 else ""
-                            meter_color = "\033[32m" if c.current_db < -6.0 else ("\033[33m" if c.current_db < -1.0 else "\033[31m")
+                            sr_khz = f"{cs['sample_rate'] / 1000.0:g}k"
+                            ch_tag = " ST" if cs["channels"] == 2 else ""
+                            meter_color = "\033[32m" if cdb < -6.0 else ("\033[33m" if cdb < -1.0 else "\033[31m")
 
-                            lines.append(f"   #{idx} \033[1m{c.ip}:{c.port}\033[0m [{sr_khz}{ch_tag}] [{meter_color}{bar}\033[0m] {c.current_db:5.1f} dB")
+                            lines.append(f"   #{idx} \033[1m{cs['ip']}:{cs['port']}\033[0m [{sr_khz}{ch_tag}] [{meter_color}{bar}\033[0m] {cdb:5.1f} dB")
 
                             if self.show_details:
-                                drop_pct = (c.lost_packets / max(1, c.packet_count + c.lost_packets)) * 100.0
-                                lines.append(f"       \033[90m↳ Rate: {c.kbps:5.1f} kbps | Buffer: {c.buffer_ms:2.0f}ms | Pkts: {c.packet_count} | Lost: {c.lost_packets} ({drop_pct:.1f}%) | Uptime: {c.duration_str}\033[0m")
+                                pkt_cnt = cs["packet_count"]
+                                lost_cnt = cs["lost_packets"]
+                                drop_pct = (lost_cnt / max(1, pkt_cnt + lost_cnt)) * 100.0
+                                lines.append(f"       \033[90m↳ Rate: {cs['kbps']:5.1f} kbps | Buffer: {cs['buffer_ms']:2.0f}ms | Pkts: {pkt_cnt} | Lost: {lost_cnt} ({drop_pct:.1f}%) | Uptime: {cs['duration_str']}\033[0m")
 
                     lines.append("--------------------------------------------------------------------------------")
 

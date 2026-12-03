@@ -93,7 +93,7 @@ class FloatingMicOverlayService : Service() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            setPadding(dp(12f), 0, dp(2f), 0)
             background = GradientDrawable().apply {
                 setColor(0xEE121820.toInt())
                 cornerRadius = dp(24f).toFloat()
@@ -129,15 +129,18 @@ class FloatingMicOverlayService : Service() {
         }
         container.addView(label)
 
-        // Close button (X)
+        // Close button (X) — 48dp touch target, synced with PhoneMicSettings
         val closeBtn = ImageView(this).apply {
             setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
-            this.layoutParams = LinearLayout.LayoutParams(dp(16f), dp(16f))
+            contentDescription = "Close floating mic overlay"
+            this.layoutParams = LinearLayout.LayoutParams(dp(48f), dp(48f))
+            setPadding(dp(15f), dp(15f), dp(15f), dp(15f))
+            scaleType = ImageView.ScaleType.FIT_CENTER
             setColorFilter(0xFF8B949E.toInt())
             setOnClickListener {
                 try {
-                    val prefs = getSharedPreferences("phone_mic_prefs", Context.MODE_PRIVATE)
-                    prefs.edit().putBoolean("pref_overlay_enabled", false).apply()
+                    val prefs = getSharedPreferences(PhoneMicViewModel.PREFS_NAME, Context.MODE_PRIVATE)
+                    prefs.edit().putBoolean(PhoneMicViewModel.PREF_OVERLAY, false).apply()
                 } catch (_: Exception) {}
                 stopSelf()
             }
@@ -175,13 +178,21 @@ class FloatingMicOverlayService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (isClick) {
-                        // Toggle Mute / Pause!
-                        val toggleIntent = Intent(this, PhoneMicService::class.java).apply {
-                            action = PhoneMicService.ACTION_TOGGLE_PAUSE
+                        if (PhoneMicService.serviceSnapshot.value.running) {
+                            val toggleIntent = Intent(this, PhoneMicService::class.java).apply {
+                                action = PhoneMicService.ACTION_TOGGLE_PAUSE
+                            }
+                            try {
+                                startService(toggleIntent)
+                            } catch (_: Exception) {}
+                        } else {
+                            val appIntent = Intent(this, MainActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            }
+                            try {
+                                startActivity(appIntent)
+                            } catch (_: Exception) {}
                         }
-                        try {
-                            androidx.core.content.ContextCompat.startForegroundService(this, toggleIntent)
-                        } catch (_: Exception) {}
                     }
                     true
                 }

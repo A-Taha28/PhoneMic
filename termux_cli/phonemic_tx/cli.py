@@ -8,7 +8,7 @@ import os
 import sys
 from dataclasses import asdict
 
-from . import APP_NAME, CMD_NAME, DEFAULT_PORT, VERSION
+from . import APP_NAME, CMD_NAME, DEFAULT_PORT, GITHUB_URL, VERSION
 from .audio_backends import (
     format_backend_advice,
     inspect_environment,
@@ -27,6 +27,7 @@ from .protocol import (
 from .settings_menu import render_config_summary, run_settings_menu
 from .streamer import MicStreamer, StreamConfig
 from .tui import run_interactive_tui
+from .updater import UpdateError, perform_update
 
 SUBCOMMANDS = (
     "send",
@@ -44,6 +45,8 @@ SUBCOMMANDS = (
     "check",
     "doctor",
     "info",
+    "update",
+    "upgrade",
     "receive",
 )
 
@@ -148,6 +151,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_inf = sub.add_parser("info", help="Show comprehensive device, network, protocol, and config info")
     p_inf.add_argument("--config", help="Override path to config.json")
     p_inf.add_argument("--json", action="store_true", help="Output info as JSON")
+
+    p_upd = sub.add_parser(
+        "update",
+        aliases=["upgrade"],
+        help="Check GitHub Releases (or git checkout) and update PhoneMic Termux CLI",
+    )
+    p_upd.add_argument("--check", "-c", action="store_true", help="Check for updates without installing")
+    p_upd.add_argument("--yes", "-y", action="store_true", help="Install update without confirmation prompt")
+    p_upd.add_argument("--force", "-f", action="store_true", help="Reinstall even if already on the latest version")
+    p_upd.add_argument("--repo", help="Override GitHub repository (owner/repo or URL)")
+    p_upd.add_argument("--method", choices=("auto", "release", "git"), default="auto", help="Update method (default: auto)")
+    p_upd.add_argument("--json", action="store_true", help="Output update status as JSON")
+    p_upd.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
 
     sub.add_parser("receive", help="Reserved for future Termux receiver mode")
     return root
@@ -385,6 +401,7 @@ def _cmd_info(args) -> int:
 
     print(f"{APP_NAME} v{VERSION} ({CMD_NAME}) - Information")
     print("=" * 56)
+    print(f"GitHub Repo     : {GITHUB_URL}")
     print(f"Config File     : {store.path}")
     print(f"Saved Target    : {cfg['host'] or '(auto-discover)'}:{cfg['port']} ({cfg['transport'].upper()}, {cfg['connection'].upper()})")
     print(f"Audio Profile   : {cfg['sample_rate']} Hz, {cfg['format']}, {cfg['channels']} ch, gain {cfg['gain_db']:+.1f} dB")
@@ -404,6 +421,82 @@ def _cmd_info(args) -> int:
         bat = rep.termux_battery
         print(f"Battery         : {bat.get('percentage', '?')}% ({bat.get('status', '?')})")
     print("Local IPs       : " + (", ".join(f"{n.name}={n.ip}" for n in nics) if nics else "none"))
+    return 0
+
+
+def _cmd_update(args) -> int:
+    interactive = _is_interactive_tty() and not args.json
+    auto_yes = bool(args.yes)
+
+    def _confirm(check_res) -> bool:
+        if not interactive:
+            return False
+        if check_res.install_mode == "git":
+            prompt_target = f"pull latest commits from https://github.com/{check_res.repo} (method: git)"
+        else:
+            prompt_target = (
+                f"update {CMD_NAME} v{check_res.current_version} -> v{check_res.latest_version} "
+                f"from https://github.com/{check_res.repo}"
+            )
+        print(f"\nReady to {prompt_target}.")
+        if check_res.release and check_res.release.html_url:
+            print(f"Release page : {check_res.release.html_url}")
+        try:
+            ans = input("Proceed with update? [Y/n]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        return ans in ("", "y", "yes")
+
+    if not args.json:
+        target_label = args.repo or GITHUB_URL
+        print(f"{APP_NAME} v{VERSION} - Checking for updates ({target_label})...", flush=True)
+
+    try:
+        check, apply_res = perform_update(
+            check_only=bool(args.check),
+            auto_yes=auto_yes,
+            force=bool(args.force),
+            repo=args.repo,
+            method=args.method,
+            confirm_fn=_confirm if interactive else None,
+        )
+    except (UpdateError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"Update failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        payload = {
+            "ok": True,
+            "check": asdict(check),
+            "result": asdict(apply_res) if apply_res is not None else None,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"Repository     : https://github.com/{check.repo}")
+    print(f"Install Dir    : {check.install_dir} ({check.install_mode})")
+    print(f"Installed Ver  : v{check.current_version}")
+    if check.release is not None:
+        print(f"Latest Release : {check.release.tag_name} ({check.release.html_url})")
+    for note in check.notes:
+        print(f"Note           : {note}")
+
+    if args.check:
+        if check.update_available:
+            print(f"\nUpdate available: v{check.current_version} -> v{check.latest_version}")
+            print(f"Run `{CMD_NAME} update` to install.")
+        else:
+            print(f"\nYou are up to date (v{check.current_version}).")
+        return 0
+
+    if apply_res is not None:
+        print(f"\n{apply_res.detail}")
+        if apply_res.updated:
+            print(f"Run `{CMD_NAME} --version` to verify the new version.")
     return 0
 
 
@@ -564,6 +657,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_check(args)
     if cmd == "info":
         return _cmd_info(args)
+    if cmd in ("update", "upgrade"):
+        return _cmd_update(args)
     if cmd == "receive":
         print(
             "Receiver mode in Termux CLI is planned for a future release.\n"
