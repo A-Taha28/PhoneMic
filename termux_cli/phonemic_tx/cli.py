@@ -8,7 +8,7 @@ import os
 import sys
 from dataclasses import asdict
 
-from . import APP_NAME, CMD_NAME, DEFAULT_PORT, GITHUB_URL, VERSION
+from . import APP_NAME, CMD_NAME, DEFAULT_PORT, DEFAULT_VC_PORT, GITHUB_URL, VERSION
 from .audio_backends import (
     format_backend_advice,
     inspect_environment,
@@ -28,9 +28,14 @@ from .settings_menu import render_config_summary, run_settings_menu
 from .streamer import MicStreamer, StreamConfig
 from .tui import run_interactive_tui
 from .updater import UpdateError, perform_update
+from .vc_protocol import RoomJoinError
+from .voicechat import VoiceChatConfig, VoiceChatSession
+from .voicechat_tui import prompt_voicechat_setup, run_voicechat_tui
 
 SUBCOMMANDS = (
     "send",
+    "voicechat",
+    "vc",
     "config",
     "settings",
     "diagnostic",
@@ -164,6 +169,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--method", choices=("auto", "release", "git"), default="auto", help="Update method (default: auto)")
     p_upd.add_argument("--json", action="store_true", help="Output update status as JSON")
     p_upd.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+
+    p_vc = sub.add_parser(
+        "voicechat",
+        aliases=["vc"],
+        help="Start or join a multi-device Voice Chat or Walkie-Talkie room over LAN",
+    )
+    p_vc.add_argument("--mode", "-m", choices=("voicechat", "walkie"), help="Communication mode (voicechat or walkie)")
+    p_vc.add_argument("--create", "--make", action="store_true", help="Make (host) a new room")
+    p_vc.add_argument("--join", action="store_true", help="Join an existing room")
+    p_vc.add_argument("--room", "-r", help="Room name")
+    p_vc.add_argument("--password", "-P", default=None, help="Room password (optional when creating)")
+    p_vc.add_argument("--name", "--nick", "-n", dest="nickname", help="Your display nickname")
+    p_vc.add_argument("--host", "-H", default="", help="Optional explicit host IP when joining")
+    p_vc.add_argument("--port", "-p", type=int, default=DEFAULT_VC_PORT, help=f"Room UDP port (default: {DEFAULT_VC_PORT})")
+    p_vc.add_argument("--usb", action="store_true", help="Prioritize USB/tether subnet during room discovery")
+    p_vc.add_argument("--backend", "-b", choices=("auto", "pulse", "sox", "ffmpeg", "termux-api", "sounddevice"), help="Audio capture backend")
+    p_vc.add_argument("--device", "-d", help="Explicit input device / PulseAudio source name")
+    p_vc.add_argument("--gain-db", "-g", type=float, help="Mic gain in dB (-12.0 to +12.0)")
+    p_vc.add_argument("--gate-db", type=float, default=None, help="Optional Voice Activity Gate threshold in dB (e.g. -42)")
+    p_vc.add_argument("--no-audio", action="store_true", help="Disable speaker playback output")
+    p_vc.add_argument("--no-wakelock", action="store_true", help="Do not acquire termux-wake-lock")
+    p_vc.add_argument("--no-setup", action="store_true", help="Skip first-startup dependency prompt")
+    p_vc.add_argument("--headless", action="store_true", help="Print periodic status lines instead of ANSI UI")
+    p_vc.add_argument("--json", action="store_true", help="Stream newline-delimited JSON room telemetry")
+    p_vc.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    p_vc.add_argument("--no-info", action="store_true", help="Start with info panel collapsed")
+    p_vc.add_argument("--no-save", action="store_true", help="Do not save nickname to config")
+    p_vc.add_argument("--config", help="Override path to config.json")
 
     sub.add_parser("receive", help="Reserved for future Termux receiver mode")
     return root
@@ -633,6 +666,116 @@ def _cmd_send(args) -> int:
     )
 
 
+def _cmd_voicechat(args) -> int:
+    if args.create and args.join:
+        print("Error: Specify either --create/--make or --join, not both.", file=sys.stderr)
+        return 2
+
+    store = ConfigStore(args.config)
+    cfg = store.load()
+    interactive = _is_interactive_tty() and not args.headless and not args.json
+    color = _use_color(args.no_color, cfg)
+
+    if not cfg.get("first_run_done", False) and not args.no_setup and interactive:
+        run_first_run_setup(interactive=True)
+        cfg["first_run_done"] = True
+        if not args.no_save:
+            store.save()
+
+    env_rep = inspect_environment(auto_start_pulse=True, include_termux_telemetry=False)
+    req_backend = (args.backend or cfg.get("backend") or "auto").lower()
+    if req_backend == "auto" and env_rep.preferred_backend is None:
+        print(format_backend_advice(env_rep), file=sys.stderr)
+        return 1
+
+    preset_role = "host" if args.create else ("client" if args.join else None)
+    gain_db = args.gain_db if args.gain_db is not None else float(cfg.get("gain_db", 0.0))
+    input_device = args.device if args.device is not None else str(cfg.get("input_device") or "")
+    wakelock = False if args.no_wakelock else bool(cfg.get("wakelock", True))
+
+    fully_non_interactive = (not interactive) or (
+        args.mode is not None and preset_role is not None and bool(args.room)
+    )
+
+    while True:
+        if fully_non_interactive:
+            mode = args.mode or "voicechat"
+            role = preset_role or "host"
+            room_name = (args.room or "room-1").strip()
+            password = args.password or ""
+            nickname = (args.nickname or cfg.get("nickname") or "").strip()
+        else:
+            try:
+                mode, role, room_name, password, nickname = prompt_voicechat_setup(
+                    preset_mode=args.mode,
+                    preset_role=preset_role,
+                    preset_room=args.room,
+                    preset_password=args.password,
+                    preset_nickname=args.nickname,
+                    saved_nickname=str(cfg.get("nickname") or ""),
+                    host=args.host,
+                    port=int(args.port),
+                    prefer_usb=bool(args.usb),
+                    color=color,
+                )
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+
+        if nickname and not args.no_save and cfg.get("nickname") != nickname:
+            cfg["nickname"] = nickname
+            store.save()
+
+        vc_cfg = VoiceChatConfig(
+            role=role,
+            mode=mode,
+            room_name=room_name,
+            password=password,
+            nickname=nickname,
+            device_model=env_rep.device_model,
+            host=args.host,
+            port=int(args.port),
+            prefer_usb=bool(args.usb),
+            backend=req_backend,
+            input_device=input_device,
+            gain_db=gain_db,
+            wakelock=wakelock,
+            no_audio=bool(args.no_audio),
+            gate_db=args.gate_db,
+        )
+        session = VoiceChatSession(vc_cfg)
+        try:
+            if not args.json and role == "client":
+                print(f"Connecting to room '{room_name}'...", flush=True)
+            session.start()
+            break
+        except RoomJoinError as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                return 1
+            print(f"\nFailed: {exc}", file=sys.stderr)
+            if fully_non_interactive or not interactive:
+                return 1
+            try:
+                again = input("Try again? [Y/n]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 1
+            if again not in ("", "y", "yes"):
+                return 1
+            # Clear room/password on retry if they entered interactively
+            args.room = None
+            args.password = None
+
+    return run_voicechat_tui(
+        session,
+        headless=bool(args.headless),
+        json_mode=bool(args.json),
+        color=color,
+        initial_info=(False if args.no_info else bool(cfg.get("show_info", True))),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -659,6 +802,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_info(args)
     if cmd in ("update", "upgrade"):
         return _cmd_update(args)
+    if cmd in ("voicechat", "vc"):
+        return _cmd_voicechat(args)
     if cmd == "receive":
         print(
             "Receiver mode in Termux CLI is planned for a future release.\n"

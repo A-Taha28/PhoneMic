@@ -26,6 +26,7 @@ DEFAULT_CONFIG = {
     "show_info": True,
     "meter_style": "spectrum",
     "color": True,
+    "nickname": "",
 }
 
 KEY_ALIASES = {
@@ -45,6 +46,9 @@ KEY_ALIASES = {
     "meter": "meter_style",
     "meter-style": "meter_style",
     "first-run-done": "first_run_done",
+    "nick": "nickname",
+    "name": "nickname",
+    "display-name": "nickname",
 }
 
 
@@ -141,6 +145,7 @@ class ConfigStore:
         ms = str(self.data.get("meter_style", "spectrum")).lower()
         self.data["meter_style"] = ms if ms in ("spectrum", "wave", "bar") else "spectrum"
         self.data["color"] = bool(self.data.get("color", True))
+        self.data["nickname"] = str(self.data.get("nickname") or "").strip()[:28]
 
     def resolve_key(self, key: str) -> str:
         norm = (key or "").strip().lower()
@@ -197,6 +202,8 @@ class ConfigStore:
             val = str(raw_value).strip().lower()
             if val not in ("spectrum", "wave", "bar"):
                 raise ValueError("Meter style must be one of: spectrum, wave, bar")
+        elif k == "nickname":
+            val = str(raw_value or "").strip()[:28]
         else:
             val = _parse_bool(raw_value)
 

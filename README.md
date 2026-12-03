@@ -33,6 +33,7 @@
   * Ranked capture via **PulseAudio (`parec` / `OpenSL_ES_source`)**, **SoX**, **FFmpeg**, **`termux-api` live bridge** (`termux-microphone-record` + `ffmpeg`, capturing 16 kHz mono AMR-WB and upsampling to stream rate when `com.termux` omits `RECORD_AUDIO`), and **PortAudio (`sounddevice`)**.
   * Built-in `phonemic permission` wizard, `phonemic config` numbered settings menu, `phonemic diagnostic`, and first-run dependency selector.
 * **Mute Throttling & Remote Sync**: Supports bidirectional PC mute sync (`PMP1`/`PMR1`), live gain (`+`/`-`), wake-lock guard, and `800 ms` silence keepalive throttling while muted.
+* **Voice Chat & Walkie-Talkie (`phonemic voicechat` / `phonemic vc`)**: Multi-device LAN rooms with real-time Open-Mic or Walkie-Talkie PTT, optional room passwords, live connected-device roster, active-speaker indicator, and self-updating via `phonemic update`.
 
 ### 3. Desktop Receivers (`windows_receiver/`)
 *(Tested on **Windows 10/11** and **Arch Linux** only)*

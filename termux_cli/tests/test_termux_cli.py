@@ -39,6 +39,9 @@ from phonemic_tx import (  # noqa: E402
     streamer,
     tui,
     updater,
+    vc_protocol,
+    voicechat,
+    voicechat_tui,
 )
 
 
@@ -995,6 +998,205 @@ def test_self_updater_release_and_git_modes():
                 install_dir, install_dir, force=False, prefix_dir=prefix_dir
             )
             assert changed is True and ver == "1.4.4" and "Updating" in detail
+
+
+def test_voicechat_and_walkie_talkie_rooms():
+    # 1) Parser recognizes both `voicechat` and `vc`
+    parser = cli.build_parser()
+    ns1 = parser.parse_args(cli._normalize_argv(["voicechat", "--mode", "walkie", "--create", "--room", "squad"]))
+    ns2 = parser.parse_args(cli._normalize_argv(["vc", "--join", "--room", "squad", "--password", "pw"]))
+    assert ns1.command == "voicechat" and ns1.mode == "walkie" and ns1.create and ns1.room == "squad"
+    assert ns2.command == "vc" and ns2.join and ns2.password == "pw"
+
+    # 2) Interactive wizard prompts Mode -> Make/Join -> Nickname -> Room & Password (optional for host)
+    make_inputs = iter(["2", "1", "Taha", "field-ops"])
+    mode, role, room, pwd, nick = voicechat_tui.prompt_voicechat_setup(
+        color=False,
+        input_fn=lambda _p="": next(make_inputs),
+        password_fn=lambda _p="": "",  # optional blank password when creating
+        print_fn=lambda *_a, **_kw: None,
+    )
+    assert (mode, role, room, pwd, nick) == ("walkie", "host", "field-ops", "", "Taha")
+
+    join_inputs = iter(["1", "2", "Ali", "squad"])
+    with mock.patch.object(voicechat_tui, "discover_rooms", return_value=[]):
+        mode2, role2, room2, pwd2, nick2 = voicechat_tui.prompt_voicechat_setup(
+            color=False,
+            input_fn=lambda _p="": next(join_inputs),
+            password_fn=lambda _p="": "secret123",
+            print_fn=lambda *_a, **_kw: None,
+        )
+    assert (mode2, role2, room2, pwd2, nick2) == ("voicechat", "client", "squad", "secret123", "Ali")
+
+    # 3) Multi-speaker PCM16 mixer + clamping
+    f1 = struct.pack("<4h", 10000, -10000, 30000, -30000)
+    f2 = struct.pack("<4h", 5000, -5000, 10000, -10000)
+    mixed_bytes, mixed_db = vc_protocol.mix_pcm16_frames([f1, f2], volume=1.0)
+    mixed_vals = struct.unpack("<4h", mixed_bytes)
+    assert mixed_vals == (15000, -15000, 32767, -32768)
+    assert mixed_db > -6.0
+
+    # 4) Find a free UDP port for full 3-peer loopback room test
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    vc_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+
+    class _FakePlayback:
+        def __init__(self):
+            self.backend_name = "fake-pacat"
+            self.note = ""
+            self.writes = []
+
+        def write(self, pcm16):
+            self.writes.append(pcm16)
+            return True
+
+        def close(self):
+            pass
+
+    host_play = _FakePlayback()
+    peer_a_play = _FakePlayback()
+    peer_b_play = _FakePlayback()
+
+    host_cfg = voicechat.VoiceChatConfig(
+        role="host",
+        mode="voicechat",
+        room_name="squad",
+        password="secret",
+        nickname="HostPhone",
+        device_model="Pixel 8",
+        port=vc_port,
+        wakelock=False,
+    )
+    host_sess = voicechat.VoiceChatSession(
+        host_cfg,
+        capture_factory=lambda **kw: _FakeCapture(rate=16000, channels=1, amplitude=0),
+        playback_factory=lambda **kw: host_play,
+    )
+    host_sess.start()
+    try:
+        # Wrong password rejected cleanly
+        bad_pw_sess = voicechat.VoiceChatSession(
+            voicechat.VoiceChatConfig(
+                role="client",
+                mode="voicechat",
+                room_name="squad",
+                password="wrong",
+                nickname="Intruder",
+                host="127.0.0.1",
+                port=vc_port,
+                wakelock=False,
+                discover_timeout=0.9,
+            ),
+            capture_factory=lambda **kw: _FakeCapture(rate=16000, channels=1, amplitude=0),
+            playback_factory=lambda **kw: _FakePlayback(),
+        )
+        try:
+            bad_pw_sess.start()
+            raise AssertionError("Expected wrong password to raise RoomJoinError")
+        except vc_protocol.RoomJoinError as exc:
+            assert "password" in str(exc).lower()
+
+        # Wrong room name rejected cleanly
+        bad_room_sess = voicechat.VoiceChatSession(
+            voicechat.VoiceChatConfig(
+                role="client",
+                mode="voicechat",
+                room_name="other-room",
+                password="secret",
+                nickname="Lost",
+                host="127.0.0.1",
+                port=vc_port,
+                wakelock=False,
+                discover_timeout=0.9,
+            ),
+            capture_factory=lambda **kw: _FakeCapture(rate=16000, channels=1, amplitude=0),
+            playback_factory=lambda **kw: _FakePlayback(),
+        )
+        try:
+            bad_room_sess.start()
+            raise AssertionError("Expected wrong room name to raise RoomJoinError")
+        except vc_protocol.RoomJoinError:
+            pass
+
+        # Valid Peer A (Voice Chat) and Peer B (Walkie-Talkie) join
+        peer_a = voicechat.VoiceChatSession(
+            voicechat.VoiceChatConfig(
+                role="client",
+                mode="voicechat",
+                room_name="squad",
+                password="secret",
+                nickname="Ali",
+                device_model="Galaxy S23",
+                host="127.0.0.1",
+                port=vc_port,
+                wakelock=False,
+                discover_timeout=1.0,
+            ),
+            capture_factory=lambda **kw: _FakeCapture(rate=16000, channels=1, amplitude=0),
+            playback_factory=lambda **kw: peer_a_play,
+        )
+        peer_b = voicechat.VoiceChatSession(
+            voicechat.VoiceChatConfig(
+                role="client",
+                mode="walkie",
+                room_name="squad",
+                password="secret",
+                nickname="Sara",
+                device_model="Xiaomi 14",
+                host="127.0.0.1",
+                port=vc_port,
+                wakelock=False,
+                discover_timeout=1.0,
+            ),
+            capture_factory=lambda **kw: _FakeCapture(rate=16000, channels=1, amplitude=9000),
+            playback_factory=lambda **kw: peer_b_play,
+        )
+        peer_a.start()
+        peer_b.start()
+        try:
+            # Verify toggle_talk in voicechat mode does not deadlock
+            muted_now = not peer_a.toggle_talk()
+            assert muted_now is True
+            peer_a.toggle_mute()
+
+            # Peer B presses PTT Talk -> relays audio to Host & Peer A, auto-mutes Peer B speaker
+            assert peer_b.snapshot().talking is False
+            peer_b.toggle_talk()
+            assert peer_b.snapshot().talking is True
+            assert peer_b.snapshot().speaker_auto_muted is True
+
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                snap_a = peer_a.snapshot()
+                snap_h = host_sess.snapshot()
+                if (
+                    len(snap_a.peers) == 3
+                    and snap_h.active_speaker_name == "Sara"
+                    and len(peer_a_play.writes) >= 1
+                    and len(host_play.writes) >= 1
+                ):
+                    break
+                time.sleep(0.02)
+
+            snap_h = host_sess.snapshot()
+            snap_a = peer_a.snapshot()
+            assert len(snap_h.peers) == 3, [p.nickname for p in snap_h.peers]
+            assert len(snap_a.peers) == 3, [p.nickname for p in snap_a.peers]
+            assert snap_h.active_speaker_name == "Sara"
+            assert len(peer_a_play.writes) >= 1
+            assert len(host_play.writes) >= 1
+
+            rendered = voicechat_tui.render_vc_dashboard(snap_h, show_info=True, width=96, color=False)
+            assert "#squad" in rendered
+            assert "HostPhone" in rendered and "Ali" in rendered and "Sara" in rendered
+            assert "ACTIVE SPEAKER: Sara" in rendered
+        finally:
+            peer_b.stop()
+            peer_a.stop()
+    finally:
+        host_sess.stop()
 
 
 if __name__ == "__main__":

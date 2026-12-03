@@ -109,7 +109,23 @@ phonemic --host 192.168.1.42 --headless
 phonemic --host 192.168.1.42 --json
 ```
 
-### 7. Updating from GitHub (`phonemic update`)
+### 7. Voice Chat & Walkie-Talkie Rooms (`phonemic voicechat` / `phonemic vc`)
+
+Talk directly with **2 or more devices** on the same Wi-Fi network or hotspot—either as **Real-time Voice Chat** (open mic) or **Walkie-Talkie** (`Space`/`T` toggle talk):
+
+```bash
+# Guided setup (Mode -> Make/Join Room -> Nickname -> Room Name & Password):
+phonemic voicechat
+# or shorter alias:
+phonemic vc
+```
+
+- **Make a room:** Enter a room name and optional password (or press Enter for an open room).
+- **Join a room:** Enter the room name and password (press Enter if the room has no password).
+- **Connected Devices panel:** Shows every member's nickname, device model, mode (`VC`/`PTT`), IP, status (`ACTIVE` / `TALK` / `LISTEN` / `MUTED`), and who is currently speaking.
+- *(For Termux open-mic Voice Chat, headphones are recommended because Termux doesn't expose Android's hardware speakerphone echo canceler.)*
+
+### 8. Updating from GitHub (`phonemic update`)
 
 ```bash
 # Check GitHub Releases (or pull git checkout if cloned) and update in place:
@@ -127,6 +143,7 @@ phonemic update --yes
 | Command | Purpose |
 | --- | --- |
 | `phonemic [send]` | Stream microphone with live color-coded studio dashboard |
+| `phonemic voicechat` (`vc`) | Multi-device LAN Voice Chat or Walkie-Talkie room (Make or Join) |
 | `phonemic config` | Open interactive settings menu (`show`/`get`/`set`/`reset` also supported) |
 | `phonemic diagnostic` | Full environment, capture, mic probe, network, discovery & DSP diagnostics |
 | `phonemic permission` | Interactive mic permission assistant (Termux:API & non-Termux:API) |
