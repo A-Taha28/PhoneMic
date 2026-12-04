@@ -1131,13 +1131,35 @@ class CaptureStream:
             except Exception:
                 pass
         if self._proc is not None and self._proc.stderr is not None:
+            err_stream = self._proc.stderr
             try:
-                data = self._proc.stderr.read()
-                txt = data.decode("utf-8", errors="ignore").strip() if isinstance(data, bytes) else str(data).strip()
+                fd = err_stream.fileno()
+                chunks: list[bytes] = []
+                # Never block waiting for EOF on stderr if the subprocess is still running
+                for _ in range(16):
+                    r, _, _ = select.select([fd], [], [], 0.02)
+                    if not r:
+                        break
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if sum(len(c) for c in chunks) >= 16384:
+                        break
+                txt = b"".join(chunks).decode("utf-8", errors="ignore").strip()
                 if txt:
                     parts.append(txt)
             except Exception:
-                pass
+                # Fallback for fake/mock streams without a real OS file descriptor:
+                # only read synchronously if the process has already exited.
+                try:
+                    if self._proc.poll() is not None:
+                        data = err_stream.read()
+                        txt = data.decode("utf-8", errors="ignore").strip() if isinstance(data, bytes) else str(data).strip()
+                        if txt:
+                            parts.append(txt)
+                except Exception:
+                    pass
         return " | ".join(parts)
 
     def close(self):
@@ -1191,10 +1213,18 @@ def _select_pulse_source(preferred: str, sources: list[CaptureDevice]) -> str:
     return ""
 
 
+_WORKING_TERMUX_API_DIR: str | None = None
+
+
 def _pick_termux_api_temp_candidates(suffix: str = ".amr") -> list[str]:
     """Build ordered writable temp paths reachable by Termux and Termux:API."""
-    dirs = [tempfile.gettempdir()]
-    if os.path.isdir("/sdcard") and os.access("/sdcard", os.W_OK):
+    dirs: list[str] = []
+    if _WORKING_TERMUX_API_DIR and os.path.isdir(_WORKING_TERMUX_API_DIR) and os.access(_WORKING_TERMUX_API_DIR, os.W_OK):
+        dirs.append(_WORKING_TERMUX_API_DIR)
+    tmp_dir = tempfile.gettempdir()
+    if tmp_dir not in dirs:
+        dirs.append(tmp_dir)
+    if os.path.isdir("/sdcard") and os.access("/sdcard", os.W_OK) and "/sdcard" not in dirs:
         dirs.append("/sdcard")
     _sweep_stale_termux_api_temps(dirs)
     paths: list[str] = []
@@ -1214,22 +1244,21 @@ def _pick_termux_api_temp_candidates(suffix: str = ".amr") -> list[str]:
 
 def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
     """Live stream Termux:API AMR-WB (16 kHz mono) mic recording decoded & resampled via FFmpeg."""
+    global _WORKING_TERMUX_API_DIR
     ff_bin = shutil.which("ffmpeg")
     tmr_bin = shutil.which("termux-microphone-record")
     if not tmr_bin or not ff_bin:
         raise RuntimeError("termux-api backend requires both `termux-api` (`termux-microphone-record`) and `ffmpeg`.")
 
-    ipc_ok, ipc_msg = probe_termux_api_ipc(timeout=3.0)
+    ipc_ok, ipc_msg = probe_termux_api_ipc(timeout=5.0)
+    if not ipc_ok:
+        # Cold-started Termux:API app process can exceed 5s on very first launch; retry once
+        ipc_ok, ipc_msg = probe_termux_api_ipc(timeout=5.0)
     if not ipc_ok:
         raise RuntimeError(ipc_msg)
 
-    primary_tmp = _pick_termux_api_temp_path(".amr")
-    alt_candidates = [primary_tmp]
-    if os.path.isdir("/sdcard") and os.access("/sdcard", os.W_OK) and not primary_tmp.startswith("/sdcard"):
-        extra = _pick_termux_api_temp_candidates(".amr")
-        for p in extra:
-            if p not in alt_candidates:
-                alt_candidates.append(p)
+    alt_candidates = _pick_termux_api_temp_candidates(".amr")
+    primary_tmp = alt_candidates[0]
 
     ff_proc = subprocess.Popen(
         [
@@ -1272,17 +1301,24 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
     active_paths = [primary_tmp]
 
     def _feeder():
+        global _WORKING_TERMUX_API_DIR
         try:
             # Clear any orphaned Termux:API recording left running from an earlier crash
-            _run_quick([tmr_bin, "-q"], timeout=1.5)
+            _run_quick([tmr_bin, "-q"], timeout=2.0)
             chosen_path = ""
             last_err = ""
             for idx, candidate_amr in enumerate(alt_candidates):
                 if stop_evt.is_set() or ff_proc.poll() is not None:
                     return
                 active_paths[0] = candidate_amr
-                rc, out, err = _run_quick([tmr_bin, "-e", "amr_wb", "-l", "0", "-f", candidate_amr], timeout=5.0)
+                rc, out, err = _run_quick([tmr_bin, "-e", "amr_wb", "-l", "0", "-f", candidate_amr], timeout=5.5)
                 msg = _parse_termux_api_output(out, err)
+                if rc == 0 and msg and "already" in msg.lower():
+                    _run_quick([tmr_bin, "-q"], timeout=2.0)
+                    time.sleep(0.15)
+                    rc, out, err = _run_quick([tmr_bin, "-e", "amr_wb", "-l", "0", "-f", candidate_amr], timeout=5.5)
+                    msg = _parse_termux_api_output(out, err)
+
                 if rc != 0 or (msg and any(tok in msg.lower() for tok in ("error", "denied", "permission"))):
                     last_err = msg or f"termux-microphone-record failed (exit {rc})"
                     _run_quick([tmr_bin, "-q"], timeout=1.5)
@@ -1296,7 +1332,7 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
                     err_box[0] = last_err
                     return
 
-                wait_sec = 2.0 if idx + 1 < len(alt_candidates) else 3.5
+                wait_sec = 1.6 if idx + 1 < len(alt_candidates) else 3.8
                 deadline = time.monotonic() + wait_sec
                 while not stop_evt.is_set() and time.monotonic() < deadline:
                     if os.path.exists(candidate_amr) and os.path.getsize(candidate_amr) > 9:
@@ -1304,6 +1340,7 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
                         break
                     time.sleep(0.03)
                 if chosen_path:
+                    _WORKING_TERMUX_API_DIR = os.path.dirname(chosen_path)
                     break
                 # Clean up failed path before trying /sdcard fallback
                 _run_quick([tmr_bin, "-q"], timeout=1.5)
@@ -1365,7 +1402,7 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
         proc=ff_proc,
         on_close=_cleanup,
         error_fn=lambda: err_box[0],
-        startup_timeout=5.0,
+        startup_timeout=8.5,
     )
 
 
@@ -1416,7 +1453,16 @@ def open_capture_stream(
                 cmd.append(f"--device={src_name}")
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
             label = src_name or "default PulseAudio mic"
-            return CaptureStream("pulse", label, rate, ch, hw_rate=hw_rate, hw_channels=hw_channels, proc=proc)
+            return CaptureStream(
+                "pulse",
+                label,
+                rate,
+                ch,
+                hw_rate=hw_rate,
+                hw_channels=hw_channels,
+                proc=proc,
+                startup_timeout=3.0,
+            )
 
         if cand == "sox":
             sox_bin = shutil.which("rec") or shutil.which("sox")

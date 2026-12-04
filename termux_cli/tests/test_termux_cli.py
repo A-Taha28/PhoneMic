@@ -1400,6 +1400,33 @@ def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
          mock.patch("shutil.get_terminal_size", side_effect=lambda *a, **kw: next(sizes, os.terminal_size((58, 24)))):
         assert voicechat_tui.run_voicechat_tui(_FakeSession(), color=False) == 0
 
+    # 5) CaptureStream.stderr_tail() must NEVER block on a live subprocess pipe when read_frame times out
+    live_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+    try:
+        st_cap = audio_backends.CaptureStream(
+            "pulse",
+            "live-stall-test",
+            16000,
+            1,
+            proc=live_proc,
+            startup_timeout=0.1,
+        )
+        t_start = time.monotonic()
+        assert st_cap.read_frame(timeout=0.06) == b""
+        tail = st_cap.stderr_tail()
+        elapsed = time.monotonic() - t_start
+        assert tail == "" and elapsed < 0.5, (tail, elapsed)
+        st_cap.close()
+    finally:
+        if live_proc.poll() is None:
+            live_proc.kill()
+            live_proc.wait(timeout=1.0)
+
     tty_bytes = fake_out.getvalue()
     assert tty_bytes.count("\033[2J") == 1, tty_bytes.count("\033[2J")
     assert "\033[H" in tty_bytes and "\033[K" in tty_bytes

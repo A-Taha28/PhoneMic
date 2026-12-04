@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections import deque
+import array
 import math
 import os
 import secrets
 import shutil
 import socket
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -947,7 +949,7 @@ class VoiceChatSession:
             return
         first_read = True
         zero_streak = 0
-        tried_termux_fallback = False
+        termux_fallback_attempts = 0
         zero_frame = b"\x00" * VC_FRAME_BYTES
 
         while not self._stop_event.is_set():
@@ -972,11 +974,11 @@ class VoiceChatSession:
                 if (
                     self.cfg.backend == "auto"
                     and cur_backend in ("pulse", "sox", "ffmpeg")
-                    and not tried_termux_fallback
+                    and termux_fallback_attempts < 3
                     and self._has_termux_api_fallback()
                 ):
                     use_fallback = "termux-api"
-                    tried_termux_fallback = True
+                    termux_fallback_attempts += 1
                 msg = (
                     f"Mic {cur_backend} stalled ({short_err}); switching to {use_fallback or cur_backend}"
                     if short_err
@@ -992,13 +994,20 @@ class VoiceChatSession:
                 isinstance(cap, CaptureStream)
                 and cap.backend_name == "pulse"
                 and self.cfg.backend == "auto"
-                and not tried_termux_fallback
+                and termux_fallback_attempts < 3
                 and self._has_termux_api_fallback()
             ):
-                if raw == zero_frame:
+                is_digital_silence = raw == zero_frame
+                if not is_digital_silence and self._mic_db <= -59.0:
+                    arr_chk = array.array("h")
+                    arr_chk.frombytes(raw[: len(raw) - (len(raw) % 2)])
+                    if sys.byteorder == "big":
+                        arr_chk.byteswap()
+                    is_digital_silence = all(-1 <= s <= 1 for s in arr_chk)
+                if is_digital_silence:
                     zero_streak += 1
                     if zero_streak >= 150:
-                        tried_termux_fallback = True
+                        termux_fallback_attempts += 1
                         cap = self._reopen_capture(
                             cap,
                             "PulseAudio mic silent; switching to Termux:API",
