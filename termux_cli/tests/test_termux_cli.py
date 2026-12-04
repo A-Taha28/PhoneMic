@@ -1028,12 +1028,13 @@ def test_voicechat_and_walkie_talkie_rooms():
         )
     assert (mode2, role2, room2, pwd2, nick2) == ("voicechat", "client", "squad", "secret123", "Ali")
 
-    # 3) Multi-speaker PCM16 mixer + clamping
+    # 3) Multi-speaker PCM16 mixer + soft headroom limiting (prevents clipping crackle)
     f1 = struct.pack("<4h", 10000, -10000, 30000, -30000)
     f2 = struct.pack("<4h", 5000, -5000, 10000, -10000)
     mixed_bytes, mixed_db = vc_protocol.mix_pcm16_frames([f1, f2], volume=1.0)
     mixed_vals = struct.unpack("<4h", mixed_bytes)
-    assert mixed_vals == (15000, -15000, 32767, -32768)
+    assert mixed_vals[2] == 32767 and mixed_vals[3] == -32767
+    assert mixed_vals[0] > 10000 and mixed_vals[1] < -10000
     assert mixed_db > -6.0
 
     # 4) Find a free UDP port for full 3-peer loopback room test
@@ -1197,6 +1198,176 @@ def test_voicechat_and_walkie_talkie_rooms():
             peer_a.stop()
     finally:
         host_sess.stop()
+
+
+def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
+    # 1) PeerJitterBuffer: prebuffers 5 frames, ramps first frame smoothly, conceals isolated gaps cleanly
+    jb = vc_protocol.PeerJitterBuffer(prebuffer_frames=5, max_frames=18)
+    loud = struct.pack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", *([12000] * vc_protocol.VC_FRAME_SAMPLES))
+    t0 = 100.0
+    for i in range(4):
+        jb.push(loud, now=t0 + i * 0.01)
+        assert jb.pop(now=t0 + i * 0.01) is None  # Still prebuffering <50ms
+    jb.push(loud, now=t0 + 0.04)
+    first = jb.pop(now=t0 + 0.04)
+    assert first is not None and len(first) == vc_protocol.VC_FRAME_BYTES
+    first_samples = struct.unpack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", first)
+    assert first_samples[0] == 0 and first_samples[24] > 0 and first_samples[-1] == 12000
+    for k in range(4):
+        assert jb.pop(now=t0 + 0.05 + k * 0.01) == loud
+    # Isolated 1-2 frame Wi-Fi jitter miss -> attenuated PLC instead of immediate digital zero click
+    plc1 = jb.pop(now=t0 + 0.09)
+    assert plc1 is not None and struct.unpack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", plc1)[0] > 5000
+    plc2 = jb.pop(now=t0 + 0.10)
+    assert plc2 is not None and struct.unpack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", plc2)[-1] == 0
+    assert jb.pop(now=t0 + 0.11) is None
+    assert jb.primed is False
+
+    # 2) Client capture stall recovery in open-mic Voice Chat mode
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    vc_port = probe.getsockname()[1]
+    probe.close()
+
+    class _MemPlayback:
+        def __init__(self):
+            self.backend_name = "fake-pacat"
+            self.note = ""
+            self.writes = []
+
+        def write(self, pcm16):
+            self.writes.append(pcm16)
+            return True
+
+        def close(self):
+            pass
+
+    host_play = _MemPlayback()
+    client_play = _MemPlayback()
+    host_sess = voicechat.VoiceChatSession(
+        voicechat.VoiceChatConfig(role="host", mode="voicechat", room_name="recover", host="127.0.0.1", port=vc_port, wakelock=False),
+        capture_factory=lambda **kw: _FakeCapture(rate=16000, channels=1, amplitude=0),
+        playback_factory=lambda **kw: host_play,
+    )
+    cap_calls = [0]
+
+    def flaky_client_capture(**kw):  # noqa: ARG001
+        cap_calls[0] += 1
+        if cap_calls[0] == 1:
+            return _FakeCapture(rate=16000, channels=1, amplitude=0, fail_after=2, backend_name="pulse")
+        return _FakeCapture(rate=16000, channels=1, amplitude=8500, backend_name="termux-api")
+
+    client_sess = voicechat.VoiceChatSession(
+        voicechat.VoiceChatConfig(
+            role="client",
+            mode="voicechat",
+            room_name="recover",
+            nickname="A10s",
+            host="127.0.0.1",
+            port=vc_port,
+            wakelock=False,
+            discover_timeout=0.9,
+        ),
+        capture_factory=flaky_client_capture,
+        playback_factory=lambda **kw: client_play,
+    )
+    host_sess.start()
+    try:
+        client_sess.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                snap_h = host_sess.snapshot()
+                snap_c = client_sess.snapshot()
+                if len(host_play.writes) >= 1 and snap_c.packets_tx >= 6 and snap_h.active_speaker_name == "A10s":
+                    break
+                time.sleep(0.02)
+            assert cap_calls[0] >= 2, cap_calls
+            snap_c = client_sess.snapshot()
+            snap_h = host_sess.snapshot()
+            assert snap_c.backend_name == "termux-api"
+            assert snap_c.packets_tx >= 6 and snap_c.mic_db > -30.0
+            assert len(host_play.writes) >= 1
+            assert snap_h.active_speaker_name == "A10s"
+        finally:
+            client_sess.stop()
+    finally:
+        host_sess.stop()
+
+    # 3) Flicker-free TTY refresh: \033[2J appears only once at initial screen setup, never on redraws,
+    #    and narrow 42-col portrait dashboard lines fit cleanly without terminal wrapping.
+    snap_narrow = vc_protocol.VoiceChatSnapshot(
+        state="active",
+        role="client",
+        mode="voicechat",
+        room_name="room-1",
+        host_ip="192.168.43.1",
+        port=5002,
+        self_nickname="SamsungA10s",
+        talking=True,
+        backend_name="termux-api",
+        playback_name="pulse (pacat)",
+        peers=[vc_protocol.PeerInfo(peer_id=1, nickname="Host", device_model="J5", ip="192.168.43.1", is_host=True, talking=True)],
+    )
+    rendered_42 = voicechat_tui.render_vc_dashboard(snap_narrow, show_info=True, width=42, color=False)
+    for ln in rendered_42.splitlines():
+        assert len(tui._ANSI_RE.sub("", ln)) <= 42, (len(ln), ln)
+
+    class _FakeTtyOut(io.StringIO):
+        def isatty(self):
+            return True
+
+    class _FakeTtyIn(io.StringIO):
+        def isatty(self):
+            return True
+
+    fake_out = _FakeTtyOut()
+    key_seq = iter(["", " ", "", "q"])
+
+    class _FakeKeys:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def poll_key(self, timeout=0.08):  # noqa: ARG002
+            time.sleep(0.13)
+            return next(key_seq, "q")
+
+    class _FakeSession:
+        def __init__(self):
+            self._stop_event = threading.Event()
+            self._toggled = False
+
+        def toggle_talk(self):
+            self._toggled = not self._toggled
+            return self._toggled
+
+        def snapshot(self):
+            return vc_protocol.VoiceChatSnapshot(
+                state="active",
+                role="client",
+                mode="walkie",
+                room_name="room-1",
+                host_ip="192.168.43.1",
+                self_nickname="A10s",
+                talking=self._toggled,
+                peers=[],
+            )
+
+        def stop(self):
+            self._stop_event.set()
+
+    with mock.patch.object(sys, "stdout", fake_out), \
+         mock.patch.object(sys, "stdin", _FakeTtyIn()), \
+         mock.patch.object(voicechat_tui, "_RawKeyReader", _FakeKeys), \
+         mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((44, 24))):
+        assert voicechat_tui.run_voicechat_tui(_FakeSession(), color=False) == 0
+
+    tty_bytes = fake_out.getvalue()
+    assert tty_bytes.count("\033[2J") == 1, tty_bytes.count("\033[2J")
+    assert "\033[H" in tty_bytes and "\033[K" in tty_bytes
 
 
 if __name__ == "__main__":

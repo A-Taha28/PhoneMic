@@ -179,7 +179,7 @@ def _build_room_lines(snap: VoiceChatSnapshot, inner_w: int, color: bool) -> lis
         else _c(color, DIM, "◌ Channel quiet (no active speaker)")
     )
 
-    meter_w = max(14, min(38, inner_w - 22))
+    meter_w = max(10, min(38, inner_w - 22))
     mic_bar = _vu_bar(snap.mic_level, snap.mic_peak_hold_db, meter_w, color)
     mic_ruler = _db_ruler(meter_w, color)
 
@@ -244,10 +244,11 @@ def _build_vc_info_lines(snap: VoiceChatSnapshot, color: bool) -> list[str]:
 
 
 def render_vc_dashboard(snap: VoiceChatSnapshot, *, show_info: bool = True, width: int = 86, color: bool = True) -> str:
-    w = max(50, min(120, int(width)))
+    w = max(36, min(120, int(width)))
     inner = w - 4
 
-    header = _c(color, BOLD + BRIGHT_CYAN, "PhoneMic Termux Voice Room") + _c(color, GRAY, f"  |  {len(snap.peers)} connected")
+    header_raw = _c(color, BOLD + BRIGHT_CYAN, "PhoneMic Termux Voice Room") + _c(color, GRAY, f"  |  {len(snap.peers)} connected")
+    header = _pad_ansi(header_raw, w)
     out: list[str] = [header]
     out.extend(_box_panel("Room & Audio", _build_room_lines(snap, inner, color), w, color, accent=BRIGHT_CYAN))
     out.extend(
@@ -321,10 +322,12 @@ def run_voicechat_tui(
                 print(f"\n{snap.status_message}")
             return 0
 
-        sys.stdout.write(ALT_SCREEN_ENTER + CURSOR_HIDE)
+        sys.stdout.write(ALT_SCREEN_ENTER + CURSOR_HIDE + CLEAR_SCREEN_HOME)
         sys.stdout.flush()
         with _RawKeyReader() as keys:
             last_draw = 0.0
+            last_buf = ""
+            force_draw = True
             while not session._stop_event.is_set():
                 ch = keys.poll_key(timeout=0.08)
                 if ch:
@@ -350,14 +353,19 @@ def run_voicechat_tui(
                     elif lo in ("i", "h"):
                         show_info = not show_info
                     last_draw = 0.0
+                    force_draw = True
 
                 now = time.monotonic()
-                if now - last_draw >= 0.10:
+                if now - last_draw >= 0.12:
                     cols = shutil.get_terminal_size((86, 26)).columns
                     snap = session.snapshot()
                     frame = render_vc_dashboard(snap, show_info=show_info, width=cols, color=color)
-                    sys.stdout.write(CLEAR_SCREEN_HOME + frame + "\n")
-                    sys.stdout.flush()
+                    buf = "\033[H" + "\033[K\n".join(frame.splitlines()) + "\033[K\033[J"
+                    if force_draw or buf != last_buf:
+                        sys.stdout.write(buf)
+                        sys.stdout.flush()
+                        last_buf = buf
+                        force_draw = False
                     last_draw = now
         snap = session.snapshot()
         return 0 if snap.state != "error" else 1

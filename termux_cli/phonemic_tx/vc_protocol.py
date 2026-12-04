@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+from collections import deque
 import hashlib
 import hmac
 import json
@@ -180,8 +181,108 @@ def unpack_vc_audio(data: bytes) -> tuple[bytes, int, int, int, int, int, bytes]
     return tok, sender_id, seq, rate, ch, flags, data[AUDIO_HEADER_STRUCT.size :]
 
 
+def apply_pcm16_ramp(pcm16: bytes, start_gain: float, end_gain: float, ramp_samples: int | None = None) -> bytes:
+    """Linearly ramp s16le mono PCM samples cleanly to prevent step clicks/crackles."""
+    usable = len(pcm16) - (len(pcm16) % 2)
+    if usable <= 0:
+        return pcm16
+    arr = array.array("h")
+    arr.frombytes(pcm16[:usable])
+    if sys.byteorder == "big":
+        arr.byteswap()
+    n = len(arr)
+    limit = n if ramp_samples is None else max(1, min(n, int(ramp_samples)))
+    denom = max(1, limit - 1) if limit > 1 else 1
+    sg = float(start_gain)
+    eg = float(end_gain)
+    for i in range(n):
+        t = (i / denom) if i < limit else 1.0
+        g = sg + (eg - sg) * t
+        v = int(round(arr[i] * g))
+        if v > 32767:
+            v = 32767
+        elif v < -32768:
+            v = -32768
+        arr[i] = v
+    if sys.byteorder == "big":
+        arr.byteswap()
+    return arr.tobytes()
+
+
+class PeerJitterBuffer:
+    """Per-peer 10 ms jitter cushion with startup prefill, smooth fade-in, and PLC tail attenuation."""
+
+    def __init__(self, prebuffer_frames: int = 5, max_frames: int = 18):
+        self.prebuffer_frames = max(1, int(prebuffer_frames))
+        self.max_frames = max(self.prebuffer_frames + 4, int(max_frames))
+        self.queue: deque[bytes] = deque()
+        self.primed = False
+        self.last_push_at = 0.0
+        self.last_frame = b""
+        self.miss_streak = 0
+        self.need_fade_in = False
+
+    def push(self, pcm16: bytes, now: float | None = None):
+        if not pcm16:
+            return
+        t = time.monotonic() if now is None else float(now)
+        # Split multi-frame payloads into uniform VC_FRAME_BYTES slices cleanly
+        if len(pcm16) > VC_FRAME_BYTES and (len(pcm16) % VC_FRAME_BYTES == 0):
+            for off in range(0, len(pcm16), VC_FRAME_BYTES):
+                self._push_one(pcm16[off : off + VC_FRAME_BYTES], t)
+            return
+        self._push_one(pcm16, t)
+
+    def _push_one(self, frame: bytes, t: float):
+        if len(frame) < VC_FRAME_BYTES:
+            frame = frame.ljust(VC_FRAME_BYTES, b"\x00")
+        elif len(frame) > VC_FRAME_BYTES:
+            frame = frame[:VC_FRAME_BYTES]
+        target_trim = min(self.max_frames - 2, max(self.prebuffer_frames + 3, 8))
+        while len(self.queue) >= self.max_frames:
+            self.queue.popleft()
+        if len(self.queue) > target_trim and len(self.queue) > self.prebuffer_frames + 6:
+            while len(self.queue) > target_trim:
+                self.queue.popleft()
+        self.queue.append(frame)
+        self.last_push_at = t
+
+    def pop(self, now: float | None = None) -> bytes | None:
+        t = time.monotonic() if now is None else float(now)
+        if not self.primed:
+            if len(self.queue) >= self.prebuffer_frames:
+                self.primed = True
+                self.need_fade_in = True
+                self.miss_streak = 0
+            elif self.queue and self.last_push_at > 0.0 and (t - self.last_push_at) >= 0.055:
+                # Flush short end-of-phrase burst instead of leaving <50 ms audio stranded
+                self.primed = True
+                self.need_fade_in = True
+                self.miss_streak = 0
+            else:
+                return None
+
+        if self.queue:
+            frame = self.queue.popleft()
+            self.miss_streak = 0
+            if self.need_fade_in:
+                frame = apply_pcm16_ramp(frame, 0.0, 1.0, ramp_samples=48)
+                self.need_fade_in = False
+            self.last_frame = frame
+            return frame
+
+        self.miss_streak += 1
+        if self.miss_streak == 1 and self.last_frame:
+            return apply_pcm16_ramp(self.last_frame, 0.65, 0.22)
+        if self.miss_streak == 2 and self.last_frame:
+            return apply_pcm16_ramp(self.last_frame, 0.22, 0.0)
+        self.primed = False
+        self.last_frame = b""
+        return None
+
+
 def mix_pcm16_frames(frames: list[bytes], volume: float = 1.0) -> tuple[bytes, float]:
-    """Mix one or more s16le mono PCM frames cleanly with soft clamp. Returns (bytes, db)."""
+    """Mix one or more s16le mono PCM frames cleanly with soft headroom limiting. Returns (bytes, db)."""
     if not frames:
         return b"", -60.0
     vol = max(0.0, min(2.0, float(volume)))
@@ -231,12 +332,21 @@ def mix_pcm16_frames(frames: list[bytes], volume: float = 1.0) -> tuple[bytes, f
             out[i] = v
             sq_sum += v * v
     else:
+        summed = [0] * min_len
+        max_abs = 0
         for i in range(min_len):
             acc = 0
             for src in arrays:
                 acc += src[i]
             if vol != 1.0:
                 acc = int(round(acc * vol))
+            summed[i] = acc
+            a_acc = -acc if acc < 0 else acc
+            if a_acc > max_abs:
+                max_abs = a_acc
+        headroom_scale = (32767.0 / max_abs) if max_abs > 32767 else 1.0
+        for i in range(min_len):
+            acc = int(round(summed[i] * headroom_scale)) if headroom_scale < 1.0 else summed[i]
             if acc > 32767:
                 acc = 32767
             elif acc < -32768:
@@ -425,17 +535,24 @@ def open_playback_stream(rate: int = VC_SAMPLE_RATE, channels: int = VC_CHANNELS
         return AudioPlaybackStream("silent", note="Audio playback disabled (--no-audio)")
 
     if shutil.which("pacat"):
-        # Ensure PulseAudio daemon is up before spawning pacat
+        # Ensure PulseAudio daemon is up before spawning pacat (preserve OpenSL ES mic source too)
         if shutil.which("pactl"):
             try:
                 chk = subprocess.run(["pactl", "info"], capture_output=True, timeout=2.0, check=False)
                 if chk.returncode != 0:
-                    subprocess.run(
-                        ["pulseaudio", "--start", "--exit-idle-time=-1"],
+                    rc_sles = subprocess.run(
+                        ["pulseaudio", "--start", "--load=module-sles-source", "--exit-idle-time=-1"],
                         capture_output=True,
                         timeout=3.0,
                         check=False,
                     )
+                    if rc_sles.returncode != 0:
+                        subprocess.run(
+                            ["pulseaudio", "--start", "--exit-idle-time=-1"],
+                            capture_output=True,
+                            timeout=3.0,
+                            check=False,
+                        )
             except Exception:  # noqa: BLE001
                 pass
         cmd = [
@@ -445,7 +562,7 @@ def open_playback_stream(rate: int = VC_SAMPLE_RATE, channels: int = VC_CHANNELS
             f"--rate={int(rate)}",
             f"--channels={int(channels)}",
             "--format=s16le",
-            "--latency-msec=30",
+            "--latency-msec=85",
         ]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)

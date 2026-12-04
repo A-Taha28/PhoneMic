@@ -6,13 +6,14 @@ from collections import deque
 import math
 import os
 import secrets
+import shutil
 import socket
 import threading
 import time
 from dataclasses import dataclass, field
 
 from . import DEFAULT_VC_PORT
-from .audio_backends import WakeLockGuard, inspect_environment, open_capture_stream
+from .audio_backends import CaptureStream, WakeLockGuard, inspect_environment, open_capture_stream
 from .discovery import get_local_interfaces
 from .protocol import FrameProcessor, db_to_gain
 from .vc_protocol import (
@@ -23,6 +24,7 @@ from .vc_protocol import (
     CTRL_PEER_SYNC,
     CTRL_ROOM_INFO,
     PeerInfo,
+    PeerJitterBuffer,
     RoomJoinError,
     VC_CHANNELS,
     VC_FRAME_BYTES,
@@ -91,7 +93,7 @@ class _PeerRecord:
 class VoiceChatSession:
     """Runs a LAN Voice Chat or Walkie-Talkie room as either Host or Client."""
 
-    PEER_TIMEOUT_SEC = 8.0
+    PEER_TIMEOUT_SEC = 12.0
     ACTIVE_SPEAKER_HOLD_SEC = 0.55
 
     def __init__(
@@ -154,7 +156,7 @@ class VoiceChatSession:
         self._events: deque[str] = deque(maxlen=8)
 
         self._peers: dict[int, _PeerRecord] = {}
-        self._rx_queues: dict[int, deque[bytes]] = {}
+        self._rx_queues: dict[int, PeerJitterBuffer] = {}
         self._remote_peers_snapshot: list[PeerInfo] = []
         self._remote_active_id: int = 0
         self._remote_active_name: str = ""
@@ -306,6 +308,11 @@ class VoiceChatSession:
                     self._sock = None
                 raise
 
+        # Open playback before capture so OpenSL ES / PulseAudio output initializes cleanly first
+        play = self._playback_factory(rate=VC_SAMPLE_RATE, channels=VC_CHANNELS, no_audio=self.cfg.no_audio)
+        self._playback = play
+        self._playback_name = play.backend_name
+
         try:
             cap = self._capture_factory(
                 backend=self.cfg.backend,
@@ -316,6 +323,11 @@ class VoiceChatSession:
             self._capture = cap
             self._backend_name = cap.backend_name
         except Exception as exc:  # noqa: BLE001
+            try:
+                play.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._playback = None
             if self._sock is not None:
                 try:
                     self._sock.close()
@@ -324,9 +336,6 @@ class VoiceChatSession:
                 self._sock = None
             raise RoomJoinError(f"Could not open microphone: {exc}") from exc
 
-        play = self._playback_factory(rate=VC_SAMPLE_RATE, channels=VC_CHANNELS, no_audio=self.cfg.no_audio)
-        self._playback = play
-        self._playback_name = play.backend_name
         self._wakelock.acquire()
 
         with self._lock:
@@ -662,8 +671,11 @@ class VoiceChatSession:
                             peer.talking = True
                         targets = [p.addr for pid, p in self._peers.items() if pid != sender_id and p.addr is not None]
                         self._packets_rx += 1
-                        q = self._rx_queues.setdefault(sender_id, deque(maxlen=8))
-                        q.append(pcm)
+                        jb = self._rx_queues.get(sender_id)
+                        if jb is None:
+                            jb = PeerJitterBuffer()
+                            self._rx_queues[sender_id] = jb
+                        jb.push(pcm, now=now)
                     for dst in targets:
                         try:
                             sock.sendto(data, dst)
@@ -679,8 +691,11 @@ class VoiceChatSession:
                         rec.last_audio_at = now
                         rec.level_db = db
                         rec.rx_packets += 1
-                        q = self._rx_queues.setdefault(sender_id, deque(maxlen=8))
-                        q.append(pcm)
+                        jb = self._rx_queues.get(sender_id)
+                        if jb is None:
+                            jb = PeerJitterBuffer()
+                            self._rx_queues[sender_id] = jb
+                        jb.push(pcm, now=now)
                 continue
 
             ctrl = decode_ctrl_packet(data)
@@ -795,15 +810,35 @@ class VoiceChatSession:
             if str(payload.get("room_token") or "") != self._room_token.hex():
                 return
             pid = int(payload.get("peer_id") or 0)
+            if pid <= 0:
+                return
+            mode_val = "walkie" if str(payload.get("mode") or "") == "walkie" else "voicechat"
             with self._lock:
                 rec = self._peers.get(pid)
-                if rec is not None:
+                if rec is None:
+                    nick = str(payload.get("nickname") or addr[0]).strip()[:28]
+                    dev = str(payload.get("device_model") or "").strip()[:28]
+                    self._peers[pid] = _PeerRecord(
+                        peer_id=pid,
+                        nickname=nick,
+                        device_model=dev,
+                        ip=addr[0],
+                        addr=addr,
+                        mode=mode_val,
+                        is_host=False,
+                        talking=bool(payload.get("talking", mode_val == "voicechat")),
+                        muted=bool(payload.get("muted", False)),
+                        last_seen=now,
+                    )
+                    self._add_event_locked(f"{nick} re-synced ({addr[0]})")
+                    self._sync_dirty = True
+                else:
                     rec.addr = addr
                     rec.ip = addr[0]
                     rec.last_seen = now
                     rec.talking = bool(payload.get("talking", rec.talking))
                     rec.muted = bool(payload.get("muted", rec.muted))
-                    rec.mode = "walkie" if str(payload.get("mode") or rec.mode) == "walkie" else "voicechat"
+                    rec.mode = mode_val if payload.get("mode") else rec.mode
                     if payload.get("nickname"):
                         rec.nickname = str(payload["nickname"])[:28]
             return
@@ -906,21 +941,113 @@ class VoiceChatSession:
                     except OSError:
                         pass
 
+    def _has_termux_api_fallback(self) -> bool:
+        return bool(shutil.which("termux-microphone-record") and shutil.which("ffmpeg"))
+
+    def _reopen_capture(self, prev_cap, reason: str, force_backend: str | None = None):
+        if prev_cap is not None:
+            try:
+                prev_cap.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._capture = None
+        backend_req = force_backend or self.cfg.backend
+        with self._lock:
+            self._add_event_locked(reason)
+            self._status_msg = reason[:72]
+        if self._stop_event.wait(0.25):
+            return None
+        try:
+            new_cap = self._capture_factory(
+                backend=backend_req,
+                rate=VC_SAMPLE_RATE,
+                channels=VC_CHANNELS,
+                device=self.cfg.input_device,
+            )
+            self._capture = new_cap
+            with self._lock:
+                self._backend_name = new_cap.backend_name
+                self._add_event_locked(f"Mic active ({new_cap.backend_name})")
+                if self.cfg.role == "host":
+                    self._status_msg = f"Hosting '{self.cfg.room_name}' on port {self.cfg.port}"
+                else:
+                    h_ip = self._host_addr[0] if self._host_addr else "?"
+                    self._status_msg = f"Connected to '{self.cfg.room_name}' ({h_ip})"
+            return new_cap
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                self._add_event_locked(f"Mic retry failed: {str(exc).splitlines()[0][:64]}")
+            return None
+
     def _capture_loop(self):
         cap = self._capture
         sock = self._sock
         if cap is None or sock is None:
             return
         first_read = True
+        zero_streak = 0
+        tried_termux_fallback = False
+        zero_frame = b"\x00" * VC_FRAME_BYTES
+
         while not self._stop_event.is_set():
+            if cap is None:
+                if self._stop_event.wait(0.6):
+                    break
+                cap = self._reopen_capture(None, "Reopening microphone...")
+                first_read = True
+                zero_streak = 0
+                continue
+
             read_timeout = max(1.5, float(getattr(cap, "startup_timeout", 1.5))) if first_read else 1.5
             raw = cap.read_frame(timeout=read_timeout)
             first_read = False
             if self._stop_event.is_set():
                 break
             if not raw:
-                time.sleep(0.05)
+                err_tail = cap.stderr_tail().strip() if hasattr(cap, "stderr_tail") else ""
+                short_err = err_tail.splitlines()[-1].strip() if err_tail else ""
+                cur_backend = str(getattr(cap, "backend_name", "") or "")
+                use_fallback = None
+                if (
+                    self.cfg.backend == "auto"
+                    and cur_backend in ("pulse", "sox", "ffmpeg")
+                    and not tried_termux_fallback
+                    and self._has_termux_api_fallback()
+                ):
+                    use_fallback = "termux-api"
+                    tried_termux_fallback = True
+                msg = (
+                    f"Mic {cur_backend} stalled ({short_err}); switching to {use_fallback or cur_backend}"
+                    if short_err
+                    else f"Mic {cur_backend or 'stream'} stalled; recovering..."
+                )
+                cap = self._reopen_capture(cap, msg, force_backend=use_fallback)
+                first_read = True
+                zero_streak = 0
                 continue
+
+            # Guard against Android PulseAudio module-sles-source emitting digital silence without RECORD_AUDIO
+            if (
+                isinstance(cap, CaptureStream)
+                and cap.backend_name == "pulse"
+                and self.cfg.backend == "auto"
+                and not tried_termux_fallback
+                and self._has_termux_api_fallback()
+            ):
+                if raw == zero_frame:
+                    zero_streak += 1
+                    if zero_streak >= 150:
+                        tried_termux_fallback = True
+                        cap = self._reopen_capture(
+                            cap,
+                            "PulseAudio mic silent; switching to Termux:API",
+                            force_backend="termux-api",
+                        )
+                        first_read = True
+                        zero_streak = 0
+                        continue
+                else:
+                    zero_streak = 0
 
             with self._lock:
                 mode = self.cfg.mode
@@ -1003,7 +1130,8 @@ class VoiceChatSession:
             wait = next_tick - now
             if wait > 0:
                 self._stop_event.wait(timeout=wait)
-            elif wait < -0.05:
+                now = time.monotonic()
+            elif wait < -0.04:
                 next_tick = now
 
             if self._stop_event.is_set():
@@ -1011,9 +1139,10 @@ class VoiceChatSession:
 
             with self._lock:
                 frames: list[bytes] = []
-                for q in self._rx_queues.values():
-                    if q:
-                        frames.append(q.popleft())
+                for jb in self._rx_queues.values():
+                    f = jb.pop(now=now)
+                    if f is not None:
+                        frames.append(f)
                 deafened = self._deafened or (self.cfg.mode == "walkie" and self._talking and not self._muted)
                 vol = self._speaker_volume
 
@@ -1021,7 +1150,7 @@ class VoiceChatSession:
                 mixed, db = mix_pcm16_frames(frames, volume=vol)
                 if play is not None:
                     play.write(mixed)
-                tail_frames = 18
+                tail_frames = 25
                 with self._lock:
                     self._speaker_db = db
             else:

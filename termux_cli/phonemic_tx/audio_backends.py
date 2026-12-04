@@ -1075,9 +1075,10 @@ class CaptureStream:
         self._error_fn = error_fn
         self._buf = bytearray()
         self._closed = False
+        self.eof = False
 
     def read_frame(self, timeout: float = 1.5) -> bytes:
-        if self._closed:
+        if self._closed or self.eof:
             return b""
         if self._sd_queue is not None:
             while len(self._buf) < self.frame_bytes and not self._closed:
@@ -1086,6 +1087,7 @@ class CaptureStream:
                 except queue.Empty:
                     return b""
                 if chunk is None:
+                    self.eof = True
                     return b""
                 self._buf.extend(chunk)
             if len(self._buf) < self.frame_bytes:
@@ -1101,13 +1103,18 @@ class CaptureStream:
         while len(self._buf) < self.frame_bytes and not self._closed:
             rem = deadline - time.monotonic()
             if rem <= 0:
+                if self._proc.poll() is not None:
+                    self.eof = True
                 return b""
             r, _, _ = select.select([fd], [], [], rem)
             if not r:
+                if self._proc.poll() is not None:
+                    self.eof = True
                 return b""
             need = self.frame_bytes - len(self._buf)
             chunk = os.read(fd, need)
             if not chunk:
+                self.eof = True
                 return b""
             self._buf.extend(chunk)
         out = bytes(self._buf[: self.frame_bytes])
@@ -1184,6 +1191,27 @@ def _select_pulse_source(preferred: str, sources: list[CaptureDevice]) -> str:
     return ""
 
 
+def _pick_termux_api_temp_candidates(suffix: str = ".amr") -> list[str]:
+    """Build ordered writable temp paths reachable by Termux and Termux:API."""
+    dirs = [tempfile.gettempdir()]
+    if os.path.isdir("/sdcard") and os.access("/sdcard", os.W_OK):
+        dirs.append("/sdcard")
+    _sweep_stale_termux_api_temps(dirs)
+    paths: list[str] = []
+    for base in dirs:
+        try:
+            fd, p = tempfile.mkstemp(prefix="phonemic_mic_", suffix=suffix, dir=base)
+            os.close(fd)
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+            paths.append(p)
+        except OSError:
+            pass
+    return paths or [_pick_termux_api_temp_path(suffix=suffix)]
+
+
 def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
     """Live stream Termux:API AMR-WB (16 kHz mono) mic recording decoded & resampled via FFmpeg."""
     ff_bin = shutil.which("ffmpeg")
@@ -1195,7 +1223,14 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
     if not ipc_ok:
         raise RuntimeError(ipc_msg)
 
-    tmp_amr = _pick_termux_api_temp_path(".amr")
+    primary_tmp = _pick_termux_api_temp_path(".amr")
+    alt_candidates = [primary_tmp]
+    if os.path.isdir("/sdcard") and os.access("/sdcard", os.W_OK) and not primary_tmp.startswith("/sdcard"):
+        extra = _pick_termux_api_temp_candidates(".amr")
+        for p in extra:
+            if p not in alt_candidates:
+                alt_candidates.append(p)
+
     ff_proc = subprocess.Popen(
         [
             ff_bin,
@@ -1234,29 +1269,59 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
 
     stop_evt = threading.Event()
     err_box = [""]
+    active_paths = [primary_tmp]
 
     def _feeder():
         try:
-            rc, out, err = _run_quick([tmr_bin, "-e", "amr_wb", "-l", "0", "-f", tmp_amr], timeout=5.0)
-            msg = _parse_termux_api_output(out, err)
-            if rc != 0 or (msg and any(tok in msg.lower() for tok in ("error", "denied", "permission"))):
-                err_box[0] = msg or f"termux-microphone-record failed (exit {rc})"
-                return
+            # Clear any orphaned Termux:API recording left running from an earlier crash
+            _run_quick([tmr_bin, "-q"], timeout=1.5)
+            chosen_path = ""
+            last_err = ""
+            for idx, candidate_amr in enumerate(alt_candidates):
+                if stop_evt.is_set() or ff_proc.poll() is not None:
+                    return
+                active_paths[0] = candidate_amr
+                rc, out, err = _run_quick([tmr_bin, "-e", "amr_wb", "-l", "0", "-f", candidate_amr], timeout=5.0)
+                msg = _parse_termux_api_output(out, err)
+                if rc != 0 or (msg and any(tok in msg.lower() for tok in ("error", "denied", "permission"))):
+                    last_err = msg or f"termux-microphone-record failed (exit {rc})"
+                    _run_quick([tmr_bin, "-q"], timeout=1.5)
+                    try:
+                        if os.path.exists(candidate_amr):
+                            os.unlink(candidate_amr)
+                    except OSError:
+                        pass
+                    if idx + 1 < len(alt_candidates):
+                        continue
+                    err_box[0] = last_err
+                    return
 
-            deadline = time.monotonic() + 3.5
-            while not stop_evt.is_set() and time.monotonic() < deadline:
-                if os.path.exists(tmp_amr) and os.path.getsize(tmp_amr) > 9:
+                wait_sec = 2.0 if idx + 1 < len(alt_candidates) else 3.5
+                deadline = time.monotonic() + wait_sec
+                while not stop_evt.is_set() and time.monotonic() < deadline:
+                    if os.path.exists(candidate_amr) and os.path.getsize(candidate_amr) > 9:
+                        chosen_path = candidate_amr
+                        break
+                    time.sleep(0.03)
+                if chosen_path:
                     break
-                time.sleep(0.03)
-
-            if not (os.path.exists(tmp_amr) and os.path.getsize(tmp_amr) > 9):
-                err_box[0] = (
+                # Clean up failed path before trying /sdcard fallback
+                _run_quick([tmr_bin, "-q"], timeout=1.5)
+                try:
+                    if os.path.exists(candidate_amr):
+                        os.unlink(candidate_amr)
+                except OSError:
+                    pass
+                last_err = (
                     "Termux:API created no audio data — grant Microphone permission in "
                     "Android Settings -> Apps -> Termux:API -> Permissions -> Microphone"
                 )
+
+            if not chosen_path:
+                err_box[0] = last_err or "Termux:API created no audio data."
                 return
 
-            with open(tmp_amr, "rb") as fh:
+            with open(chosen_path, "rb") as fh:
                 while not stop_evt.is_set() and ff_proc.poll() is None:
                     chunk = fh.read(4096)
                     if chunk:
@@ -1264,7 +1329,7 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
                         ff_proc.stdin.write(chunk)
                         ff_proc.stdin.flush()
                     else:
-                        time.sleep(0.02)
+                        time.sleep(0.015)
         except Exception as exc:  # noqa: BLE001
             err_box[0] = str(exc)
         finally:
@@ -1281,11 +1346,12 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
         except Exception:
             pass
         _run_quick([tmr_bin, "-q"], timeout=2.0)
-        try:
-            if os.path.exists(tmp_amr):
-                os.unlink(tmp_amr)
-        except OSError:
-            pass
+        for p in set(active_paths + alt_candidates):
+            try:
+                if p and os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                pass
 
     atexit.register(_cleanup)
     threading.Thread(target=_feeder, name="PhoneMic-TermuxApiFeeder", daemon=True).start()
@@ -1299,7 +1365,7 @@ def _open_termux_api_stream(rate: int, channels: int) -> CaptureStream:
         proc=ff_proc,
         on_close=_cleanup,
         error_fn=lambda: err_box[0],
-        startup_timeout=4.5,
+        startup_timeout=5.0,
     )
 
 
@@ -1337,13 +1403,14 @@ def open_capture_stream(
             src_dev = next((d for d in sources if d.device_id == src_name), None)
             hw_rate = src_dev.default_rate if src_dev is not None else rate
             hw_channels = src_dev.channels if src_dev is not None else ch
+            pulse_latency_ms = 20 if rate <= 24000 else 10
             cmd = [
                 "parec",
                 "--raw",
                 f"--rate={rate}",
                 f"--channels={ch}",
                 "--format=s16le",
-                "--latency-msec=10",
+                f"--latency-msec={pulse_latency_ms}",
             ]
             if src_name:
                 cmd.append(f"--device={src_name}")
