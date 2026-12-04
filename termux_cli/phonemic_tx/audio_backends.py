@@ -1403,7 +1403,7 @@ def open_capture_stream(
             src_dev = next((d for d in sources if d.device_id == src_name), None)
             hw_rate = src_dev.default_rate if src_dev is not None else rate
             hw_channels = src_dev.channels if src_dev is not None else ch
-            pulse_latency_ms = 20 if rate <= 24000 else 10
+            pulse_latency_ms = 40 if rate <= 24000 else 10
             cmd = [
                 "parec",
                 "--raw",

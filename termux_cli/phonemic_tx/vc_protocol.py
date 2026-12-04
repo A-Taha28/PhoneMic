@@ -181,7 +181,13 @@ def unpack_vc_audio(data: bytes) -> tuple[bytes, int, int, int, int, int, bytes]
     return tok, sender_id, seq, rate, ch, flags, data[AUDIO_HEADER_STRUCT.size :]
 
 
-def apply_pcm16_ramp(pcm16: bytes, start_gain: float, end_gain: float, ramp_samples: int | None = None) -> bytes:
+def apply_pcm16_ramp(
+    pcm16: bytes,
+    start_gain: float,
+    end_gain: float,
+    ramp_samples: int | None = None,
+    reverse: bool = False,
+) -> bytes:
     """Linearly ramp s16le mono PCM samples cleanly to prevent step clicks/crackles."""
     usable = len(pcm16) - (len(pcm16) % 2)
     if usable <= 0:
@@ -190,6 +196,8 @@ def apply_pcm16_ramp(pcm16: bytes, start_gain: float, end_gain: float, ramp_samp
     arr.frombytes(pcm16[:usable])
     if sys.byteorder == "big":
         arr.byteswap()
+    if reverse:
+        arr.reverse()
     n = len(arr)
     limit = n if ramp_samples is None else max(1, min(n, int(ramp_samples)))
     denom = max(1, limit - 1) if limit > 1 else 1
@@ -210,11 +218,11 @@ def apply_pcm16_ramp(pcm16: bytes, start_gain: float, end_gain: float, ramp_samp
 
 
 class PeerJitterBuffer:
-    """Per-peer 10 ms jitter cushion with startup prefill, smooth fade-in, and PLC tail attenuation."""
+    """Per-peer 10 ms jitter cushion with startup prefill, smooth fade-in, and reversed-taper PLC."""
 
-    def __init__(self, prebuffer_frames: int = 5, max_frames: int = 18):
+    def __init__(self, prebuffer_frames: int = 8, max_frames: int = 26):
         self.prebuffer_frames = max(1, int(prebuffer_frames))
-        self.max_frames = max(self.prebuffer_frames + 4, int(max_frames))
+        self.max_frames = max(self.prebuffer_frames + 6, int(max_frames))
         self.queue: deque[bytes] = deque()
         self.primed = False
         self.last_push_at = 0.0
@@ -238,10 +246,10 @@ class PeerJitterBuffer:
             frame = frame.ljust(VC_FRAME_BYTES, b"\x00")
         elif len(frame) > VC_FRAME_BYTES:
             frame = frame[:VC_FRAME_BYTES]
-        target_trim = min(self.max_frames - 2, max(self.prebuffer_frames + 3, 8))
+        target_trim = min(self.max_frames - 4, max(self.prebuffer_frames + 4, 14))
         while len(self.queue) >= self.max_frames:
             self.queue.popleft()
-        if len(self.queue) > target_trim and len(self.queue) > self.prebuffer_frames + 6:
+        if len(self.queue) > target_trim and len(self.queue) > self.prebuffer_frames + 10:
             while len(self.queue) > target_trim:
                 self.queue.popleft()
         self.queue.append(frame)
@@ -254,8 +262,8 @@ class PeerJitterBuffer:
                 self.primed = True
                 self.need_fade_in = True
                 self.miss_streak = 0
-            elif self.queue and self.last_push_at > 0.0 and (t - self.last_push_at) >= 0.055:
-                # Flush short end-of-phrase burst instead of leaving <50 ms audio stranded
+            elif self.queue and self.last_push_at > 0.0 and (t - self.last_push_at) >= 0.085:
+                # Flush short end-of-phrase burst instead of leaving <80 ms audio stranded
                 self.primed = True
                 self.need_fade_in = True
                 self.miss_streak = 0
@@ -273,9 +281,10 @@ class PeerJitterBuffer:
 
         self.miss_streak += 1
         if self.miss_streak == 1 and self.last_frame:
-            return apply_pcm16_ramp(self.last_frame, 0.65, 0.22)
+            # Mirror previous frame so waveform starts cleanly at exact last boundary sample (no click)
+            return apply_pcm16_ramp(self.last_frame, 0.78, 0.22, reverse=True)
         if self.miss_streak == 2 and self.last_frame:
-            return apply_pcm16_ramp(self.last_frame, 0.22, 0.0)
+            return apply_pcm16_ramp(self.last_frame, 0.22, 0.0, reverse=False)
         self.primed = False
         self.last_frame = b""
         return None
@@ -562,7 +571,7 @@ def open_playback_stream(rate: int = VC_SAMPLE_RATE, channels: int = VC_CHANNELS
             f"--rate={int(rate)}",
             f"--channels={int(channels)}",
             "--format=s16le",
-            "--latency-msec=85",
+            "--latency-msec=120",
         ]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)

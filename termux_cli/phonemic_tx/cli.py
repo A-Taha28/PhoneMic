@@ -173,9 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_vc = sub.add_parser(
         "voicechat",
         aliases=["vc"],
-        help="Start or join a multi-device Voice Chat or Walkie-Talkie room over LAN",
+        help="Start or join a multi-device Real-Time Voice Chat room over LAN",
     )
-    p_vc.add_argument("--mode", "-m", choices=("voicechat", "walkie"), help="Communication mode (voicechat or walkie)")
     p_vc.add_argument("--create", "--make", action="store_true", help="Make (host) a new room")
     p_vc.add_argument("--join", action="store_true", help="Join an existing room")
     p_vc.add_argument("--room", "-r", help="Room name")
@@ -693,21 +692,17 @@ def _cmd_voicechat(args) -> int:
     input_device = args.device if args.device is not None else str(cfg.get("input_device") or "")
     wakelock = False if args.no_wakelock else bool(cfg.get("wakelock", True))
 
-    fully_non_interactive = (not interactive) or (
-        args.mode is not None and preset_role is not None and bool(args.room)
-    )
+    fully_non_interactive = (not interactive) or (preset_role is not None and bool(args.room))
 
     while True:
         if fully_non_interactive:
-            mode = args.mode or "voicechat"
             role = preset_role or "host"
             room_name = (args.room or "room-1").strip()
             password = args.password or ""
             nickname = (args.nickname or cfg.get("nickname") or "").strip()
         else:
             try:
-                mode, role, room_name, password, nickname = prompt_voicechat_setup(
-                    preset_mode=args.mode,
+                role, room_name, password, nickname = prompt_voicechat_setup(
                     preset_role=preset_role,
                     preset_room=args.room,
                     preset_password=args.password,
@@ -728,7 +723,7 @@ def _cmd_voicechat(args) -> int:
 
         vc_cfg = VoiceChatConfig(
             role=role,
-            mode=mode,
+            mode="voicechat",
             room_name=room_name,
             password=password,
             nickname=nickname,

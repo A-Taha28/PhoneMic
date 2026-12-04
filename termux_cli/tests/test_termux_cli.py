@@ -1000,33 +1000,34 @@ def test_self_updater_release_and_git_modes():
             assert changed is True and ver == "1.4.4" and "Updating" in detail
 
 
-def test_voicechat_and_walkie_talkie_rooms():
-    # 1) Parser recognizes both `voicechat` and `vc`
+def test_voicechat_rooms():
+    # 1) Parser recognizes both `voicechat` and `vc` (real-time only, no --mode flag)
     parser = cli.build_parser()
-    ns1 = parser.parse_args(cli._normalize_argv(["voicechat", "--mode", "walkie", "--create", "--room", "squad"]))
+    ns1 = parser.parse_args(cli._normalize_argv(["voicechat", "--create", "--room", "squad"]))
     ns2 = parser.parse_args(cli._normalize_argv(["vc", "--join", "--room", "squad", "--password", "pw"]))
-    assert ns1.command == "voicechat" and ns1.mode == "walkie" and ns1.create and ns1.room == "squad"
+    assert ns1.command == "voicechat" and ns1.create and ns1.room == "squad"
+    assert not hasattr(ns1, "mode")
     assert ns2.command == "vc" and ns2.join and ns2.password == "pw"
 
-    # 2) Interactive wizard prompts Mode -> Make/Join -> Nickname -> Room & Password (optional for host)
-    make_inputs = iter(["2", "1", "Taha", "field-ops"])
-    mode, role, room, pwd, nick = voicechat_tui.prompt_voicechat_setup(
+    # 2) Interactive wizard prompts Make/Join -> Nickname -> Room & Password (optional for host)
+    make_inputs = iter(["1", "Taha", "field-ops"])
+    role, room, pwd, nick = voicechat_tui.prompt_voicechat_setup(
         color=False,
         input_fn=lambda _p="": next(make_inputs),
         password_fn=lambda _p="": "",  # optional blank password when creating
         print_fn=lambda *_a, **_kw: None,
     )
-    assert (mode, role, room, pwd, nick) == ("walkie", "host", "field-ops", "", "Taha")
+    assert (role, room, pwd, nick) == ("host", "field-ops", "", "Taha")
 
-    join_inputs = iter(["1", "2", "Ali", "squad"])
+    join_inputs = iter(["2", "Ali", "squad"])
     with mock.patch.object(voicechat_tui, "discover_rooms", return_value=[]):
-        mode2, role2, room2, pwd2, nick2 = voicechat_tui.prompt_voicechat_setup(
+        role2, room2, pwd2, nick2 = voicechat_tui.prompt_voicechat_setup(
             color=False,
             input_fn=lambda _p="": next(join_inputs),
             password_fn=lambda _p="": "secret123",
             print_fn=lambda *_a, **_kw: None,
         )
-    assert (mode2, role2, room2, pwd2, nick2) == ("voicechat", "client", "squad", "secret123", "Ali")
+    assert (role2, room2, pwd2, nick2) == ("client", "squad", "secret123", "Ali")
 
     # 3) Multi-speaker PCM16 mixer + soft headroom limiting (prevents clipping crackle)
     f1 = struct.pack("<4h", 10000, -10000, 30000, -30000)
@@ -1037,7 +1038,7 @@ def test_voicechat_and_walkie_talkie_rooms():
     assert mixed_vals[0] > 10000 and mixed_vals[1] < -10000
     assert mixed_db > -6.0
 
-    # 4) Find a free UDP port for full 3-peer loopback room test
+    # 4) Find a free UDP port for full 3-peer real-time voice chat loopback test
     probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     probe_sock.bind(("127.0.0.1", 0))
     vc_port = probe_sock.getsockname()[1]
@@ -1062,7 +1063,6 @@ def test_voicechat_and_walkie_talkie_rooms():
 
     host_cfg = voicechat.VoiceChatConfig(
         role="host",
-        mode="voicechat",
         room_name="squad",
         password="secret",
         nickname="HostPhone",
@@ -1081,7 +1081,6 @@ def test_voicechat_and_walkie_talkie_rooms():
         bad_pw_sess = voicechat.VoiceChatSession(
             voicechat.VoiceChatConfig(
                 role="client",
-                mode="voicechat",
                 room_name="squad",
                 password="wrong",
                 nickname="Intruder",
@@ -1103,7 +1102,6 @@ def test_voicechat_and_walkie_talkie_rooms():
         bad_room_sess = voicechat.VoiceChatSession(
             voicechat.VoiceChatConfig(
                 role="client",
-                mode="voicechat",
                 room_name="other-room",
                 password="secret",
                 nickname="Lost",
@@ -1121,11 +1119,10 @@ def test_voicechat_and_walkie_talkie_rooms():
         except vc_protocol.RoomJoinError:
             pass
 
-        # Valid Peer A (Voice Chat) and Peer B (Walkie-Talkie) join
+        # Valid Peer A and Peer B join real-time voice chat
         peer_a = voicechat.VoiceChatSession(
             voicechat.VoiceChatConfig(
                 role="client",
-                mode="voicechat",
                 room_name="squad",
                 password="secret",
                 nickname="Ali",
@@ -1141,11 +1138,10 @@ def test_voicechat_and_walkie_talkie_rooms():
         peer_b = voicechat.VoiceChatSession(
             voicechat.VoiceChatConfig(
                 role="client",
-                mode="walkie",
                 room_name="squad",
                 password="secret",
                 nickname="Sara",
-                device_model="Xiaomi 14",
+                device_model="Samsung A10s",
                 host="127.0.0.1",
                 port=vc_port,
                 wakelock=False,
@@ -1157,17 +1153,14 @@ def test_voicechat_and_walkie_talkie_rooms():
         peer_a.start()
         peer_b.start()
         try:
-            # Verify toggle_talk in voicechat mode does not deadlock
-            muted_now = not peer_a.toggle_talk()
-            assert muted_now is True
-            peer_a.toggle_mute()
+            # Verify mic mute/unmute toggle in voice chat works cleanly
+            assert peer_a.snapshot().talking is True
+            assert peer_a.toggle_mute() is True
+            assert peer_a.snapshot().talking is False
+            assert peer_a.toggle_mute() is False
+            assert peer_a.snapshot().talking is True
 
-            # Peer B presses PTT Talk -> relays audio to Host & Peer A, auto-mutes Peer B speaker
-            assert peer_b.snapshot().talking is False
-            peer_b.toggle_talk()
-            assert peer_b.snapshot().talking is True
-            assert peer_b.snapshot().speaker_auto_muted is True
-
+            # Peer B open-mic audio relays to Host & Peer A (20ms = 640 byte writes)
             deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline:
                 snap_a = peer_a.snapshot()
@@ -1186,13 +1179,13 @@ def test_voicechat_and_walkie_talkie_rooms():
             assert len(snap_h.peers) == 3, [p.nickname for p in snap_h.peers]
             assert len(snap_a.peers) == 3, [p.nickname for p in snap_a.peers]
             assert snap_h.active_speaker_name == "Sara"
-            assert len(peer_a_play.writes) >= 1
-            assert len(host_play.writes) >= 1
+            assert len(peer_a_play.writes) >= 1 and len(peer_a_play.writes[0]) == vc_protocol.VC_FRAME_BYTES * 2
+            assert len(host_play.writes) >= 1 and len(host_play.writes[0]) == vc_protocol.VC_FRAME_BYTES * 2
 
-            rendered = voicechat_tui.render_vc_dashboard(snap_h, show_info=True, width=96, color=False)
+            rendered = voicechat_tui.render_vc_dashboard(snap_h, show_info=True, width=96, height=34, color=False)
             assert "#squad" in rendered
             assert "HostPhone" in rendered and "Ali" in rendered and "Sara" in rendered
-            assert "ACTIVE SPEAKER: Sara" in rendered
+            assert "Active: Sara" in rendered
         finally:
             peer_b.stop()
             peer_a.stop()
@@ -1201,53 +1194,72 @@ def test_voicechat_and_walkie_talkie_rooms():
 
 
 def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
-    # 1) PeerJitterBuffer: prebuffers 5 frames, ramps first frame smoothly, conceals isolated gaps cleanly
-    jb = vc_protocol.PeerJitterBuffer(prebuffer_frames=5, max_frames=18)
-    loud = struct.pack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", *([12000] * vc_protocol.VC_FRAME_SAMPLES))
+    # 1) PeerJitterBuffer: prebuffers 8 frames (80ms), ramps first frame smoothly,
+    #    conceals isolated gaps with mirrored boundary-matched waveform (no phase click)
+    jb = vc_protocol.PeerJitterBuffer(prebuffer_frames=8, max_frames=26)
+    ramp_wave = struct.pack(
+        f"<{vc_protocol.VC_FRAME_SAMPLES}h",
+        *[int(200 + i * 60) for i in range(vc_protocol.VC_FRAME_SAMPLES)],
+    )
     t0 = 100.0
-    for i in range(4):
-        jb.push(loud, now=t0 + i * 0.01)
-        assert jb.pop(now=t0 + i * 0.01) is None  # Still prebuffering <50ms
-    jb.push(loud, now=t0 + 0.04)
-    first = jb.pop(now=t0 + 0.04)
+    for i in range(7):
+        jb.push(ramp_wave, now=t0 + i * 0.01)
+        assert jb.pop(now=t0 + i * 0.01) is None  # Still prebuffering <80ms
+    jb.push(ramp_wave, now=t0 + 0.07)
+    first = jb.pop(now=t0 + 0.07)
     assert first is not None and len(first) == vc_protocol.VC_FRAME_BYTES
     first_samples = struct.unpack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", first)
-    assert first_samples[0] == 0 and first_samples[24] > 0 and first_samples[-1] == 12000
-    for k in range(4):
-        assert jb.pop(now=t0 + 0.05 + k * 0.01) == loud
-    # Isolated 1-2 frame Wi-Fi jitter miss -> attenuated PLC instead of immediate digital zero click
-    plc1 = jb.pop(now=t0 + 0.09)
-    assert plc1 is not None and struct.unpack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", plc1)[0] > 5000
-    plc2 = jb.pop(now=t0 + 0.10)
+    assert first_samples[0] == 0 and first_samples[24] > 0 and first_samples[-1] == 200 + 159 * 60
+    for k in range(7):
+        assert jb.pop(now=t0 + 0.08 + k * 0.01) == ramp_wave
+    # Miss 1: reversed taper starts smoothly near last boundary sample (9740 * 0.78 = ~7597) and slopes down
+    plc1 = jb.pop(now=t0 + 0.15)
+    assert plc1 is not None
+    plc1_s = struct.unpack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", plc1)
+    assert plc1_s[0] > plc1_s[-1] > 0
+    # Miss 2: smoothly fades down to 0
+    plc2 = jb.pop(now=t0 + 0.16)
     assert plc2 is not None and struct.unpack(f"<{vc_protocol.VC_FRAME_SAMPLES}h", plc2)[-1] == 0
-    assert jb.pop(now=t0 + 0.11) is None
+    assert jb.pop(now=t0 + 0.17) is None
     assert jb.primed is False
 
-    # 2) Client capture stall recovery in open-mic Voice Chat mode
+    # 2) Client capture stall recovery in open-mic Voice Chat mode + playback auto-reopen
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     probe.bind(("127.0.0.1", 0))
     vc_port = probe.getsockname()[1]
     probe.close()
 
     class _MemPlayback:
-        def __init__(self):
+        def __init__(self, fail_first_write: bool = False):
             self.backend_name = "fake-pacat"
             self.note = ""
             self.writes = []
+            self.fail_first = fail_first_write
 
         def write(self, pcm16):
+            if self.fail_first:
+                self.fail_first = False
+                return False
             self.writes.append(pcm16)
             return True
 
         def close(self):
             pass
 
-    host_play = _MemPlayback()
+    host_play_calls = [0]
+    recovered_play = _MemPlayback(fail_first_write=False)
+
+    def flaky_host_playback(**kw):  # noqa: ARG001
+        host_play_calls[0] += 1
+        if host_play_calls[0] == 1:
+            return _MemPlayback(fail_first_write=True)
+        return recovered_play
+
     client_play = _MemPlayback()
     host_sess = voicechat.VoiceChatSession(
-        voicechat.VoiceChatConfig(role="host", mode="voicechat", room_name="recover", host="127.0.0.1", port=vc_port, wakelock=False),
+        voicechat.VoiceChatConfig(role="host", room_name="recover", host="127.0.0.1", port=vc_port, wakelock=False),
         capture_factory=lambda **kw: _FakeCapture(rate=16000, channels=1, amplitude=0),
-        playback_factory=lambda **kw: host_play,
+        playback_factory=flaky_host_playback,
     )
     cap_calls = [0]
 
@@ -1260,7 +1272,6 @@ def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
     client_sess = voicechat.VoiceChatSession(
         voicechat.VoiceChatConfig(
             role="client",
-            mode="voicechat",
             room_name="recover",
             nickname="A10s",
             host="127.0.0.1",
@@ -1275,44 +1286,61 @@ def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
     try:
         client_sess.start()
         try:
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 3.5
             while time.monotonic() < deadline:
                 snap_h = host_sess.snapshot()
                 snap_c = client_sess.snapshot()
-                if len(host_play.writes) >= 1 and snap_c.packets_tx >= 6 and snap_h.active_speaker_name == "A10s":
+                if len(recovered_play.writes) >= 1 and snap_c.packets_tx >= 6 and snap_h.active_speaker_name == "A10s":
                     break
                 time.sleep(0.02)
             assert cap_calls[0] >= 2, cap_calls
+            assert host_play_calls[0] >= 2, host_play_calls
             snap_c = client_sess.snapshot()
             snap_h = host_sess.snapshot()
             assert snap_c.backend_name == "termux-api"
             assert snap_c.packets_tx >= 6 and snap_c.mic_db > -30.0
-            assert len(host_play.writes) >= 1
+            assert len(recovered_play.writes) >= 1
             assert snap_h.active_speaker_name == "A10s"
         finally:
             client_sess.stop()
     finally:
         host_sess.stop()
 
-    # 3) Flicker-free TTY refresh: \033[2J appears only once at initial screen setup, never on redraws,
-    #    and narrow 42-col portrait dashboard lines fit cleanly without terminal wrapping.
-    snap_narrow = vc_protocol.VoiceChatSnapshot(
+    # 3) Dynamic layout fits width AND height cleanly across portrait/compact/landscape screens
+    #    with zero wide emojis and zero overflow or truncation on key room fields.
+    snap_dyn = vc_protocol.VoiceChatSnapshot(
         state="active",
         role="client",
         mode="voicechat",
-        room_name="room-1",
+        room_name="samsung-a10s-room",
         host_ip="192.168.43.1",
         port=5002,
         self_nickname="SamsungA10s",
         talking=True,
         backend_name="termux-api",
         playback_name="pulse (pacat)",
-        peers=[vc_protocol.PeerInfo(peer_id=1, nickname="Host", device_model="J5", ip="192.168.43.1", is_host=True, talking=True)],
+        status_message="Connected to 'samsung-a10s-room' (192.168.43.1)",
+        peers=[
+            vc_protocol.PeerInfo(peer_id=1, nickname="HostPhone", device_model="SM-J510F", ip="192.168.43.1", is_host=True, talking=True, active_speaker=True, level_db=-14.2),
+            vc_protocol.PeerInfo(peer_id=2, nickname="SamsungA10s", device_model="SM-A107F", ip="192.168.43.112", is_self=True, talking=True, level_db=-22.0),
+            vc_protocol.PeerInfo(peer_id=3, nickname="Pixel8", device_model="Pixel 8", ip="192.168.43.55", talking=True, level_db=-45.0),
+        ],
+        events=["Joined room 'samsung-a10s-room' (192.168.43.1)", "Output active (pulse (pacat))"],
     )
-    rendered_42 = voicechat_tui.render_vc_dashboard(snap_narrow, show_info=True, width=42, color=False)
-    for ln in rendered_42.splitlines():
-        assert len(tui._ANSI_RE.sub("", ln)) <= 42, (len(ln), ln)
+    for w, h in ((38, 16), (44, 21), (60, 24), (96, 34)):
+        rendered = voicechat_tui.render_vc_dashboard(snap_dyn, show_info=True, width=w, height=h, color=False)
+        out_lines = rendered.splitlines()
+        assert len(out_lines) <= h, f"Height overflow at {w}x{h}: {len(out_lines)} > {h}\n{rendered}"
+        for ln in out_lines:
+            plain = tui._ANSI_RE.sub("", ln)
+            assert len(plain) <= w, f"Width overflow at {w}x{h}: {len(plain)} > {w}: {plain!r}"
+        assert "#samsung-a10s-room" in rendered
+        assert "192.168.43.1:5002" in rendered
+        assert "HostPhone" in rendered
+        for wide_emoji in ("🔒", "🔓", "🎙", "🎧", "🔊", "🔇"):
+            assert wide_emoji not in rendered
 
+    # 4) Flicker-free TTY refresh: \033[2J appears once on entry; resize triggers clean redraw
     class _FakeTtyOut(io.StringIO):
         def isatty(self):
             return True
@@ -1323,6 +1351,12 @@ def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
 
     fake_out = _FakeTtyOut()
     key_seq = iter(["", " ", "", "q"])
+    sizes = iter([
+        os.terminal_size((44, 22)),
+        os.terminal_size((44, 22)),
+        os.terminal_size((58, 24)),
+        os.terminal_size((58, 24)),
+    ])
 
     class _FakeKeys:
         def __enter__(self):
@@ -1338,21 +1372,22 @@ def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
     class _FakeSession:
         def __init__(self):
             self._stop_event = threading.Event()
-            self._toggled = False
+            self._muted = False
 
-        def toggle_talk(self):
-            self._toggled = not self._toggled
-            return self._toggled
+        def toggle_mute(self):
+            self._muted = not self._muted
+            return self._muted
 
         def snapshot(self):
             return vc_protocol.VoiceChatSnapshot(
                 state="active",
                 role="client",
-                mode="walkie",
+                mode="voicechat",
                 room_name="room-1",
                 host_ip="192.168.43.1",
                 self_nickname="A10s",
-                talking=self._toggled,
+                talking=not self._muted,
+                muted=self._muted,
                 peers=[],
             )
 
@@ -1362,7 +1397,7 @@ def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
     with mock.patch.object(sys, "stdout", fake_out), \
          mock.patch.object(sys, "stdin", _FakeTtyIn()), \
          mock.patch.object(voicechat_tui, "_RawKeyReader", _FakeKeys), \
-         mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((44, 24))):
+         mock.patch("shutil.get_terminal_size", side_effect=lambda *a, **kw: next(sizes, os.terminal_size((58, 24)))):
         assert voicechat_tui.run_voicechat_tui(_FakeSession(), color=False) == 0
 
     tty_bytes = fake_out.getvalue()

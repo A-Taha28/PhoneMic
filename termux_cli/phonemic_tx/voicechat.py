@@ -1,4 +1,4 @@
-"""Voice Chat & Walkie-Talkie room session engine (Host + Client, pure stdlib)."""
+"""Real-time multi-device LAN Voice Chat room session engine (Host + Client, pure stdlib)."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def default_nickname() -> str:
 @dataclass
 class VoiceChatConfig:
     role: str = "host"  # "host" or "client"
-    mode: str = "voicechat"  # "voicechat" or "walkie"
+    mode: str = "voicechat"  # Real-time full-duplex voice chat
     room_name: str = "room-1"
     password: str = ""
     nickname: str = ""
@@ -91,7 +91,7 @@ class _PeerRecord:
 
 
 class VoiceChatSession:
-    """Runs a LAN Voice Chat or Walkie-Talkie room as either Host or Client."""
+    """Runs a real-time multi-device LAN Voice Chat room as either Host or Client."""
 
     PEER_TIMEOUT_SEC = 12.0
     ACTIVE_SPEAKER_HOLD_SEC = 0.55
@@ -104,7 +104,7 @@ class VoiceChatSession:
     ):
         self.cfg = cfg
         self.cfg.role = "host" if str(cfg.role).lower() == "host" else "client"
-        self.cfg.mode = "walkie" if str(cfg.mode).lower() in ("walkie", "walkie-talkie", "ptt") else "voicechat"
+        self.cfg.mode = "voicechat"
         self.cfg.room_name = (cfg.room_name or "room-1").strip()[:32]
         self.cfg.nickname = (cfg.nickname or default_nickname()).strip()[:28]
         if not self.cfg.device_model:
@@ -137,7 +137,7 @@ class VoiceChatSession:
 
         self._state = "starting"
         self._status_msg = "Initializing..."
-        self._talking = self.cfg.mode == "voicechat"
+        self._talking = True
         self._muted = False
         self._deafened = False
         self._gain_db = max(-12.0, min(12.0, float(cfg.gain_db)))
@@ -231,7 +231,7 @@ class VoiceChatSession:
                     break
             if room_target is None:
                 if hits:
-                    avail = ", ".join(f"{h.room_name}{' 🔒' if h.has_password else ''}" for h in hits)
+                    avail = ", ".join(f"{h.room_name}{' [locked]' if h.has_password else ''}" for h in hits)
                     raise RoomJoinError(
                         f"Room '{self.cfg.room_name}' was not found. Nearby rooms: {avail}"
                     )
@@ -420,39 +420,19 @@ class VoiceChatSession:
     # ---- Interactive Controls ----
 
     def toggle_talk(self) -> bool:
-        with self._lock:
-            is_walkie = self.cfg.mode == "walkie"
-            if is_walkie:
-                self._talking = not self._talking
-                if self._talking:
-                    self._muted = False
-                    self._add_event_locked("PTT ON (Talking)")
-                else:
-                    self._mic_level = 0.0
-                    self._mic_db = -60.0
-                    self._add_event_locked("PTT OFF (Listening)")
-                if self._self_peer_id in self._peers:
-                    self._peers[self._self_peer_id].talking = self._talking
-                    self._peers[self._self_peer_id].muted = self._muted
-                self._sync_dirty = True
-                res = self._talking
-        if not is_walkie:
-            return not self.toggle_mute()
-        self._sync_wake.set()
-        return res
+        """Toggle mic active/muted in real-time voice chat (returns True when unmuted)."""
+        return not self.toggle_mute()
 
     def toggle_mute(self) -> bool:
         with self._lock:
             self._muted = not self._muted
             if self._muted:
-                if self.cfg.mode == "walkie":
-                    self._talking = False
+                self._talking = False
                 self._mic_level = 0.0
                 self._mic_db = -60.0
                 self._add_event_locked("Mic muted")
             else:
-                if self.cfg.mode == "voicechat":
-                    self._talking = True
+                self._talking = True
                 self._add_event_locked("Mic unmuted")
             if self._self_peer_id in self._peers:
                 self._peers[self._self_peer_id].muted = self._muted
@@ -479,23 +459,6 @@ class VoiceChatSession:
             self._speaker_volume = max(0.0, min(2.0, round(self._speaker_volume + delta, 2)))
             self._add_event_locked(f"Speaker vol {int(round(self._speaker_volume * 100))}%")
             return self._speaker_volume
-
-    def switch_mode(self) -> str:
-        with self._lock:
-            self.cfg.mode = "walkie" if self.cfg.mode == "voicechat" else "voicechat"
-            if self.cfg.mode == "walkie":
-                self._talking = False
-                self._add_event_locked("Switched to Walkie-Talkie (PTT)")
-            else:
-                self._talking = not self._muted
-                self._add_event_locked("Switched to Voice Chat (Open Mic)")
-            if self._self_peer_id in self._peers:
-                self._peers[self._self_peer_id].mode = self.cfg.mode
-                self._peers[self._self_peer_id].talking = self._talking
-            self._sync_dirty = True
-            mode = self.cfg.mode
-        self._sync_wake.set()
-        return mode
 
     # ---- Peer Roster & Snapshot ----
 
@@ -600,12 +563,11 @@ class VoiceChatSession:
                 active_id = self._remote_active_id
                 active_name = self._remote_active_name
 
-            speaker_auto_muted = self.cfg.mode == "walkie" and self._talking and not self._muted
             return VoiceChatSnapshot(
                 state=self._state,
                 status_message=self._status_msg,
                 role=self.cfg.role,
-                mode=self.cfg.mode,
+                mode="voicechat",
                 room_id=self._room_id,
                 room_name=self.cfg.room_name,
                 has_password=bool(self.cfg.password) if self.cfg.role == "host" else self._remote_has_password,
@@ -617,7 +579,7 @@ class VoiceChatSession:
                 talking=self._talking,
                 muted=self._muted,
                 deafened=self._deafened,
-                speaker_auto_muted=speaker_auto_muted,
+                speaker_auto_muted=False,
                 gain_db=self._gain_db,
                 speaker_volume=self._speaker_volume,
                 backend_name=self._backend_name,
@@ -768,7 +730,6 @@ class VoiceChatSession:
             pid = int(payload.get("peer_id") or 0) or (secrets.randbits(31) or 2)
             nick = str(payload.get("nickname") or addr[0]).strip()[:28]
             dev = str(payload.get("device_model") or "").strip()[:28]
-            mode = "walkie" if str(payload.get("mode") or "") == "walkie" else "voicechat"
             with self._lock:
                 self._peers[pid] = _PeerRecord(
                     peer_id=pid,
@@ -776,9 +737,9 @@ class VoiceChatSession:
                     device_model=dev,
                     ip=addr[0],
                     addr=addr,
-                    mode=mode,
+                    mode="voicechat",
                     is_host=False,
-                    talking=(mode == "voicechat"),
+                    talking=True,
                     muted=False,
                     last_seen=now,
                 )
@@ -812,22 +773,22 @@ class VoiceChatSession:
             pid = int(payload.get("peer_id") or 0)
             if pid <= 0:
                 return
-            mode_val = "walkie" if str(payload.get("mode") or "") == "walkie" else "voicechat"
             with self._lock:
                 rec = self._peers.get(pid)
                 if rec is None:
                     nick = str(payload.get("nickname") or addr[0]).strip()[:28]
                     dev = str(payload.get("device_model") or "").strip()[:28]
+                    muted = bool(payload.get("muted", False))
                     self._peers[pid] = _PeerRecord(
                         peer_id=pid,
                         nickname=nick,
                         device_model=dev,
                         ip=addr[0],
                         addr=addr,
-                        mode=mode_val,
+                        mode="voicechat",
                         is_host=False,
-                        talking=bool(payload.get("talking", mode_val == "voicechat")),
-                        muted=bool(payload.get("muted", False)),
+                        talking=not muted,
+                        muted=muted,
                         last_seen=now,
                     )
                     self._add_event_locked(f"{nick} re-synced ({addr[0]})")
@@ -836,9 +797,9 @@ class VoiceChatSession:
                     rec.addr = addr
                     rec.ip = addr[0]
                     rec.last_seen = now
-                    rec.talking = bool(payload.get("talking", rec.talking))
                     rec.muted = bool(payload.get("muted", rec.muted))
-                    rec.mode = mode_val if payload.get("mode") else rec.mode
+                    rec.talking = not rec.muted
+                    rec.mode = "voicechat"
                     if payload.get("nickname"):
                         rec.nickname = str(payload["nickname"])[:28]
             return
@@ -1050,14 +1011,11 @@ class VoiceChatSession:
                     zero_streak = 0
 
             with self._lock:
-                mode = self.cfg.mode
-                talking = self._talking
                 muted = self._muted
                 gain_mult = db_to_gain(self._gain_db)
                 gate_db = self.cfg.gate_db
 
-            should_tx = (not muted) and (mode == "voicechat" or talking)
-            if not should_tx:
+            if muted:
                 self._processor.reset()
                 with self._lock:
                     self._mic_level = 0.0
@@ -1074,7 +1032,7 @@ class VoiceChatSession:
             rms = self._processor.last_rms
             rms_db = max(-60.0, min(0.0, 20.0 * math.log10(rms))) if rms > 1e-4 else -60.0
             now = time.monotonic()
-            if gate_db is not None and mode == "voicechat" and rms_db < gate_db:
+            if gate_db is not None and rms_db < gate_db:
                 with self._lock:
                     self._mic_level = level * 0.25
                     self._mic_db = rms_db
@@ -1087,7 +1045,7 @@ class VoiceChatSession:
                 processed,
                 sample_rate=VC_SAMPLE_RATE,
                 channels=VC_CHANNELS,
-                is_walkie=(mode == "walkie"),
+                is_walkie=False,
             )
             self._tx_seq = (self._tx_seq + 1) & 0xFFFFFFFF
 
@@ -1122,10 +1080,12 @@ class VoiceChatSession:
         play = self._playback
         next_tick = time.monotonic()
         tail_frames = 0
-        silence = b"\x00" * VC_FRAME_BYTES
+        last_play_retry = 0.0
+        zero_10ms = b"\x00" * VC_FRAME_BYTES
+        silence_20ms = b"\x00" * (VC_FRAME_BYTES * 2)
 
         while not self._stop_event.is_set():
-            next_tick += 0.010
+            next_tick += 0.020
             now = time.monotonic()
             wait = next_tick - now
             if wait > 0:
@@ -1140,22 +1100,44 @@ class VoiceChatSession:
             with self._lock:
                 frames: list[bytes] = []
                 for jb in self._rx_queues.values():
-                    f = jb.pop(now=now)
-                    if f is not None:
-                        frames.append(f)
-                deafened = self._deafened or (self.cfg.mode == "walkie" and self._talking and not self._muted)
+                    f1 = jb.pop(now=now)
+                    if f1 is not None:
+                        f2 = jb.pop(now=now)
+                        frames.append(f1 + f2 if f2 is not None else f1 + zero_10ms)
+                deafened = self._deafened
                 vol = self._speaker_volume
 
+            wrote_ok = True
             if frames and not deafened:
                 mixed, db = mix_pcm16_frames(frames, volume=vol)
                 if play is not None:
-                    play.write(mixed)
-                tail_frames = 25
+                    wrote_ok = bool(play.write(mixed))
+                tail_frames = 35
                 with self._lock:
                     self._speaker_db = db
             else:
                 if tail_frames > 0 and not deafened and play is not None:
-                    play.write(silence)
+                    wrote_ok = bool(play.write(silence_20ms))
                     tail_frames -= 1
                 with self._lock:
                     self._speaker_db = -60.0
+
+            if not wrote_ok and (now - last_play_retry) >= 0.8 and not self._stop_event.is_set():
+                last_play_retry = now
+                if play is not None:
+                    try:
+                        play.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    new_play = self._playback_factory(rate=VC_SAMPLE_RATE, channels=VC_CHANNELS, no_audio=self.cfg.no_audio)
+                    play = new_play
+                    self._playback = new_play
+                    with self._lock:
+                        self._playback_name = new_play.backend_name
+                        self._add_event_locked(f"Output active ({new_play.backend_name})")
+                except Exception as exc:  # noqa: BLE001
+                    play = None
+                    self._playback = None
+                    with self._lock:
+                        self._add_event_locked(f"Output retry failed: {str(exc).splitlines()[0][:48]}")
