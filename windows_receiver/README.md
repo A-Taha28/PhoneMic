@@ -2,13 +2,21 @@
 > **🤖 100% Made With AI**  
 > The entire PhoneMic project — including this receiver engine, GUI, DSP chain, CLI tool, Android app, and Termux transmitter — was written completely by Artificial Intelligence.
 
-# PhoneMic Receiver v1.4.3 (Windows & Linux)
+# PhoneMic Receiver v1.4.4 (Windows & Linux)
 
 Turn your Android phone into a low-latency PC microphone over **Wi-Fi** or **USB tethering** on **Windows 10/11** and **Arch Linux (PipeWire)**.
 The wire protocol is unchanged, so settings from earlier versions are carried over.
 
 > [!IMPORTANT]
 > **Tested Platforms Only:** The receiver has only been tested on **Windows 10/11** and **Arch Linux**. Other Linux distributions and macOS are untested.
+
+---
+
+## What's new in 1.4.4
+
+* **PC Voice Chat Tab (Windows & Linux)**: Added a dedicated **Voice Chat** workspace to host or join multi-device LAN Voice Chat rooms (`UDP 5002`) across Android, Windows, Linux, and Termux peers with per-user volume/mute, host kick, room visibility, and platform badges.
+* **Flicker-Free Connected Devices & Voice Detection Polish**: Preserved live device rows in place to eliminate UI flicker when active devices update, added noise-floor speaker gating, and fixed silent speaker unmute state sync.
+* **Synced `v1.4.4` Release**: Aligned versions and updated repository links (`https://github.com/A-Taha28/PhoneMic`) across Android, Windows, Linux, and Termux CLI.
 
 ---
 
@@ -242,6 +250,8 @@ phonemic/
   presets_io.py           preset files: export, import, validation
   widgets.py / ui_kit.py  dark widget kit, registry-driven rows, signal-chain list, EQ editor, gauges, search
   gui.py / pages.py       window, Dashboard and the other pages
+  voicechat.py            LAN Voice Chat UDP room engine, peer mixer, and discovery
+  voicechat_page.py       Voice Chat GUI tab with platform badges and per-user controls
   wizard.py               first-run setup
   hotkeys.py              shortcuts & Windows global keyboard/mouse polling
   tray.py / cues.py       tray icon (optional pystray), sound cues (winsound / pw-play / paplay / aplay)

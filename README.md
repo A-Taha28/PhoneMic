@@ -6,7 +6,7 @@
 > **Tested Receiver Platforms**
 > The PC receiver has **only been tested on Windows 10/11 and Arch Linux** (with PipeWire / `pipewire-pulse`). Other Linux distributions and macOS include general support in code but are **untested**.
 
-# PhoneMic (`v1.4.3`)
+# PhoneMic (`v1.4.4`)
 
 **PhoneMic** turns one or more Android phones into low-latency microphones for your computer over **Wi-Fi** or **USB Tethering**, using either the native **Android app** or the lightweight **Termux CLI (`phonemic`)**.
 
@@ -25,6 +25,8 @@
   * 10 ms `AudioRecord` frame capture with Push-to-Talk, live preamp gain, custom audio source routing (`Standard`, `Unprocessed`, `Voice Recognition`, `Voice Communication`, `Camcorder`), and `800 ms` silence keepalive throttling while muted/paused.
 * **System Overlay, Quick Tile & Companion Sharing**:
   * Draggable mute overlay bubble, Quick Settings tile, OLED/custom Material 3 themes, 4 live visualizers, and built-in Share Sheet export for `phonemic_cli.py`.
+* **LAN Voice Chat Rooms (Android, PC & Termux)**:
+  * Create or join password-protected or public multi-device Voice Chat rooms over UDP (`5002`) with live per-device mute/volume/kick controls, Home-tab quick mic control, and platform icons.
 
 ### 2. Termux CLI Transmitter (`termux_cli/` — `phonemic`)
 * **Zero `pip` Dependencies**: Pure Python standard-library CLI transmitter built specifically for Android Termux.
@@ -43,6 +45,7 @@
   * **Real-Time DSP Chain**: Input Gain -> Low/High-Cut Filter -> Noise Suppression -> Noise Gate -> Auto-Gain -> Voice Changer -> 5-Band Parametric EQ -> De-Esser -> Compressor -> Output.
   * **Multi-Device Mixing**: **Sum + Soft Limiter (`tanh`)** or **Auto-Duck Priority** (-12 dB ducking for secondary mics).
   * **Virtual Mic Routing**: **VB-Audio Virtual Cable (WASAPI)** on Windows, and automatic **`PhoneMic_Sink` / `PhoneMic Virtual Mic`** creation on Arch Linux PipeWire/PulseAudio.
+  * **LAN Voice Chat Tab (`Voice Chat`)**: Host or join multi-device Voice Chat rooms directly from Windows or Linux with platform badges (Android, Linux, Windows, Termux), live speaker detection, and per-user volume/mute/kick controls.
 * **Standalone CLI Receiver (`windows_receiver/phonemic_cli.py`)**:
   * Terminal receiver with dual-channel VU meters, headphone monitoring (`[M]`), Sum/Auto-Duck switching (`[X]`), mute sync (`[P]`), and gain (`+`/`-`/`0`).
 
@@ -114,7 +117,7 @@ Releases are triggered manually from the **Actions** tab via **"Manual Release (
 
 **Option B: Build from Source**
 ```bash
-git clone https://github.com/Taha4727/PhoneMic.git
+git clone https://github.com/A-Taha28/PhoneMic.git
 cd PhoneMic
 gradle :app:assembleDebug
 # Output APK: app/build/outputs/apk/debug/app-debug.apk
@@ -128,7 +131,7 @@ gradle :app:assembleDebug
 **Option A: Install from GitHub Releases**
 ```bash
 # Inside Termux:
-curl -LO https://github.com/Taha4727/PhoneMic/releases/latest/download/PhoneMic-Termux-CLI.tar.gz
+curl -LO https://github.com/A-Taha28/PhoneMic/releases/latest/download/PhoneMic-Termux-CLI.tar.gz
 tar -xzf PhoneMic-Termux-CLI.tar.gz
 cd PhoneMic-Termux-CLI
 bash setup_termux.sh
@@ -137,7 +140,7 @@ bash setup_termux.sh
 **Option B: Install from Source**
 ```bash
 pkg update && pkg install -y git
-git clone https://github.com/Taha4727/PhoneMic.git
+git clone https://github.com/A-Taha28/PhoneMic.git
 cd PhoneMic/termux_cli
 bash setup_termux.sh
 ```
@@ -171,7 +174,7 @@ bash setup_termux.sh
 
 **Option B: Run or Build from Source**
 ```bat
-git clone https://github.com/Taha4727/PhoneMic.git
+git clone https://github.com/A-Taha28/PhoneMic.git
 cd PhoneMic\windows_receiver
 start_receiver.bat
 ```
@@ -195,7 +198,7 @@ cd PhoneMicReceiver-Linux
 
 **Option B: Arch Linux Package (`PKGBUILD`) from Source**
 ```bash
-git clone https://github.com/Taha4727/PhoneMic.git
+git clone https://github.com/A-Taha28/PhoneMic.git
 cd PhoneMic/windows_receiver/linux
 makepkg -si
 phonemic-receiver          # GUI receiver
@@ -203,11 +206,11 @@ phonemic-receiver          # GUI receiver
 ```
 *(Or without AUR/makepkg, run `./setup_linux.sh && ./start_receiver.sh` inside `PhoneMic/windows_receiver`.)*
 
-**Firewall Note (Arch / Linux):** If UFW or `firewalld` is active, click **Configure Firewall** inside PhoneMic Receiver or allow UDP/TCP port `5001`:
+**Firewall Note (Arch / Linux):** If UFW or `firewalld` is active, click **Configure Firewall** inside PhoneMic Receiver or allow UDP/TCP port `5001` (plus UDP `5002` for Voice Chat):
 ```bash
-sudo ufw allow 5001/udp && sudo ufw allow 5001/tcp
+sudo ufw allow 5001/udp && sudo ufw allow 5001/tcp && sudo ufw allow 5002/udp
 # or with firewalld:
-sudo firewall-cmd --add-port=5001/udp --add-port=5001/tcp --permanent && sudo firewall-cmd --reload
+sudo firewall-cmd --add-port=5001/udp --add-port=5001/tcp --add-port=5002/udp --permanent && sudo firewall-cmd --reload
 ```
 
 ---

@@ -5,7 +5,7 @@ import copy
 import time
 import threading
 
-from .const import VERSION, DEFAULT_PORT
+from .const import VERSION, DEFAULT_PORT, DEFAULT_VC_PORT
 from .dsp import FX_BASE, migrate_fx_keys, sanitize_fx, sanitize_voice
 from .system import config_path
 
@@ -79,6 +79,15 @@ DEFAULTS = {
     },
     "user_fx_presets": {},
     "user_voice_presets": {},
+    "voicechat": {
+        "nickname": "",
+        "port": DEFAULT_VC_PORT,
+        "room_name": "room-1",
+        "visible": True,
+        "mic_device_name": "",
+        "out_device_name": "",
+        "mic_gain": 1.0,
+    },
 }
 
 _REPLACE_WHOLESALE = ("user_fx_presets", "user_voice_presets")
@@ -184,6 +193,11 @@ class ConfigManager:
             self.data["app"]["accent"] = "blue"
         if self.data["network"].get("raw_tcp_rate") not in (48000, 24000, 16000):
             self.data["network"]["raw_tcp_rate"] = 48000
+        vc = self.data.get("voicechat")
+        if isinstance(vc, dict):
+            port = int(vc.get("port", DEFAULT_VC_PORT) or DEFAULT_VC_PORT)
+            vc["port"] = max(1, min(65535, port))
+            vc["mic_gain"] = max(0.25, min(3.0, float(vc.get("mic_gain", 1.0))))
 
     def _migrate(self, saved):
         old_ver = _version_tuple(saved.get("version", "0.0.0"))

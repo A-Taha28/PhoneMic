@@ -26,6 +26,7 @@ from . import icon
 NAV = [
     ("dashboard", "Studio Home", "dashboard"),
     ("sound", "Audio Studio", "sound"),
+    ("voicechat", "Voice Chat", "voicechat"),
     ("connect", "Connections", "devices"),
     ("settings", "Settings", "settings"),
     ("log", "Diagnostics", "log"),
@@ -35,6 +36,7 @@ TITLES = {
     "dashboard": "Studio Home",
     "sound": "Audio Studio",
     "voice": "Audio Studio",
+    "voicechat": "Voice Chat",
     "connect": "Connections",
     "devices": "Connections",
     "network": "Connections",
@@ -66,7 +68,7 @@ def fmt_time(seconds):
 # DIALOGS
 # ==============================================================================
 class PromptDialog:
-    def __init__(self, parent, title, prompt, initial=""):
+    def __init__(self, parent, title, prompt, initial="", ok_text="Save", show=""):
         self.result = None
         self.win = win = create_toplevel(parent, fg_color=T.SURFACE)
         win.title(title)
@@ -77,14 +79,14 @@ class PromptDialog:
         tk.Label(win, text=prompt, bg=T.SURFACE, fg=T.TEXT, font=font(10), anchor="w").pack(
             fill="x", padx=dp(18), pady=(dp(16), dp(6)))
         self.var = tk.StringVar(value=initial)
-        e = TextInput(win, textvariable=self.var, width=34, size=11)
+        e = TextInput(win, textvariable=self.var, width=34, size=11, show=show)
         e.pack(padx=dp(18), ipady=0 if HAS_CTK else dp(5))
         e.focus_set()
         e.select_all()
 
         row = tk.Frame(win, bg=T.SURFACE)
         row.pack(fill="x", padx=dp(18), pady=dp(16))
-        FlatButton(row, "Save", self._ok, style="primary").pack(side="right")
+        FlatButton(row, ok_text, self._ok, style="primary").pack(side="right")
         FlatButton(row, "Cancel", win.destroy, style="normal").pack(side="right", padx=(0, dp(8)))
         e.bind("<Return>", lambda ev: self._ok())
         win.bind("<Escape>", lambda ev: win.destroy())
@@ -257,12 +259,18 @@ class App:
                               "bypass": lambda: self.post(self.toggle_bypass), "quit": lambda: self.post(self.quit_app)}, self._tray_state)
         self.stop_instance = system.start_instance_listener(lambda: self.post(self.show_window))
 
+        from .voicechat import VoiceChatManager
+        self.vc = VoiceChatManager(self.cfg, netinfo=receiver.netinfo, sd_module=receiver.sd, log=receiver.log)
+        self._vc_form_state = {}
+
         self._build_shell()
         from .pages import SoundPage, ConnectPage, SettingsPage, LogPage
+        from .voicechat_page import VoiceChatPage
         from .wizard import WizardPage
         self.page_classes = {
             "dashboard": DashboardPage,
             "sound": SoundPage,
+            "voicechat": VoiceChatPage,
             "connect": ConnectPage,
             "devices": ConnectPage,
             "network": ConnectPage,
@@ -886,6 +894,11 @@ class App:
         self.root.wait_window(d.win)
         return d.result
 
+    def ask_password(self, title, prompt):
+        d = PromptDialog(self.root, title, prompt, "", ok_text="Join", show="*")
+        self.root.wait_window(d.win)
+        return d.result
+
     # ---- Quick Actions ---------------------------------------------------------------------------------------------------
     def toggle_mute(self):
         muted = self.rx.toggle_pause()
@@ -1365,6 +1378,7 @@ class App:
         self.tray.stop()
         if self.stop_instance:
             self.stop_instance()
+        self.vc.shutdown()
         self.rx.stop()
         self.cfg.close()
         self.root.destroy()

@@ -43,6 +43,22 @@ class RoomJoinError(RuntimeError):
     """Raised when discovering, authenticating, or joining a voice room fails."""
 
 
+def normalize_platform_id(platform_raw: str = "", device_model: str = "") -> str:
+    p = str(platform_raw or "").strip().lower()
+    if p in ("android", "linux", "windows", "termux"):
+        return p
+    d = str(device_model or "").strip().lower()
+    if "termux" in d:
+        return "termux"
+    if "windows" in d or "win32" in d or "win64" in d or "microsoft" in d:
+        return "windows"
+    if any(k in d for k in ("linux", "ubuntu", "debian", "fedora", "arch", "manjaro", "mint")):
+        return "linux"
+    if d:
+        return "android"
+    return "unknown"
+
+
 @dataclass
 class DiscoveredRoom:
     room_id: str
@@ -56,6 +72,7 @@ class DiscoveredRoom:
     peer_count: int = 1
     mode_hint: str = "voicechat"
     rtt_ms: float = 0.0
+    host_platform: str = "unknown"
 
 
 @dataclass
@@ -74,6 +91,7 @@ class PeerInfo:
     rx_packets: int = 0
     tx_packets: int = 0
     last_seen_ago_ms: int = 0
+    platform: str = "unknown"
 
 
 @dataclass
@@ -465,6 +483,8 @@ def discover_rooms(
             r_id = str(payload.get("room_id") or r_name).strip()
             if not r_name:
                 continue
+            host_dev = str(payload.get("host_device") or "")
+            host_plat = normalize_platform_id(str(payload.get("host_platform") or ""), host_dev)
             key = (addr[0], addr[1], r_id)
             found[key] = DiscoveredRoom(
                 room_id=r_id,
@@ -472,12 +492,13 @@ def discover_rooms(
                 has_password=bool(payload.get("has_password", False)),
                 nonce=str(payload.get("nonce") or ""),
                 host_name=str(payload.get("host_name") or addr[0]),
-                host_device=str(payload.get("host_device") or ""),
+                host_device=host_dev,
                 host_ip=addr[0],
                 port=addr[1],
                 peer_count=int(payload.get("peer_count", 1)),
                 mode_hint=str(payload.get("mode_hint") or "voicechat"),
                 rtt_ms=round((time.monotonic() - started) * 1000.0, 1),
+                host_platform=host_plat,
             )
     finally:
         sock.close()

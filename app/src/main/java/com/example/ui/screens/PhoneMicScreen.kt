@@ -32,11 +32,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -79,7 +79,16 @@ import com.example.R
 import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.ReceiverGuideDialog
 import com.example.ui.theme.PhoneMicTheme
+import com.example.ui.voicechat.VoiceChatDiscoveredRoom
 import com.example.util.ShareHelper
+
+private sealed interface PendingMicAction {
+    data object StartPcStream : PendingMicAction
+    data object CreateVcRoom : PendingMicAction
+    data object JoinVcRoom : PendingMicAction
+    data class TapVcRoom(val room: VoiceChatDiscoveredRoom) : PendingMicAction
+    data object SubmitVcPassword : PendingMicAction
+}
 
 @Composable
 fun PhoneMicScreen(
@@ -87,10 +96,12 @@ fun PhoneMicScreen(
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val voiceChatState by viewModel.voiceChatState.collectAsState()
     val context = LocalContext.current
     val colors = PhoneMicTheme.colors
 
     var showMicPermissionRationaleDialog by remember { mutableStateOf(false) }
+    var pendingMicAction by remember { mutableStateOf<PendingMicAction?>(null) }
 
     LaunchedEffect(uiState.autoStartStreaming, uiState.hasMicPermission) {
         if (uiState.autoStartStreaming && uiState.hasMicPermission) {
@@ -102,17 +113,29 @@ fun PhoneMicScreen(
         viewModel.setActiveTab(MainTab.HOME)
     }
 
+    fun executePendingMicAction(action: PendingMicAction) {
+        when (action) {
+            PendingMicAction.StartPcStream -> viewModel.startStreaming(context)
+            PendingMicAction.CreateVcRoom -> viewModel.createVoiceChatRoom()
+            PendingMicAction.JoinVcRoom -> viewModel.joinVoiceChatRoom()
+            is PendingMicAction.TapVcRoom -> viewModel.onTapDiscoveredRoom(action.room)
+            PendingMicAction.SubmitVcPassword -> viewModel.submitPasswordPrompt()
+        }
+    }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         viewModel.checkPermissions(context)
+        val actionToRun = pendingMicAction ?: PendingMicAction.StartPcStream
+        pendingMicAction = null
         if (isGranted) {
-            viewModel.startStreaming(context)
+            executePendingMicAction(actionToRun)
         } else {
             showMicPermissionRationaleDialog = true
             Toast.makeText(
                 context,
-                "Microphone permission is required to stream audio to PC",
+                "Microphone permission is required for audio streaming and Voice Chat",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -135,18 +158,19 @@ fun PhoneMicScreen(
         }
     }
 
-    fun handleStartStream() {
+    fun runWithMicPermission(action: PendingMicAction) {
         val hasMicPermission = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
         if (!hasMicPermission) {
+            pendingMicAction = action
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (action == PendingMicAction.StartPcStream && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val hasNotificationPermission = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
@@ -159,7 +183,7 @@ fun PhoneMicScreen(
             }
         }
 
-        viewModel.startStreaming(context)
+        executePendingMicAction(action)
     }
 
     val selectedMicName = remember(uiState.availableMics, uiState.preferredMicId) {
@@ -167,6 +191,7 @@ fun PhoneMicScreen(
     }
 
     val onSelectTab: (MainTab) -> Unit = remember(viewModel) { { tab -> viewModel.setActiveTab(tab) } }
+    val onSelectVoiceChat: () -> Unit = remember(viewModel) { { viewModel.setActiveTab(MainTab.VOICE_CHAT) } }
     val onSelectStatus: () -> Unit = remember(viewModel) { { viewModel.setActiveTab(MainTab.STATUS) } }
     val onSelectHome: () -> Unit = remember(viewModel) { { viewModel.setActiveTab(MainTab.HOME) } }
     val onSelectSettings: () -> Unit = remember(viewModel) { { viewModel.setActiveTab(MainTab.SETTINGS) } }
@@ -188,7 +213,7 @@ fun PhoneMicScreen(
         }
     }
     val onStartClick: () -> Unit = remember(context, viewModel, micPermissionLauncher, notificationPermissionLauncher) {
-        { handleStartStream() }
+        { runWithMicPermission(PendingMicAction.StartPcStream) }
     }
     val onStopClick: () -> Unit = remember(context, viewModel) { { viewModel.stopStreaming(context) } }
     val onPauseClick: () -> Unit = remember(viewModel) { { viewModel.togglePause() } }
@@ -228,23 +253,23 @@ fun PhoneMicScreen(
                             )
 
                             NavigationBarItem(
-                                selected = uiState.activeTab == MainTab.STATUS,
-                                onClick = onSelectStatus,
+                                selected = uiState.activeTab == MainTab.VOICE_CHAT,
+                                onClick = onSelectVoiceChat,
                                 icon = {
                                     Icon(
-                                        imageVector = if (uiState.activeTab == MainTab.STATUS) Icons.Filled.Analytics else Icons.Outlined.Analytics,
-                                        contentDescription = stringResource(R.string.nav_status)
+                                        imageVector = if (uiState.activeTab == MainTab.VOICE_CHAT) Icons.Filled.RecordVoiceOver else Icons.Outlined.RecordVoiceOver,
+                                        contentDescription = stringResource(R.string.nav_voice_chat)
                                     )
                                 },
                                 label = {
                                     Text(
-                                        text = stringResource(R.string.nav_status),
+                                        text = stringResource(R.string.nav_voice_chat),
                                         fontSize = 11.sp,
-                                        fontWeight = if (uiState.activeTab == MainTab.STATUS) FontWeight.Bold else FontWeight.Medium
+                                        fontWeight = if (uiState.activeTab == MainTab.VOICE_CHAT) FontWeight.Bold else FontWeight.Medium
                                     )
                                 },
                                 colors = itemColors,
-                                modifier = Modifier.testTag("nav_tab_status")
+                                modifier = Modifier.testTag("nav_tab_voice_chat")
                             )
 
                             NavigationBarItem(
@@ -310,23 +335,23 @@ fun PhoneMicScreen(
                         Spacer(modifier = Modifier.weight(1f))
 
                         NavigationRailItem(
-                            selected = uiState.activeTab == MainTab.STATUS,
-                            onClick = onSelectStatus,
+                            selected = uiState.activeTab == MainTab.VOICE_CHAT,
+                            onClick = onSelectVoiceChat,
                             icon = {
                                 Icon(
-                                    imageVector = if (uiState.activeTab == MainTab.STATUS) Icons.Filled.Analytics else Icons.Outlined.Analytics,
-                                    contentDescription = stringResource(R.string.nav_status)
+                                    imageVector = if (uiState.activeTab == MainTab.VOICE_CHAT) Icons.Filled.RecordVoiceOver else Icons.Outlined.RecordVoiceOver,
+                                    contentDescription = stringResource(R.string.nav_voice_chat)
                                 )
                             },
                             label = {
                                 Text(
-                                    text = stringResource(R.string.nav_status),
+                                    text = stringResource(R.string.nav_voice_chat),
                                     fontSize = 11.sp,
-                                    fontWeight = if (uiState.activeTab == MainTab.STATUS) FontWeight.Bold else FontWeight.Medium
+                                    fontWeight = if (uiState.activeTab == MainTab.VOICE_CHAT) FontWeight.Bold else FontWeight.Medium
                                 )
                             },
                             colors = railColors,
-                            modifier = Modifier.testTag("nav_tab_status")
+                            modifier = Modifier.testTag("nav_tab_voice_chat")
                         )
 
                         NavigationRailItem(
@@ -400,17 +425,57 @@ fun PhoneMicScreen(
                             .widthIn(max = maxContentWidth)
                     ) {
                         when (uiState.activeTab) {
+                            MainTab.VOICE_CHAT -> VoiceChatScreen(
+                                uiState = voiceChatState,
+                                onLobbyModeSelected = remember(viewModel) { { mode -> viewModel.setVoiceChatLobbyMode(mode) } },
+                                onNicknameSave = remember(viewModel) { { nick -> viewModel.setVoiceChatNickname(nick) } },
+                                onJoinRoomNameChange = remember(viewModel) { { viewModel.setVoiceChatJoinRoomName(it) } },
+                                onJoinPasswordChange = remember(viewModel) { { viewModel.setVoiceChatJoinPassword(it) } },
+                                onMakeRoomNameChange = remember(viewModel) { { viewModel.setVoiceChatMakeRoomName(it) } },
+                                onMakePasswordChange = remember(viewModel) { { viewModel.setVoiceChatMakePassword(it) } },
+                                onMakeRoomVisibleChange = remember(viewModel) { { viewModel.setVoiceChatMakeRoomVisible(it) } },
+                                onToggleDirectHostFields = remember(viewModel) { { viewModel.setVoiceChatShowDirectHostFields(it) } },
+                                onHostIpChange = remember(viewModel) { { viewModel.setVoiceChatHostIp(it) } },
+                                onPortChange = remember(viewModel) { { viewModel.setVoiceChatPort(it) } },
+                                onScanRoomsClick = remember(viewModel) { { viewModel.scanVoiceChatRooms() } },
+                                onCreateRoomClick = remember(context, viewModel, micPermissionLauncher) {
+                                    { runWithMicPermission(PendingMicAction.CreateVcRoom) }
+                                },
+                                onJoinRoomClick = remember(context, viewModel, micPermissionLauncher) {
+                                    { runWithMicPermission(PendingMicAction.JoinVcRoom) }
+                                },
+                                onTapDiscoveredRoom = remember(context, viewModel, micPermissionLauncher) {
+                                    { room -> runWithMicPermission(PendingMicAction.TapVcRoom(room)) }
+                                },
+                                onPromptPasswordChange = remember(viewModel) { { viewModel.setPromptPassword(it) } },
+                                onDismissPasswordPrompt = remember(viewModel) { { viewModel.dismissPasswordPrompt() } },
+                                onSubmitPasswordPrompt = remember(context, viewModel, micPermissionLauncher) {
+                                    { runWithMicPermission(PendingMicAction.SubmitVcPassword) }
+                                },
+                                onActiveRoomVisibleChange = remember(viewModel) { { viewModel.setActiveRoomVisible(it) } },
+                                onToggleMute = remember(viewModel) { { viewModel.toggleVoiceChatMute() } },
+                                onToggleDeafen = remember(viewModel) { { viewModel.toggleVoiceChatDeafen() } },
+                                onLeaveRoomClick = remember(viewModel) { { viewModel.leaveVoiceChatRoom() } },
+                                onTogglePeerMute = remember(viewModel) { { pid -> viewModel.togglePeerLocallyMuted(pid) } },
+                                onPeerVolumeChange = remember(viewModel) { { pid, vol -> viewModel.setPeerLocalVolume(pid, vol) } },
+                                onKickPeer = remember(viewModel) { { pid -> viewModel.kickVoiceChatPeer(pid) } }
+                            )
+
                             MainTab.STATUS -> StatusScreen(
                                 uiState = uiState,
+                                voiceChatState = voiceChatState,
                                 selectedMicName = selectedMicName,
+                                onBackToHome = onSelectHome,
                                 onBatteryDismissOrGranted = remember(viewModel) { { viewModel.checkBatteryOptimization() } }
                             )
 
                             MainTab.HOME -> HomeScreen(
                                 uiState = uiState,
+                                voiceChatState = voiceChatState,
                                 visualizerSnapshotFlow = viewModel.visualizerSnapshot,
                                 isValidIp = remember(uiState.ip) { viewModel.isValidIp(uiState.ip) },
                                 isValidPort = remember(uiState.port) { viewModel.isValidPort(uiState.port) },
+                                onOpenStatus = onSelectStatus,
                                 onToggleTheme = onToggleDarkMode,
                                 onRequestMicPermission = onRequestMicPermission,
                                 onConnectionModeSelected = remember(viewModel) { { mode -> viewModel.setConnectionMode(mode) } },
@@ -424,7 +489,13 @@ fun PhoneMicScreen(
                                 onVisualizerEnabledChange = remember(viewModel) { { viewModel.setVisualizerEnabled(it) } },
                                 onStartClick = onStartClick,
                                 onStopClick = onStopClick,
-                                onPauseClick = onPauseClick
+                                onPauseClick = onPauseClick,
+                                onOpenVoiceChat = onSelectVoiceChat,
+                                onVoiceChatToggleMute = remember(viewModel) { { viewModel.toggleVoiceChatMute() } },
+                                onVoiceChatToggleDeafen = remember(viewModel) { { viewModel.toggleVoiceChatDeafen() } },
+                                onVoiceChatLeaveRoom = remember(viewModel) { { viewModel.leaveVoiceChatRoom() } },
+                                onVoiceChatPttToggleChange = remember(viewModel) { { viewModel.setVoiceChatPttEnabled(it) } },
+                                onVoiceChatPttPressChange = remember(viewModel) { { viewModel.setVoiceChatPttPressed(it) } }
                             )
 
                             MainTab.SETTINGS -> SettingsScreen(
@@ -479,7 +550,7 @@ fun PhoneMicScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "PhoneMic needs microphone permission to capture your voice and stream it in real time to your PC.",
+                        text = "PhoneMic needs microphone permission to capture your voice for PC streaming and Voice Chat rooms.",
                         color = colors.textSecondary,
                         fontSize = 12.sp,
                         lineHeight = 16.sp
@@ -562,7 +633,7 @@ private fun CompactHorizontalBottomBar(
             ) {
                 val tabs = remember {
                     listOf(
-                        Triple(MainTab.STATUS, R.string.nav_status, "nav_tab_status"),
+                        Triple(MainTab.VOICE_CHAT, R.string.nav_voice_chat, "nav_tab_voice_chat"),
                         Triple(MainTab.HOME, R.string.nav_home, "nav_tab_home"),
                         Triple(MainTab.SETTINGS, R.string.nav_settings, "open_settings_button")
                     )
@@ -571,9 +642,10 @@ private fun CompactHorizontalBottomBar(
                 tabs.forEach { (tab, labelRes, tag) ->
                     val selected = activeTab == tab
                     val icon = when (tab) {
-                        MainTab.STATUS -> if (selected) Icons.Filled.Analytics else Icons.Outlined.Analytics
+                        MainTab.VOICE_CHAT -> if (selected) Icons.Filled.RecordVoiceOver else Icons.Outlined.RecordVoiceOver
                         MainTab.HOME -> if (selected) Icons.Filled.Mic else Icons.Outlined.Mic
                         MainTab.SETTINGS -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
+                        else -> if (selected) Icons.Filled.Mic else Icons.Outlined.Mic
                     }
                     val contentColor = if (selected) colors.accent else colors.textSecondary
 

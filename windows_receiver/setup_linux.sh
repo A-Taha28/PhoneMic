@@ -102,12 +102,12 @@ if command -v ufw >/dev/null 2>&1; then
     UFW_STATE="$(ufw status 2>/dev/null | head -n1 || true)"
     if [[ "$UFW_STATE" == *"active"* ]] && ! ufw status 2>/dev/null | grep -q "5001"; then
         echo "[!] UFW is active and port 5001 is not open. Allow PhoneMic with:"
-        echo "    sudo ufw allow 5001/udp && sudo ufw allow 5001/tcp"
+        echo "    sudo ufw allow 5001/udp && sudo ufw allow 5001/tcp && sudo ufw allow 5002/udp"
     fi
 elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
     if ! firewall-cmd --list-ports 2>/dev/null | grep -q "5001"; then
         echo "[!] firewalld is active and port 5001 is not open. Allow PhoneMic with:"
-        echo "    sudo firewall-cmd --add-port=5001/udp --add-port=5001/tcp --permanent && sudo firewall-cmd --reload"
+        echo "    sudo firewall-cmd --add-port=5001/udp --add-port=5001/tcp --add-port=5002/udp --permanent && sudo firewall-cmd --reload"
     fi
 fi
 

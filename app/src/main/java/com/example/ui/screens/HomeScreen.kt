@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Visibility
@@ -76,6 +77,14 @@ import com.example.audio.VisualizerSnapshot
 import com.example.ui.components.AudioVisualizer
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PhoneMicTheme
+import com.example.ui.voicechat.VoiceChatRole
+import com.example.ui.voicechat.VoiceChatUiState
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material3.FilledTonalButton
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 
@@ -85,6 +94,7 @@ fun HomeScreen(
     visualizerSnapshotFlow: StateFlow<VisualizerSnapshot>,
     isValidIp: Boolean,
     isValidPort: Boolean,
+    onOpenStatus: () -> Unit,
     onToggleTheme: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onConnectionModeSelected: (String) -> Unit,
@@ -99,15 +109,30 @@ fun HomeScreen(
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
     onPauseClick: () -> Unit,
+    voiceChatState: VoiceChatUiState = VoiceChatUiState(),
+    onOpenVoiceChat: () -> Unit = {},
+    onVoiceChatToggleMute: () -> Unit = {},
+    onVoiceChatToggleDeafen: () -> Unit = {},
+    onVoiceChatLeaveRoom: () -> Unit = {},
+    onVoiceChatPttToggleChange: (Boolean) -> Unit = {},
+    onVoiceChatPttPressChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = PhoneMicTheme.colors
     val controlsEditable = !uiState.isRunning
     val isPttMuted = uiState.isRunning && uiState.pushToTalkEnabled && !uiState.isPttPressed
+    val vcEffectiveMicMuted = voiceChatState.isMuted || (voiceChatState.isPttEnabled && !voiceChatState.isPttPressed)
+    val vcPttMuted = voiceChatState.inRoom && voiceChatState.isPttEnabled && !voiceChatState.isPttPressed
 
     DisposableEffect(uiState.isRunning, uiState.pushToTalkEnabled) {
         onDispose {
             onPttPressChange(false)
+        }
+    }
+
+    DisposableEffect(voiceChatState.inRoom, voiceChatState.isPttEnabled) {
+        onDispose {
+            onVoiceChatPttPressChange(false)
         }
     }
 
@@ -125,7 +150,7 @@ fun HomeScreen(
             verticalArrangement = Arrangement.spacedBy(if (isHorizontal) 6.dp else 10.dp)
         ) {
             // =====================================================================
-            // 1. TOP BAR: Connection Status + Timer (Full Width in Portrait & Horizontal)
+            // 1. TOP BAR: [Status icon] [Connection Status + Timer] [Theme toggle]
             // =====================================================================
             Row(
                 modifier = Modifier
@@ -134,13 +159,38 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                FilledTonalIconButton(
+                    onClick = onOpenStatus,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = colors.cardSurface,
+                        contentColor = colors.textPrimary
+                    ),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("nav_tab_status")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Analytics,
+                        contentDescription = stringResource(R.string.open_status_cd),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
                 val statusColor = when {
+                    voiceChatState.inRoom -> if (vcEffectiveMicMuted) colors.statusWarning else colors.statusConnected
                     !uiState.isRunning -> colors.textMuted
                     uiState.isPaused || isPttMuted -> colors.statusWarning
                     uiState.isConnected -> colors.statusConnected
                     else -> colors.statusWarning
                 }
                 val statusLabel = when {
+                    voiceChatState.inRoom -> when {
+                        voiceChatState.isPttEnabled && voiceChatState.isPttPressed -> "VC PTT Live"
+                        voiceChatState.isPttEnabled -> "VC PTT Ready"
+                        voiceChatState.isMuted -> "VC Muted"
+                        else -> "VC • ${voiceChatState.activeRoomName}"
+                    }
                     !uiState.isRunning -> stringResource(R.string.status_disconnected)
                     uiState.pushToTalkEnabled && uiState.isPttPressed -> "PTT Live"
                     uiState.pushToTalkEnabled -> "PTT Ready"
@@ -148,6 +198,8 @@ fun HomeScreen(
                     uiState.isConnected -> stringResource(R.string.status_connected)
                     else -> stringResource(R.string.status_connecting)
                 }
+                val activeTimerSeconds = if (voiceChatState.inRoom) voiceChatState.elapsedSeconds else uiState.elapsedSeconds
+                val isSessionActive = uiState.isRunning || voiceChatState.inRoom
 
                 OutlinedCard(
                     modifier = Modifier.weight(1f),
@@ -163,6 +215,7 @@ fun HomeScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
+                            modifier = Modifier.weight(1f, fill = false),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -182,9 +235,11 @@ fun HomeScreen(
                             )
                         }
 
+                        Spacer(modifier = Modifier.width(8.dp))
+
                         Text(
-                            text = formatElapsedHms(uiState.elapsedSeconds),
-                            color = if (uiState.isRunning) colors.accent else colors.textMuted,
+                            text = formatElapsedHms(activeTimerSeconds),
+                            color = if (isSessionActive) colors.accent else colors.textMuted,
                             fontSize = 14.sp,
                             fontFamily = JetBrainsMonoFontFamily,
                             fontWeight = FontWeight.Bold,
@@ -285,6 +340,7 @@ fun HomeScreen(
                     ) {
                         HomeControlsCard(
                             uiState = uiState,
+                            voiceChatState = voiceChatState,
                             controlsEditable = controlsEditable,
                             isValidIp = isValidIp,
                             isValidPort = isValidPort,
@@ -301,6 +357,12 @@ fun HomeScreen(
                             onStartClick = onStartClick,
                             onStopClick = onStopClick,
                             onPauseClick = onPauseClick,
+                            onOpenVoiceChat = onOpenVoiceChat,
+                            onVoiceChatToggleMute = onVoiceChatToggleMute,
+                            onVoiceChatToggleDeafen = onVoiceChatToggleDeafen,
+                            onVoiceChatLeaveRoom = onVoiceChatLeaveRoom,
+                            onVoiceChatPttToggleChange = onVoiceChatPttToggleChange,
+                            onVoiceChatPttPressChange = onVoiceChatPttPressChange,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
@@ -310,9 +372,9 @@ fun HomeScreen(
                         AudioVisualizer(
                             snapshotFlow = visualizerSnapshotFlow,
                             style = uiState.visualizerStyle,
-                            isRunning = uiState.isRunning,
-                            isPaused = uiState.isPaused,
-                            isPttMuted = isPttMuted,
+                            isRunning = uiState.isRunning || voiceChatState.inRoom,
+                            isPaused = if (voiceChatState.inRoom) voiceChatState.isMuted else uiState.isPaused,
+                            isPttMuted = if (voiceChatState.inRoom) vcPttMuted else isPttMuted,
                             onHideClick = { onVisualizerEnabledChange(false) },
                             modifier = Modifier
                                 .weight(1f)
@@ -329,6 +391,7 @@ fun HomeScreen(
                     ) {
                         HomeControlsCard(
                             uiState = uiState,
+                            voiceChatState = voiceChatState,
                             controlsEditable = controlsEditable,
                             isValidIp = isValidIp,
                             isValidPort = isValidPort,
@@ -345,6 +408,12 @@ fun HomeScreen(
                             onStartClick = onStartClick,
                             onStopClick = onStopClick,
                             onPauseClick = onPauseClick,
+                            onOpenVoiceChat = onOpenVoiceChat,
+                            onVoiceChatToggleMute = onVoiceChatToggleMute,
+                            onVoiceChatToggleDeafen = onVoiceChatToggleDeafen,
+                            onVoiceChatLeaveRoom = onVoiceChatLeaveRoom,
+                            onVoiceChatPttToggleChange = onVoiceChatPttToggleChange,
+                            onVoiceChatPttPressChange = onVoiceChatPttPressChange,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .widthIn(max = 820.dp)
@@ -356,6 +425,7 @@ fun HomeScreen(
             } else {
                 HomeControlsCard(
                     uiState = uiState,
+                    voiceChatState = voiceChatState,
                     controlsEditable = controlsEditable,
                     isValidIp = isValidIp,
                     isValidPort = isValidPort,
@@ -372,6 +442,12 @@ fun HomeScreen(
                     onStartClick = onStartClick,
                     onStopClick = onStopClick,
                     onPauseClick = onPauseClick,
+                    onOpenVoiceChat = onOpenVoiceChat,
+                    onVoiceChatToggleMute = onVoiceChatToggleMute,
+                    onVoiceChatToggleDeafen = onVoiceChatToggleDeafen,
+                    onVoiceChatLeaveRoom = onVoiceChatLeaveRoom,
+                    onVoiceChatPttToggleChange = onVoiceChatPttToggleChange,
+                    onVoiceChatPttPressChange = onVoiceChatPttPressChange,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(if (uiState.visualizerEnabled) 2f else 1f)
@@ -382,9 +458,9 @@ fun HomeScreen(
                     AudioVisualizer(
                         snapshotFlow = visualizerSnapshotFlow,
                         style = uiState.visualizerStyle,
-                        isRunning = uiState.isRunning,
-                        isPaused = uiState.isPaused,
-                        isPttMuted = isPttMuted,
+                        isRunning = uiState.isRunning || voiceChatState.inRoom,
+                        isPaused = if (voiceChatState.inRoom) voiceChatState.isMuted else uiState.isPaused,
+                        isPttMuted = if (voiceChatState.inRoom) vcPttMuted else isPttMuted,
                         onHideClick = { onVisualizerEnabledChange(false) },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -400,6 +476,7 @@ fun HomeScreen(
 @Composable
 private fun HomeControlsCard(
     uiState: PhoneMicUiState,
+    voiceChatState: VoiceChatUiState,
     controlsEditable: Boolean,
     isValidIp: Boolean,
     isValidPort: Boolean,
@@ -416,6 +493,12 @@ private fun HomeControlsCard(
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
     onPauseClick: () -> Unit,
+    onOpenVoiceChat: () -> Unit,
+    onVoiceChatToggleMute: () -> Unit,
+    onVoiceChatToggleDeafen: () -> Unit,
+    onVoiceChatLeaveRoom: () -> Unit,
+    onVoiceChatPttToggleChange: (Boolean) -> Unit,
+    onVoiceChatPttPressChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = PhoneMicTheme.colors
@@ -446,7 +529,19 @@ private fun HomeControlsCard(
         ) {
             val twoColumnExpanded = compactHorizontal && !visualizerVisible && maxWidth >= 560.dp
 
-            if (twoColumnExpanded) {
+            if (voiceChatState.inRoom) {
+                HomeVoiceChatControlsContent(
+                    voiceChatState = voiceChatState,
+                    compactHorizontal = compactHorizontal,
+                    twoColumnExpanded = twoColumnExpanded,
+                    onOpenVoiceChat = onOpenVoiceChat,
+                    onToggleMute = onVoiceChatToggleMute,
+                    onToggleDeafen = onVoiceChatToggleDeafen,
+                    onLeaveRoom = onVoiceChatLeaveRoom,
+                    onPttToggleChange = onVoiceChatPttToggleChange,
+                    onPttPressChange = onVoiceChatPttPressChange
+                )
+            } else if (twoColumnExpanded) {
                 val needTwoColScroll = maxHeight < 185.dp
                 Row(
                     modifier = Modifier
@@ -1188,6 +1283,346 @@ private fun PrimaryStreamActionsRow(
                     fontWeight = FontWeight.Bold
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun HomeVoiceChatControlsContent(
+    voiceChatState: VoiceChatUiState,
+    compactHorizontal: Boolean,
+    twoColumnExpanded: Boolean,
+    onOpenVoiceChat: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleDeafen: () -> Unit,
+    onLeaveRoom: () -> Unit,
+    onPttToggleChange: (Boolean) -> Unit,
+    onPttPressChange: (Boolean) -> Unit
+) {
+    val colors = PhoneMicTheme.colors
+    val isHost = voiceChatState.role == VoiceChatRole.HOST
+    val effectiveMuted = voiceChatState.isMuted || (voiceChatState.isPttEnabled && !voiceChatState.isPttPressed)
+    val actionHeight = if (compactHorizontal) 48.dp else 50.dp
+
+    val roomSummaryStrip: @Composable () -> Unit = {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = colors.nestedSurface,
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("home_vc_room_strip")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = colors.accentSoftBg,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Filled.RecordVoiceOver,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = voiceChatState.activeRoomName,
+                        color = colors.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = buildString {
+                            append(if (isHost) "Host" else "Client")
+                            append(" • ${voiceChatState.peers.size} online")
+                            if (voiceChatState.activeSpeakerName.isNotBlank()) {
+                                append(" • ${voiceChatState.activeSpeakerName}")
+                            }
+                        },
+                        color = colors.textSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalIconButton(
+                    onClick = onToggleDeafen,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = if (voiceChatState.isDeafened) colors.statusError.copy(alpha = 0.16f) else colors.cardSurface,
+                        contentColor = if (voiceChatState.isDeafened) colors.statusError else colors.textPrimary
+                    ),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("home_vc_deafen_button")
+                ) {
+                    Icon(
+                        imageVector = if (voiceChatState.isDeafened) {
+                            Icons.AutoMirrored.Filled.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Filled.VolumeUp
+                        },
+                        contentDescription = stringResource(
+                            if (voiceChatState.isDeafened) R.string.vc_unmute_spk_btn else R.string.vc_mute_spk_btn
+                        ),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onOpenVoiceChat,
+                    shape = RoundedCornerShape(9.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = colors.accentSoftBg,
+                        contentColor = colors.accent
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("home_vc_open_room_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.home_vc_room_btn),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    val micActionsRow: @Composable () -> Unit = {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (voiceChatState.isPttEnabled) {
+                OutlinedButton(
+                    onClick = onLeaveRoom,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, colors.statusError.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.statusError),
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .height(actionHeight)
+                        .testTag("home_vc_leave_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = stringResource(if (isHost) R.string.btn_close_short else R.string.btn_exit_short),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (voiceChatState.isPttPressed) colors.statusConnected else colors.accentSoftBg,
+                    border = BorderStroke(
+                        width = 1.5.dp,
+                        color = if (voiceChatState.isPttPressed) colors.statusConnected else colors.accent
+                    ),
+                    modifier = Modifier
+                        .weight(1.55f)
+                        .height(actionHeight)
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    onPttPressChange(true)
+                                    try {
+                                        awaitRelease()
+                                    } finally {
+                                        onPttPressChange(false)
+                                    }
+                                }
+                            )
+                        }
+                        .testTag("ptt_hold_button")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (voiceChatState.isPttPressed) Icons.Default.Mic else Icons.Default.TouchApp,
+                            contentDescription = "Hold to talk",
+                            tint = if (voiceChatState.isPttPressed) Color.White else colors.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (voiceChatState.isPttPressed) "TALKING" else "HOLD TO TALK",
+                            color = if (voiceChatState.isPttPressed) Color.White else colors.accent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onToggleMute,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (effectiveMuted) colors.statusWarning else colors.accent,
+                        contentColor = if (effectiveMuted) Color.Black else colors.onAccent
+                    ),
+                    elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp),
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .height(actionHeight)
+                        .testTag("pause_resume_button")
+                ) {
+                    Icon(
+                        imageVector = if (effectiveMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(
+                            if (voiceChatState.isMuted) R.string.vc_unmute_mic_btn else R.string.vc_mute_mic_btn
+                        ),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onLeaveRoom,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, colors.statusError.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.statusError),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(actionHeight)
+                        .testTag("home_vc_leave_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = stringResource(if (isHost) R.string.btn_close_short else R.string.btn_exit_short),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+
+    if (twoColumnExpanded) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("home_vc_controls_two_column"),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1.05f),
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
+            ) {
+                Text(
+                    text = "ACTIVE VOICE ROOM",
+                    color = colors.textSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.7.sp
+                )
+                roomSummaryStrip()
+            }
+
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight(0.84f)
+                    .background(colors.border)
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
+            ) {
+                Text(
+                    text = "VOICE CHAT MIC",
+                    color = colors.textSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.7.sp
+                )
+                PttQuickToggleSurface(
+                    pushToTalkEnabled = voiceChatState.isPttEnabled,
+                    showIcon = true,
+                    labelText = "Push-to-Talk",
+                    onPttToggleChange = onPttToggleChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                )
+                micActionsRow()
+            }
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .testTag("home_vc_controls"),
+            verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)
+        ) {
+            Text(
+                text = "VOICE CHAT MIC CONTROL",
+                color = colors.textSecondary,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            )
+            roomSummaryStrip()
+            PttQuickToggleSurface(
+                pushToTalkEnabled = voiceChatState.isPttEnabled,
+                showIcon = true,
+                labelText = "Push-to-Talk",
+                onPttToggleChange = onPttToggleChange,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            )
+            micActionsRow()
         }
     }
 }

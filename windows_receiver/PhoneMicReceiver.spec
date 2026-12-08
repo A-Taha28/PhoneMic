@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller spec for PhoneMic Windows Receiver v1.4.3
+PyInstaller spec for PhoneMic Windows Receiver v1.4.4
 
     pyinstaller --clean PhoneMicReceiver.spec                 -> dist\PhoneMicReceiver.exe        (single file, portable)
     set PM_ONEDIR=1 && pyinstaller --clean PhoneMicReceiver.spec
@@ -25,6 +25,7 @@ hiddenimports = [
     "phonemic.widgets", "phonemic.ui_kit", "phonemic.gui", "phonemic.minimal_gui", "phonemic.pages", "phonemic.wizard", "phonemic.cli", "phonemic.icon",
     "phonemic.bindings", "phonemic.settings_meta", "phonemic.presets_io", "phonemic.hotkeys", "phonemic.tray", "phonemic.cues",
     "phonemic.virtual_mic", "phonemic.selftest", "phonemic.qr", "phonemic.qrcodegen", "phonemic.cat_preview", "phonemic.cat_sound_data",
+    "phonemic.voicechat", "phonemic.voicechat_page",
 ]
 if IS_WIN:
     hiddenimports += ["pystray._win32", "winsound", "winreg"]

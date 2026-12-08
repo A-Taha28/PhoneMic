@@ -152,7 +152,7 @@ def test_discovery_pmd0_to_pma1_loopback():
             except OSError:
                 break
             if b"PMD0" in data or b"PM_DISCOVER" in data:
-                srv.sendto(b"PMA1 1.4.3 127.0.0.1", addr)
+                srv.sendto(b"PMA1 1.4.4 127.0.0.1", addr)
 
     t = threading.Thread(target=responder, daemon=True)
     t.start()
@@ -165,7 +165,7 @@ def test_discovery_pmd0_to_pma1_loopback():
             extra_targets=("127.0.0.1",),
         )
         assert hits, "Expected loopback receiver discovery hit"
-        assert hits[0].ip == "127.0.0.1" and hits[0].version == "1.4.3"
+        assert hits[0].ip == "127.0.0.1" and hits[0].version == "1.4.4"
     finally:
         stop.set()
         srv.close()
@@ -854,13 +854,13 @@ def test_termux_api_startup_timeout_and_stale_temp_sweep():
 
 
 def test_self_updater_release_and_git_modes():
-    assert updater.is_newer_version("v1.4.4", "1.4.3")
+    assert updater.is_newer_version("v1.4.5", "1.4.4")
     assert updater.is_newer_version("1.5.0", "1.4.9")
-    assert not updater.is_newer_version("v1.4.3", "1.4.3")
-    assert not updater.is_newer_version("1.4.2", "1.4.3")
+    assert not updater.is_newer_version("v1.4.4", "1.4.4")
+    assert not updater.is_newer_version("1.4.3", "1.4.4")
     assert updater.is_newer_version("1.5.0", "1.5.0-rc1")
     assert not updater.is_newer_version("1.5.0-rc1", "1.5.0")
-    assert updater.normalize_repo_slug("https://github.com/Taha4727/PhoneMic.git") == "Taha4727/PhoneMic"
+    assert updater.normalize_repo_slug("https://github.com/A-Taha28/PhoneMic.git") == "A-Taha28/PhoneMic"
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
@@ -868,19 +868,19 @@ def test_self_updater_release_and_git_modes():
         pkg_dir = install_dir / "phonemic_tx"
         pkg_dir.mkdir(parents=True)
         (install_dir / "phonemic").write_text("#!/usr/bin/env python3\n# old\n", encoding="utf-8")
-        (pkg_dir / "__init__.py").write_text('VERSION = "1.4.3"\n', encoding="utf-8")
+        (pkg_dir / "__init__.py").write_text('VERSION = "1.4.4"\n', encoding="utf-8")
 
         prefix_dir = tmp_p / "usr"
         (prefix_dir / "bin").mkdir(parents=True)
 
-        # Build a release tarball containing v1.4.4
+        # Build a release tarball containing v1.4.5
         src_bundle = tmp_p / "src" / "PhoneMic-Termux-CLI"
         (src_bundle / "phonemic_tx").mkdir(parents=True)
-        (src_bundle / "phonemic").write_text("#!/usr/bin/env python3\n# v1.4.4\n", encoding="utf-8")
+        (src_bundle / "phonemic").write_text("#!/usr/bin/env python3\n# v1.4.5\n", encoding="utf-8")
         (src_bundle / "phonemic_termux.py").write_text("# compat\n", encoding="utf-8")
         (src_bundle / "setup_termux.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
         (src_bundle / "README.md").write_text("# updated\n", encoding="utf-8")
-        (src_bundle / "phonemic_tx" / "__init__.py").write_text('VERSION = "1.4.4"\n', encoding="utf-8")
+        (src_bundle / "phonemic_tx" / "__init__.py").write_text('VERSION = "1.4.5"\n', encoding="utf-8")
 
         tar_path = tmp_p / "PhoneMic-Termux-CLI.tar.gz"
         with tarfile.open(tar_path, "w:gz") as tf:
@@ -888,13 +888,13 @@ def test_self_updater_release_and_git_modes():
         tar_bytes = tar_path.read_bytes()
 
         release_json = json.dumps({
-            "tag_name": "v1.4.4",
-            "name": "PhoneMic v1.4.4",
-            "html_url": "https://github.com/Taha4727/PhoneMic/releases/tag/v1.4.4",
+            "tag_name": "v1.4.5",
+            "name": "PhoneMic v1.4.5",
+            "html_url": "https://github.com/A-Taha28/PhoneMic/releases/tag/v1.4.5",
             "assets": [
                 {
                     "name": "PhoneMic-Termux-CLI.tar.gz",
-                    "browser_download_url": "https://github.com/Taha4727/PhoneMic/releases/download/v1.4.4/PhoneMic-Termux-CLI.tar.gz",
+                    "browser_download_url": "https://github.com/A-Taha28/PhoneMic/releases/download/v1.4.5/PhoneMic-Termux-CLI.tar.gz",
                 }
             ],
         }).encode("utf-8")
@@ -916,27 +916,27 @@ def test_self_updater_release_and_git_modes():
             # 1) --check does not modify files
             chk, res = updater.perform_update(
                 check_only=True,
-                repo="Taha4727/PhoneMic",
+                repo="A-Taha28/PhoneMic",
                 method="release",
                 install_dir=install_dir,
                 prefix_dir=prefix_dir,
             )
-            assert chk.update_available and chk.latest_version == "1.4.4"
+            assert chk.update_available and chk.latest_version == "1.4.5"
             assert res is None
-            assert 'VERSION = "1.4.3"' in (pkg_dir / "__init__.py").read_text(encoding="utf-8")
+            assert 'VERSION = "1.4.4"' in (pkg_dir / "__init__.py").read_text(encoding="utf-8")
 
             # 2) Confirmed update installs new files & refreshes $PREFIX/bin wrappers
             chk2, res2 = updater.perform_update(
                 auto_yes=True,
-                repo="Taha4727/PhoneMic",
+                repo="A-Taha28/PhoneMic",
                 method="release",
                 install_dir=install_dir,
                 prefix_dir=prefix_dir,
             )
             assert chk2.update_available
-            assert res2 is not None and res2.updated and res2.new_version == "1.4.4"
-            assert 'VERSION = "1.4.4"' in (pkg_dir / "__init__.py").read_text(encoding="utf-8")
-            assert "# v1.4.4" in (install_dir / "phonemic").read_text(encoding="utf-8")
+            assert res2 is not None and res2.updated and res2.new_version == "1.4.5"
+            assert 'VERSION = "1.4.5"' in (pkg_dir / "__init__.py").read_text(encoding="utf-8")
+            assert "# v1.4.5" in (install_dir / "phonemic").read_text(encoding="utf-8")
             wrapper = prefix_dir / "bin" / "phonemic"
             assert wrapper.is_file() and str(install_dir / "phonemic") in wrapper.read_text(encoding="utf-8")
 
@@ -956,17 +956,17 @@ def test_self_updater_release_and_git_modes():
         # 4) CLI `phonemic update --check --json` works cleanly
         buf = io.StringIO()
         fake_check = updater.UpdateCheckResult(
-            repo="Taha4727/PhoneMic",
-            current_version="1.4.3",
-            latest_version="1.4.5",
+            repo="A-Taha28/PhoneMic",
+            current_version="1.4.4",
+            latest_version="1.4.6",
             update_available=True,
             install_dir=str(install_dir),
             install_mode="release",
             release=updater.ReleaseInfo(
-                tag_name="v1.4.5",
-                version="1.4.5",
-                name="PhoneMic v1.4.5",
-                html_url="https://github.com/Taha4727/PhoneMic/releases/tag/v1.4.5",
+                tag_name="v1.4.6",
+                version="1.4.6",
+                name="PhoneMic v1.4.6",
+                html_url="https://github.com/A-Taha28/PhoneMic/releases/tag/v1.4.6",
                 asset_name="PhoneMic-Termux-CLI.tar.gz",
                 download_url="https://example.invalid/asset.tar.gz",
             ),
@@ -976,7 +976,7 @@ def test_self_updater_release_and_git_modes():
             assert cli.main(["update", "--check", "--json"]) == 0
         cli_payload = json.loads(buf.getvalue())
         assert cli_payload["ok"] is True
-        assert cli_payload["check"]["latest_version"] == "1.4.5"
+        assert cli_payload["check"]["latest_version"] == "1.4.6"
 
         # 5) Git update refuses dirty repo without --force, succeeds when clean
         dirty_proc = mock.Mock(returncode=0, stdout=" M phonemic_tx/cli.py\n", stderr="")
@@ -997,7 +997,7 @@ def test_self_updater_release_and_git_modes():
             changed, ver, detail = updater.apply_git_update(
                 install_dir, install_dir, force=False, prefix_dir=prefix_dir
             )
-            assert changed is True and ver == "1.4.4" and "Updating" in detail
+            assert changed is True and ver == "1.4.5" and "Updating" in detail
 
 
 def test_voicechat_rooms():
@@ -1179,6 +1179,10 @@ def test_voicechat_rooms():
             assert len(snap_h.peers) == 3, [p.nickname for p in snap_h.peers]
             assert len(snap_a.peers) == 3, [p.nickname for p in snap_a.peers]
             assert snap_h.active_speaker_name == "Sara"
+            assert all(p.platform in ("termux", "linux", "windows", "android") for p in snap_h.peers)
+            assert all(p.platform in ("termux", "linux", "windows", "android") for p in snap_a.peers)
+            hits = vc_protocol.discover_rooms(port=vc_port, timeout=0.6, explicit_host="127.0.0.1")
+            assert len(hits) == 1 and hits[0].host_platform in ("termux", "linux", "windows", "android")
             assert len(peer_a_play.writes) >= 1 and len(peer_a_play.writes[0]) == vc_protocol.VC_FRAME_BYTES * 2
             assert len(host_play.writes) >= 1 and len(host_play.writes[0]) == vc_protocol.VC_FRAME_BYTES * 2
 

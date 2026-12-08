@@ -13,20 +13,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,13 +51,18 @@ import com.example.audio.AudioProtocol
 import com.example.ui.components.BatteryOptimizationBanner
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PhoneMicTheme
+import com.example.ui.voicechat.VoiceChatRole
+import com.example.ui.voicechat.VoiceChatUiState
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun StatusScreen(
     uiState: PhoneMicUiState,
     selectedMicName: String,
+    onBackToHome: () -> Unit,
     onBatteryDismissOrGranted: () -> Unit,
+    voiceChatState: VoiceChatUiState = VoiceChatUiState(),
     modifier: Modifier = Modifier
 ) {
     val colors = PhoneMicTheme.colors
@@ -91,25 +100,43 @@ fun StatusScreen(
         val isHorizontal = maxWidth > maxHeight && maxWidth >= 560.dp
 
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.fillMaxSize()
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                IconButton(
+                    onClick = onBackToHome,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("status_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = stringResource(R.string.status_back_cd),
+                        tint = colors.textPrimary
+                    )
+                }
+
                 Text(
                     text = "Stream Status",
                     color = colors.textPrimary,
                     fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
                 )
 
+                val vcEffectiveMuted = voiceChatState.isMuted || (voiceChatState.isPttEnabled && !voiceChatState.isPttPressed)
                 val (badgeColor, badgeLabel) = when {
+                    voiceChatState.inRoom -> when {
+                        voiceChatState.isDeafened -> colors.statusError to "VC DEAFENED"
+                        vcEffectiveMuted -> colors.statusWarning to "VC MUTED"
+                        else -> colors.statusConnected to "VOICE CHAT"
+                    }
                     !uiState.isRunning -> colors.textMuted to "STANDBY"
                     uiState.isPaused || (uiState.pushToTalkEnabled && !uiState.isPttPressed) -> colors.statusWarning to "MUTED"
                     uiState.isConnected -> colors.statusConnected to "STREAMING"
@@ -142,7 +169,15 @@ fun StatusScreen(
                 }
             }
 
-            if (isHorizontal) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (isHorizontal) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -161,6 +196,7 @@ fun StatusScreen(
 
                         StatusLiveStreamSection(
                             uiState = uiState,
+                            voiceChatState = voiceChatState,
                             totalFrames = totalFrames,
                             packetLossPct = packetLossPct,
                             nominalKbps = nominalKbps
@@ -172,6 +208,8 @@ fun StatusScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         StatusAudioSection(
+                            uiState = uiState,
+                            voiceChatState = voiceChatState,
                             sampleRateHz = uiState.sampleRateHz,
                             audioFormatLabel = uiState.audioFormat.label,
                             channelLabel = channelOption.label,
@@ -181,6 +219,7 @@ fun StatusScreen(
                         )
 
                         StatusDeviceSection(
+                            voiceChatState = voiceChatState,
                             targetReceiverText = targetReceiverText,
                             elapsedSeconds = uiState.elapsedSeconds
                         )
@@ -194,12 +233,15 @@ fun StatusScreen(
 
                 StatusLiveStreamSection(
                     uiState = uiState,
+                    voiceChatState = voiceChatState,
                     totalFrames = totalFrames,
                     packetLossPct = packetLossPct,
                     nominalKbps = nominalKbps
                 )
 
                 StatusAudioSection(
+                    uiState = uiState,
+                    voiceChatState = voiceChatState,
                     sampleRateHz = uiState.sampleRateHz,
                     audioFormatLabel = uiState.audioFormat.label,
                     channelLabel = channelOption.label,
@@ -209,12 +251,14 @@ fun StatusScreen(
                 )
 
                 StatusDeviceSection(
+                    voiceChatState = voiceChatState,
                     targetReceiverText = targetReceiverText,
                     elapsedSeconds = uiState.elapsedSeconds
                 )
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+            }
         }
     }
 }
@@ -222,82 +266,132 @@ fun StatusScreen(
 @Composable
 private fun StatusLiveStreamSection(
     uiState: PhoneMicUiState,
+    voiceChatState: VoiceChatUiState,
     totalFrames: Long,
     packetLossPct: Float,
     nominalKbps: Int
 ) {
     val colors = PhoneMicTheme.colors
     StatusSectionCard(
-        title = stringResource(R.string.status_section_live_stream),
+        title = if (voiceChatState.inRoom) {
+            stringResource(R.string.status_section_voice_chat)
+        } else {
+            stringResource(R.string.status_section_live_stream)
+        },
         icon = Icons.Default.Speed,
         tag = "status_section_live_stream"
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val lossStr = if (uiState.isRunning || totalFrames > 0L) {
-                String.format(Locale.US, "%.2f%%", packetLossPct)
-            } else "0.00%"
-            val lossColor = when {
-                packetLossPct >= 3f -> colors.statusError
-                packetLossPct >= 0.5f -> colors.statusWarning
-                else -> colors.textPrimary
-            }
-            MetricTile(
-                label = stringResource(R.string.stat_packet_loss),
-                value = lossStr,
-                sub = "${uiState.packetsDropped} dropped",
-                valueColor = lossColor,
-                modifier = Modifier.weight(1f)
-            )
-
-            val isActivelySending = uiState.isRunning && !uiState.isPaused &&
-                (!uiState.pushToTalkEnabled || uiState.isPttPressed)
-            val rateStr = if (isActivelySending) {
-                if (uiState.packetRate > 0f) String.format(Locale.US, "%.1f", uiState.packetRate) else "100.0"
-            } else "0.0"
-            MetricTile(
-                label = stringResource(R.string.stat_stream_rate),
-                value = rateStr,
-                sub = "pkt/sec",
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val mb = uiState.bytesSent / (1024f * 1024f)
-            val transferredVal = when {
-                uiState.bytesSent == 0L && !uiState.isRunning -> "0.00"
-                else -> String.format(Locale.US, "%.2f", mb)
-            }
-            MetricTile(
-                label = stringResource(R.string.stat_transferred),
-                value = "$transferredVal MB",
-                sub = String.format(Locale.US, "%,d pkts", uiState.packetsSent),
-                modifier = Modifier.weight(1f)
-            )
-
-            val bitrateVal = if (uiState.isRunning && !uiState.isPaused &&
-                (!uiState.pushToTalkEnabled || uiState.isPttPressed)
+        if (voiceChatState.inRoom) {
+            val vcEffectiveMuted = voiceChatState.isMuted || (voiceChatState.isPttEnabled && !voiceChatState.isPttPressed)
+            val livePeerCount = voiceChatState.peers.count { !it.muted && !it.locallyMuted }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                String.format(Locale.US, "%d", nominalKbps)
-            } else "0"
-            MetricTile(
-                label = stringResource(R.string.stat_bitrate),
-                value = bitrateVal,
-                sub = "kbps",
-                modifier = Modifier.weight(1f)
-            )
+                MetricTile(
+                    label = stringResource(R.string.stat_vc_role),
+                    value = if (voiceChatState.role == VoiceChatRole.HOST) "HOST" else "CLIENT",
+                    sub = voiceChatState.activeRoomName.ifBlank { "Room" },
+                    valueColor = colors.accent,
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    label = stringResource(R.string.stat_vc_devices),
+                    value = voiceChatState.peers.size.toString(),
+                    sub = "$livePeerCount live",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MetricTile(
+                    label = stringResource(R.string.stat_vc_speaker),
+                    value = voiceChatState.activeSpeakerName.ifBlank { "Idle" },
+                    sub = if (vcEffectiveMuted) "Mic Muted" else "Mic Open",
+                    valueColor = if (vcEffectiveMuted) colors.statusWarning else colors.statusConnected,
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    label = stringResource(R.string.stat_vc_output),
+                    value = if (voiceChatState.isDeafened) "Muted" else "Active",
+                    sub = formatElapsedHms(voiceChatState.elapsedSeconds),
+                    valueColor = if (voiceChatState.isDeafened) colors.statusError else colors.textPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val lossStr = if (uiState.isRunning || totalFrames > 0L) {
+                    String.format(Locale.US, "%.2f%%", packetLossPct)
+                } else "0.00%"
+                val lossColor = when {
+                    packetLossPct >= 3f -> colors.statusError
+                    packetLossPct >= 0.5f -> colors.statusWarning
+                    else -> colors.textPrimary
+                }
+                MetricTile(
+                    label = stringResource(R.string.stat_packet_loss),
+                    value = lossStr,
+                    sub = "${uiState.packetsDropped} dropped",
+                    valueColor = lossColor,
+                    modifier = Modifier.weight(1f)
+                )
+
+                val isActivelySending = uiState.isRunning && !uiState.isPaused &&
+                    (!uiState.pushToTalkEnabled || uiState.isPttPressed)
+                val rateStr = if (isActivelySending) {
+                    if (uiState.packetRate > 0f) String.format(Locale.US, "%.1f", uiState.packetRate) else "100.0"
+                } else "0.0"
+                MetricTile(
+                    label = stringResource(R.string.stat_stream_rate),
+                    value = rateStr,
+                    sub = "pkt/sec",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val mb = uiState.bytesSent / (1024f * 1024f)
+                val transferredVal = when {
+                    uiState.bytesSent == 0L && !uiState.isRunning -> "0.00"
+                    else -> String.format(Locale.US, "%.2f", mb)
+                }
+                MetricTile(
+                    label = stringResource(R.string.stat_transferred),
+                    value = "$transferredVal MB",
+                    sub = String.format(Locale.US, "%,d pkts", uiState.packetsSent),
+                    modifier = Modifier.weight(1f)
+                )
+
+                val bitrateVal = if (uiState.isRunning && !uiState.isPaused &&
+                    (!uiState.pushToTalkEnabled || uiState.isPttPressed)
+                ) {
+                    String.format(Locale.US, "%d", nominalKbps)
+                } else "0"
+                MetricTile(
+                    label = stringResource(R.string.stat_bitrate),
+                    value = bitrateVal,
+                    sub = "kbps",
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun StatusAudioSection(
+    uiState: PhoneMicUiState,
+    voiceChatState: VoiceChatUiState,
     sampleRateHz: Int,
     audioFormatLabel: String,
     channelLabel: String,
@@ -305,24 +399,45 @@ private fun StatusAudioSection(
     wireProtocol: String,
     selectedMicName: String
 ) {
-    val sampleRateLabel = remember(sampleRateHz) { String.format(Locale.US, "%,d Hz", sampleRateHz) }
+    val activeRate = if (voiceChatState.inRoom) 16000 else sampleRateHz
+    val activeFormat = if (voiceChatState.inRoom) "PCM 16-bit" else audioFormatLabel
+    val activeChannel = if (voiceChatState.inRoom) "Mono (1 ch)" else channelLabel
     val bufferLabel = remember(payloadBytes) { "10 ms ($payloadBytes B)" }
+    val activeBufferLabel = if (voiceChatState.inRoom) "10 ms (320 B)" else bufferLabel
+    val sampleRateLabel = remember(activeRate) { String.format(Locale.US, "%,d Hz", activeRate) }
     StatusSectionCard(
         title = stringResource(R.string.status_section_audio),
         icon = Icons.Default.GraphicEq,
         tag = "status_section_audio"
     ) {
         StatusSpecRow(label = "Sampling Rate", value = sampleRateLabel)
-        StatusSpecRow(label = "Audio Format", value = audioFormatLabel)
-        StatusSpecRow(label = "Channels", value = channelLabel)
-        StatusSpecRow(label = "Packet Buffer", value = bufferLabel)
-        StatusSpecRow(label = "Protocol", value = wireProtocol)
+        StatusSpecRow(label = "Audio Format", value = activeFormat)
+        StatusSpecRow(label = "Channels", value = activeChannel)
+        StatusSpecRow(label = "Packet Buffer", value = activeBufferLabel)
+        if (voiceChatState.inRoom) {
+            val micStateText = when {
+                voiceChatState.isMuted -> "Muted"
+                voiceChatState.isPttEnabled && voiceChatState.isPttPressed -> "PTT Talking"
+                voiceChatState.isPttEnabled -> "PTT Ready"
+                else -> "Live"
+            }
+            StatusSpecRow(label = "Protocol", value = "UDP (PMVA + PMV*)")
+            StatusSpecRow(label = "Mic State", value = micStateText)
+            StatusSpecRow(
+                label = "Speaker Output",
+                value = if (voiceChatState.isDeafened) "Muted (Deafened)" else "Active"
+            )
+            StatusSpecRow(label = "Mic Gain", value = String.format(Locale.US, "%.1fx", uiState.gain))
+        } else {
+            StatusSpecRow(label = "Protocol", value = wireProtocol)
+        }
         StatusSpecRow(label = "Input Device", value = selectedMicName)
     }
 }
 
 @Composable
 private fun StatusDeviceSection(
+    voiceChatState: VoiceChatUiState,
     targetReceiverText: String,
     elapsedSeconds: Long
 ) {
@@ -332,11 +447,46 @@ private fun StatusDeviceSection(
         tag = "status_section_device"
     ) {
         StatusSpecRow(label = "Device Model", value = DeviceProfile.deviceDisplayName)
-        StatusSpecRow(label = "Platform OS", value = DeviceProfile.osDisplayName)
-        StatusSpecRow(label = "Chipset / SoC", value = DeviceProfile.chipsetDisplayName)
-        StatusSpecRow(label = "Target Receiver", value = targetReceiverText)
-        StatusSpecRow(label = "Session Timer", value = formatElapsedHms(elapsedSeconds))
-        StatusSpecRow(label = "Receiver Version", value = "v${BuildConfig.VERSION_NAME}")
+        if (voiceChatState.inRoom) {
+            StatusSpecRow(
+                label = "Room Endpoint",
+                value = "${voiceChatState.activeHostIp}:${voiceChatState.activePort}"
+            )
+            StatusSpecRow(
+                label = "Room Visibility",
+                value = if (voiceChatState.activeRoomVisible) "Visible on LAN" else "Hidden Room"
+            )
+            StatusSpecRow(
+                label = "Room Access",
+                value = if (voiceChatState.activeHasPassword) "Password Locked" else "Open"
+            )
+            StatusSpecRow(
+                label = "Room Timer",
+                value = formatElapsedHms(voiceChatState.elapsedSeconds)
+            )
+            voiceChatState.peers.forEach { peer ->
+                key(peer.peerId) {
+                    val summary = buildString {
+                        append(if (peer.isHost) "HOST" else if (peer.isSelf) "YOU" else "PEER")
+                        append(" • ")
+                        append(if (peer.muted || peer.locallyMuted) "MUTED" else "LIVE")
+                        if (!peer.isSelf && !peer.locallyMuted && peer.localVolume < 0.99f) {
+                            append(" • ${(peer.localVolume * 100f).roundToInt()}%")
+                        }
+                    }
+                    StatusSpecRow(
+                        label = peer.nickname,
+                        value = summary
+                    )
+                }
+            }
+        } else {
+            StatusSpecRow(label = "Platform OS", value = DeviceProfile.osDisplayName)
+            StatusSpecRow(label = "Chipset / SoC", value = DeviceProfile.chipsetDisplayName)
+            StatusSpecRow(label = "Target Receiver", value = targetReceiverText)
+            StatusSpecRow(label = "Session Timer", value = formatElapsedHms(elapsedSeconds))
+            StatusSpecRow(label = "Receiver Version", value = "v${BuildConfig.VERSION_NAME}")
+        }
     }
 }
 
@@ -450,8 +600,12 @@ private fun StatusSpecRow(label: String, value: String) {
             Text(
                 text = label,
                 color = colors.textSecondary,
-                fontSize = 12.sp
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = value,
                 color = colors.textPrimary,

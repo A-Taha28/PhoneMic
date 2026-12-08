@@ -6,8 +6,6 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,8 +22,10 @@ import androidx.compose.material.icons.filled.ElectricBolt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -49,14 +49,20 @@ fun BatteryOptimizationBanner(
     val isPocoOrXiaomi = DeviceProfile.isXiaomiOrPoco
 
     AnimatedVisibility(visible = !isIgnored, modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.statusWarning.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
-                .border(1.dp, colors.statusWarning.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        OutlinedCard(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.outlinedCardColors(
+                containerColor = colors.statusWarning.copy(alpha = 0.12f)
+            ),
+            border = BorderStroke(1.dp, colors.statusWarning.copy(alpha = 0.5f))
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -150,6 +156,7 @@ fun BatteryOptimizationBanner(
                     }
                 }
             }
+        }
         }
     }
 }

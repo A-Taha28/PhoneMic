@@ -464,7 +464,7 @@ class FlatButton(_ButtonBase):
         self.style_name = None
         self.set_style(old)
         if not self._enabled:
-            self.set_enabled(False)
+            self.set_enabled(False, force=True)
 
     def set_style(self, style):
         if style != self.style_name:
@@ -482,18 +482,21 @@ class FlatButton(_ButtonBase):
         if self.cget("text") != text:
             self.configure(text=text)
 
-    def set_enabled(self, enabled):
-        self._enabled = bool(enabled)
+    def set_enabled(self, enabled, force=False):
+        flag = bool(enabled)
+        if not force and flag == self._enabled:
+            return
+        self._enabled = flag
         bg, hover, fg = self._colors()
         if HAS_CTK:
-            self.configure(state="normal" if enabled else "disabled",
-                           fg_color=bg, hover_color=hover, text_color=fg if enabled else T.DIM)
+            self.configure(state="normal" if flag else "disabled",
+                           fg_color=bg, hover_color=hover, text_color=fg if flag else T.DIM)
             try:
-                self.configure(cursor="hand2" if enabled else "arrow")
+                self.configure(cursor="hand2" if flag else "arrow")
             except Exception:
                 pass
         else:
-            self.configure(bg=bg, fg=fg if enabled else T.DIM, cursor="hand2" if enabled else "arrow")
+            self.configure(bg=bg, fg=fg if flag else T.DIM, cursor="hand2" if flag else "arrow")
 
 
 _ToggleBase = tk.Canvas
@@ -631,12 +634,14 @@ class Slider(tk.Canvas):
         self.value = self._clamp(value)
         self._enabled = True
         self._hovering = False
+        self._dragging = False
         self._draw_key = None
         self.bind("<Configure>", lambda e: self._draw())
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
         self.bind("<Button-1>", self._down)
         self.bind("<B1-Motion>", self._drag)
+        self.bind("<ButtonRelease-1>", self._release)
         self.bind("<Double-Button-1>", self._reset)
         self.bind("<MouseWheel>", self._wheel)
         self.bind("<Button-4>", lambda e: self._nudge(1))
@@ -717,12 +722,16 @@ class Slider(tk.Canvas):
 
     def _down(self, e):
         if self._enabled:
+            self._dragging = True
             self.focus_set()
             self._from_x(e.x)
 
     def _drag(self, e):
         if self._enabled:
             self._from_x(e.x)
+
+    def _release(self, _e=None):
+        self._dragging = False
 
     def _reset(self, _e=None):
         if self._enabled:
@@ -974,13 +983,14 @@ class TextInput(_EntryBase):
     """Rounded Obsidian single-line text input backed by CTkEntry (with tk.Entry fallback)."""
 
     def __init__(self, master, textvariable=None, width=20, placeholder="", size=10, weight="normal",
-                 display=False, justify="left", show_border=True, bg=None):
+                 display=False, justify="left", show_border=True, bg=None, show=""):
         self._bg = bg or T.SURFACE2
         self._show_border = bool(show_border)
         self._enabled = True
         self._custom_text_color = None
         if HAS_CTK:
             px_w = dp(max(52, int(width * 8.5)))
+            extra = {"show": show} if show else {}
             super().__init__(
                 master,
                 textvariable=textvariable,
@@ -995,8 +1005,10 @@ class TextInput(_EntryBase):
                 placeholder_text_color=T.DIM,
                 font=font(size, weight, display),
                 justify=justify,
+                **extra,
             )
         else:
+            extra = {"show": show} if show else {}
             super().__init__(
                 master,
                 textvariable=textvariable,
@@ -1011,6 +1023,7 @@ class TextInput(_EntryBase):
                 highlightbackground=T.BORDER,
                 highlightcolor=T.ACCENT,
                 bd=0,
+                **extra,
             )
 
     def set_text_color(self, color):
@@ -1124,15 +1137,23 @@ class SurfaceBox(_FrameBase):
             super().__init__(master, bg=self._box_bg, highlightthickness=1,
                              highlightbackground=self._box_border, highlightcolor=self._box_border, bd=0, **kw)
 
-    def refresh_theme(self, bg=None, border=None):
-        if bg:
-            self._box_bg = bg
-        if border:
-            self._box_border = border
+    def set_colors(self, bg=None, border=None, force=False):
+        nxt_bg = bg or self._box_bg
+        nxt_border = border or self._box_border
+        if not force and nxt_bg == self._box_bg and nxt_border == self._box_border:
+            return
+        self._box_bg = nxt_bg
+        self._box_border = nxt_border
         if HAS_CTK:
             self.configure(fg_color=self._box_bg, border_color=self._box_border)
         else:
-            self.configure(bg=self._box_bg, highlightbackground=self._box_border)
+            self.configure(bg=self._box_bg, highlightbackground=self._box_border, highlightcolor=self._box_border)
+
+    def set_border(self, border):
+        self.set_colors(border=border)
+
+    def refresh_theme(self, bg=None, border=None):
+        self.set_colors(bg=bg, border=border, force=True)
 
 
 class PillBadge(_FrameBase):
@@ -1143,6 +1164,7 @@ class PillBadge(_FrameBase):
         self._badge_fg = fg or T.TEXT
         self._badge_bg = bg or T.SURFACE2
         self._badge_border = border or T.BORDER
+        self._badge_key = (text, self._badge_fg, self._badge_bg, self._badge_border)
         if HAS_CTK:
             super().__init__(master, fg_color=self._badge_bg, corner_radius=dp(corner),
                              border_width=1, border_color=self._badge_border)
@@ -1154,21 +1176,27 @@ class PillBadge(_FrameBase):
                                font=font(size, "bold" if bold else "normal", display), **lbl_kw)
         self._label.pack(padx=dp(padx), pady=dp(pady))
 
-    def set_badge(self, text, fg=None, bg=None, border=None):
-        if fg:
-            self._badge_fg = fg
-        if bg:
-            self._badge_bg = bg
-        if border:
-            self._badge_border = border
-        if HAS_CTK:
-            self.configure(fg_color=self._badge_bg, border_color=self._badge_border)
-        else:
-            self.configure(bg=self._badge_bg, highlightbackground=self._badge_border)
+    def set_badge(self, text, fg=None, bg=None, border=None, force=False):
+        nxt_fg = fg or self._badge_fg
+        nxt_bg = bg or self._badge_bg
+        nxt_border = border or self._badge_border
+        key = (text, nxt_fg, nxt_bg, nxt_border)
+        if not force and key == self._badge_key:
+            return
+        box_changed = force or (nxt_bg != self._badge_bg) or (nxt_border != self._badge_border)
+        self._badge_key = key
+        self._badge_fg = nxt_fg
+        self._badge_bg = nxt_bg
+        self._badge_border = nxt_border
+        if box_changed:
+            if HAS_CTK:
+                self.configure(fg_color=self._badge_bg, border_color=self._badge_border)
+            else:
+                self.configure(bg=self._badge_bg, highlightbackground=self._badge_border)
         self._label.configure(text=text, fg=self._badge_fg, bg=self._badge_bg)
 
     def refresh_theme(self, fg=None, bg=None, border=None):
-        self.set_badge(self._label.cget("text"), fg=fg, bg=bg, border=border)
+        self.set_badge(self._label.cget("text"), fg=fg, bg=bg, border=border, force=True)
 
 
 _ComboBase = ctk.CTkOptionMenu if HAS_CTK else ttk.Combobox
@@ -1620,6 +1648,12 @@ def draw_icon(c, name, color, size):
         c.create_rectangle(7 * k, 2 * k, 13 * k, 12 * k, outline=color, width=w)
         c.create_arc(4 * k, 6 * k, 16 * k, 16 * k, start=200, extent=140, style="arc", outline=color, width=w)
         c.create_line(10 * k, 15 * k, 10 * k, 18 * k, fill=color, width=w)
+    elif name == "voicechat":
+        # Two connected speakers in a live voice room
+        c.create_oval(3.2 * k, 4.0 * k, 9.2 * k, 10.0 * k, outline=color, width=w)
+        c.create_arc(1.8 * k, 11.2 * k, 10.6 * k, 19.2 * k, start=10, extent=160, style="arc", outline=color, width=w)
+        c.create_oval(11.6 * k, 5.2 * k, 16.4 * k, 10.0 * k, outline=color, width=w)
+        c.create_arc(10.0 * k, 11.6 * k, 18.2 * k, 18.6 * k, start=0, extent=135, style="arc", outline=color, width=w)
     elif name == "cat":
         ww = max(1, int(round(1.15 * k)))
         c.create_polygon(

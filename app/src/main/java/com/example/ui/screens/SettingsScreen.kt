@@ -1319,6 +1319,8 @@ private fun CustomThemeColorPickerDialog(
                             rowSwatches.forEach { swatchArgb ->
                                 val swatchColor = Color(swatchArgb.toInt())
                                 val swatchHex = formatColorHex(swatchArgb)
+                                val isMatch = (activeColorLong and 0x00FFFFFFL) == (swatchArgb and 0x00FFFFFFL)
+                                val checkTint = if (swatchColor.luminance() > 0.42f) Color(0xFF09090B) else Color.White
                                 Box(
                                     modifier = Modifier
                                         .size(48.dp)
@@ -1335,9 +1337,23 @@ private fun CustomThemeColorPickerDialog(
                                     Surface(
                                         shape = CircleShape,
                                         color = swatchColor,
-                                        border = BorderStroke(1.5.dp, colors.border),
-                                        modifier = Modifier.size(30.dp)
-                                    ) {}
+                                        border = BorderStroke(
+                                            width = if (isMatch) 2.5.dp else 1.5.dp,
+                                            color = if (isMatch) colors.textPrimary else colors.border
+                                        ),
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        if (isMatch) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = "Selected swatch",
+                                                    tint = checkTint,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

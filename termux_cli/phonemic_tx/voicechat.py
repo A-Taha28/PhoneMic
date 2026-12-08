@@ -37,6 +37,7 @@ from .vc_protocol import (
     discover_rooms,
     encode_ctrl_packet,
     mix_pcm16_frames,
+    normalize_platform_id,
     open_playback_stream,
     pack_vc_audio,
     unpack_vc_audio,
@@ -72,6 +73,7 @@ class VoiceChatConfig:
     no_audio: bool = False
     gate_db: float | None = None
     discover_timeout: float = 1.6
+    platform: str = ""
 
 
 @dataclass
@@ -90,6 +92,7 @@ class _PeerRecord:
     level_db: float = -60.0
     rx_packets: int = 0
     tx_packets: int = 0
+    platform: str = "unknown"
 
 
 class VoiceChatSession:
@@ -109,9 +112,16 @@ class VoiceChatSession:
         self.cfg.mode = "voicechat"
         self.cfg.room_name = (cfg.room_name or "room-1").strip()[:32]
         self.cfg.nickname = (cfg.nickname or default_nickname()).strip()[:28]
-        if not self.cfg.device_model:
+        env = None
+        if not self.cfg.device_model or not self.cfg.platform:
             env = inspect_environment(auto_start_pulse=False, include_termux_telemetry=False)
+        if not self.cfg.device_model:
             self.cfg.device_model = env.device_model or ("Termux" if env.is_termux else os.uname().sysname)
+        detected_platform = (
+            self.cfg.platform
+            or ("termux" if (env and env.is_termux) else ("windows" if sys.platform.startswith("win") else "linux"))
+        )
+        self._platform_id = normalize_platform_id(detected_platform, self.cfg.device_model)
 
         self._capture_factory = capture_factory
         self._playback_factory = playback_factory
@@ -186,6 +196,7 @@ class VoiceChatSession:
                 is_host=True,
                 talking=self._talking,
                 muted=self._muted,
+                platform=self._platform_id,
             )
         else:
             sock.bind(("0.0.0.0", 0))
@@ -250,6 +261,7 @@ class VoiceChatSession:
                 "room_name": self.cfg.room_name,
                 "nickname": self.cfg.nickname,
                 "device_model": self.cfg.device_model,
+                "platform": self._platform_id,
                 "mode": self.cfg.mode,
                 "proof": proof,
             },
@@ -486,6 +498,7 @@ class VoiceChatSession:
                     "peer_id": rec.peer_id,
                     "nickname": rec.nickname,
                     "device_model": rec.device_model,
+                    "platform": rec.platform,
                     "ip": rec.ip,
                     "mode": rec.mode,
                     "is_host": rec.is_host,
@@ -512,11 +525,13 @@ class VoiceChatSession:
                 rec = self._peers.get(pid)
                 rx_cnt = rec.rx_packets if rec is not None else int(item.get("rx_packets") or 0)
                 lvl = rec.level_db if (rec is not None and time.monotonic() - rec.last_audio_at <= self.ACTIVE_SPEAKER_HOLD_SEC) else float(item.get("level_db") or -60.0)
+                dev = str(item.get("device_model") or "")
+                plat = self._platform_id if is_self else normalize_platform_id(str(item.get("platform") or ""), dev)
                 parsed.append(
                     PeerInfo(
                         peer_id=pid,
                         nickname=str(item.get("nickname") or "Peer"),
-                        device_model=str(item.get("device_model") or ""),
+                        device_model=dev,
                         ip=str(item.get("ip") or ""),
                         mode=str(item.get("mode") or "voicechat"),
                         is_host=bool(item.get("is_host", False)),
@@ -528,6 +543,7 @@ class VoiceChatSession:
                         rx_packets=rx_cnt,
                         tx_packets=self._packets_tx if is_self else int(item.get("tx_packets") or 0),
                         last_seen_ago_ms=0 if is_self else int(item.get("last_seen_ago_ms") or 0),
+                        platform=plat,
                     )
                 )
             self._remote_peers_snapshot = parsed
@@ -557,6 +573,7 @@ class VoiceChatSession:
                         rx_packets=r["rx_packets"],
                         tx_packets=r["tx_packets"],
                         last_seen_ago_ms=r["last_seen_ago_ms"],
+                        platform=str(r.get("platform") or self._platform_id),
                     )
                     for r in roster
                 ]
@@ -689,9 +706,11 @@ class VoiceChatSession:
                     "room_id": self._room_id,
                     "room_name": self.cfg.room_name,
                     "has_password": bool(self.cfg.password),
+                    "is_visible": True,
                     "nonce": nonce,
                     "host_name": self.cfg.nickname,
                     "host_device": self.cfg.device_model,
+                    "host_platform": self._platform_id,
                     "peer_count": count,
                     "mode_hint": mode_hint,
                 },
@@ -732,6 +751,7 @@ class VoiceChatSession:
             pid = int(payload.get("peer_id") or 0) or (secrets.randbits(31) or 2)
             nick = str(payload.get("nickname") or addr[0]).strip()[:28]
             dev = str(payload.get("device_model") or "").strip()[:28]
+            plat = normalize_platform_id(str(payload.get("platform") or ""), dev)
             with self._lock:
                 self._peers[pid] = _PeerRecord(
                     peer_id=pid,
@@ -744,6 +764,7 @@ class VoiceChatSession:
                     talking=True,
                     muted=False,
                     last_seen=now,
+                    platform=plat,
                 )
                 self._add_event_locked(f"{nick} joined ({addr[0]})")
                 roster, active_id, active_name = self._compute_host_roster_locked(now)
@@ -780,6 +801,7 @@ class VoiceChatSession:
                 if rec is None:
                     nick = str(payload.get("nickname") or addr[0]).strip()[:28]
                     dev = str(payload.get("device_model") or "").strip()[:28]
+                    plat = normalize_platform_id(str(payload.get("platform") or ""), dev)
                     muted = bool(payload.get("muted", False))
                     self._peers[pid] = _PeerRecord(
                         peer_id=pid,
@@ -792,6 +814,7 @@ class VoiceChatSession:
                         talking=not muted,
                         muted=muted,
                         last_seen=now,
+                        platform=plat,
                     )
                     self._add_event_locked(f"{nick} re-synced ({addr[0]})")
                     self._sync_dirty = True
@@ -804,6 +827,8 @@ class VoiceChatSession:
                     rec.mode = "voicechat"
                     if payload.get("nickname"):
                         rec.nickname = str(payload["nickname"])[:28]
+                    if payload.get("platform"):
+                        rec.platform = normalize_platform_id(str(payload.get("platform") or ""), rec.device_model)
             return
 
         if magic == CTRL_LEAVE:
@@ -894,6 +919,7 @@ class VoiceChatSession:
                                 "peer_id": self._self_peer_id,
                                 "nickname": self.cfg.nickname,
                                 "device_model": self.cfg.device_model,
+                                "platform": self._platform_id,
                                 "mode": self.cfg.mode,
                                 "talking": self._talking,
                                 "muted": self._muted,

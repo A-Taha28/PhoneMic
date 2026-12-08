@@ -2,7 +2,7 @@
 ; Easiest: run installer\build_installer.bat, which builds the program folder first and then calls the compiler.
 
 #define AppName "PhoneMic Receiver"
-#define AppVersion "1.4.3"
+#define AppVersion "1.4.4"
 #define AppExe "PhoneMicReceiver.exe"
 #define AppPort "5001"
 

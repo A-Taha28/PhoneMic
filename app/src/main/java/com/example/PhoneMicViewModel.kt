@@ -20,20 +20,31 @@ import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioFormatOption
 import com.example.audio.AudioProtocol
 import com.example.audio.InputMicDevice
 import com.example.audio.VisualizerSnapshot
 import com.example.audio.VisualizerStyle
 import com.example.ui.theme.AppPaletteStyle
+import com.example.ui.voicechat.AndroidVoiceChatAudioBackend
+import com.example.ui.voicechat.VoiceChatAudioEngine
+import com.example.ui.voicechat.VoiceChatDiscoveredRoom
+import com.example.ui.voicechat.VoiceChatLanCoordinator
+import com.example.ui.voicechat.VoiceChatLobbyMode
+import com.example.ui.voicechat.VoiceChatPeer
+import com.example.ui.voicechat.VoiceChatRole
+import com.example.ui.voicechat.VoiceChatUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.util.regex.Pattern
 import kotlin.math.max
 
 enum class MainTab {
+    VOICE_CHAT,
     STATUS,
     HOME,
     SETTINGS
@@ -155,6 +166,9 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         private const val PREF_PALETTE_STYLE = "palette_style"
         private const val PREF_CUSTOM_THEME_COLOR = "custom_theme_color_argb"
         private const val PREF_HORIZONTAL_NAV_MODE = "horizontal_nav_mode"
+        private const val PREF_VC_NICKNAME = "vc_nickname"
+        private const val PREF_VC_PORT = "vc_port"
+        private const val PREF_VC_ROOM_VISIBLE = "vc_room_visible"
 
         private val IPV4_PATTERN = Pattern.compile(
             "^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$"
@@ -172,12 +186,20 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
     private val _visualizerSnapshot = MutableStateFlow(VisualizerSnapshot())
     val visualizerSnapshot: StateFlow<VisualizerSnapshot> = _visualizerSnapshot.asStateFlow()
 
+    private val vcCoordinator = VoiceChatLanCoordinator(application)
+    private val vcAudioEngine = VoiceChatAudioEngine(AndroidVoiceChatAudioBackend(application))
+    private val vcPeerAudioControls = java.util.concurrent.ConcurrentHashMap<Int, Pair<Boolean, Float>>()
+    private val _voiceChatState = MutableStateFlow(loadInitialVoiceChatState())
+    val voiceChatState: StateFlow<VoiceChatUiState> = _voiceChatState.asStateFlow()
+
     private var phoneMicService: PhoneMicService? = null
     private var serviceBound = false
     private var autoStartTriggered = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var elapsedTickerRunning = false
+    private var vcElapsedTickerRunning = false
+    private var vcStartedAtElapsedMs = 0L
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -197,6 +219,18 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(elapsedSeconds = sec) }
             }
             if (elapsedTickerRunning) {
+                uiHandler.postDelayed(this, 1000L)
+            }
+        }
+    }
+
+    private val vcElapsedTicker = object : Runnable {
+        override fun run() {
+            if (_voiceChatState.value.inRoom && vcStartedAtElapsedMs > 0L) {
+                val sec = max(0L, (SystemClock.elapsedRealtime() - vcStartedAtElapsedMs) / 1000L)
+                _voiceChatState.update { it.copy(elapsedSeconds = sec) }
+            }
+            if (vcElapsedTickerRunning) {
                 uiHandler.postDelayed(this, 1000L)
             }
         }
@@ -352,6 +386,20 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
+    private fun loadInitialVoiceChatState(): VoiceChatUiState {
+        val defaultNick = DeviceProfile.deviceDisplayName.take(28)
+        val savedNick = prefs.getString(PREF_VC_NICKNAME, defaultNick)?.trim().orEmpty().ifEmpty { defaultNick }
+        val savedVcPort = prefs.getString(PREF_VC_PORT, VoiceChatLanCoordinator.DEFAULT_VC_PORT.toString())
+            ?: VoiceChatLanCoordinator.DEFAULT_VC_PORT.toString()
+        val savedVisible = prefs.getBoolean(PREF_VC_ROOM_VISIBLE, true)
+        return VoiceChatUiState(
+            nickname = savedNick,
+            deviceModel = DeviceProfile.deviceDisplayName,
+            portInput = savedVcPort,
+            makeRoomVisible = savedVisible
+        )
+    }
+
     fun bindService(context: Context) {
         if (!serviceBound) {
             val intent = Intent(context, PhoneMicService::class.java)
@@ -489,6 +537,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         if (_uiState.value.gain == newGain) return
         _uiState.update { it.copy(gain = newGain) }
         phoneMicService?.setGain(newGain)
+        vcAudioEngine.setMicGain(newGain)
         prefs.edit().putFloat(PREF_GAIN, newGain).apply()
     }
 
@@ -526,6 +575,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
     fun setVisualizerEnabled(enabled: Boolean) {
         _uiState.update { it.copy(visualizerEnabled = enabled) }
         phoneMicService?.setVisualizerEnabled(enabled)
+        vcAudioEngine.setVisualizerEnabled(enabled)
         if (!enabled) {
             _visualizerSnapshot.value = VisualizerSnapshot()
         }
@@ -911,8 +961,646 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // =========================================================================
+    // Voice Chat UI State & LAN Discovery / Room Controls
+    // =========================================================================
+
+    private val vcAudioEngineCallbacks = object : VoiceChatAudioEngine.Callbacks {
+        override fun onOutboundAudioPacket(packetBytes: ByteArray, rmsDb: Float) {
+            vcCoordinator.sendAudioPacket(packetBytes, rmsDb)
+        }
+
+        override fun onLocalMicTelemetry(peakDb: Float, rmsDb: Float, snapshot: VisualizerSnapshot?) {
+            _audioDb.value = peakDb
+            if (_uiState.value.visualizerEnabled && snapshot != null) {
+                _visualizerSnapshot.value = snapshot
+            }
+        }
+
+        override fun onEngineWarning(message: String) {
+            _voiceChatState.update { current ->
+                if (!current.inRoom) current else current.copy(roomStatusText = message)
+            }
+        }
+    }
+
+    private val vcSessionCallbacks = object : VoiceChatLanCoordinator.SessionCallbacks {
+        override fun onPeersUpdated(peers: List<VoiceChatPeer>, activeSpeakerName: String) {
+            _voiceChatState.update { current ->
+                if (!current.inRoom) return@update current
+                val merged = mergePeerAudioControls(peers)
+                current.copy(
+                    peers = merged,
+                    activeSpeakerName = activeSpeakerName
+                )
+            }
+        }
+
+        override fun onRoomClosed(reason: String) {
+            vcAudioEngine.stop()
+            stopVcElapsedTicker()
+            vcPeerAudioControls.clear()
+            _voiceChatState.update { current ->
+                current.copy(
+                    inRoom = false,
+                    peers = emptyList(),
+                    activeRoomId = "",
+                    activeRoomName = "",
+                    isPttPressed = false,
+                    elapsedSeconds = 0L,
+                    lobbyError = reason
+                )
+            }
+        }
+
+        override fun onHostBindingNotice(boundPort: Int?, localIp: String) {
+            _voiceChatState.update { current ->
+                if (!current.inRoom) return@update current
+                val status = if (boundPort != null) {
+                    if (current.activeRoomVisible) {
+                        "Visible on LAN ($localIp:$boundPort)"
+                    } else {
+                        "Hidden room ($localIp:$boundPort) • Join by exact name"
+                    }
+                } else {
+                    "Local room ready (LAN port unavailable)"
+                }
+                current.copy(
+                    activeHostIp = localIp,
+                    activePort = boundPort ?: current.activePort,
+                    roomStatusText = status
+                )
+            }
+        }
+
+        override fun onAudioPacketReceived(senderPeerId: Int, pcm16: ByteArray, levelDb: Float) {
+            vcAudioEngine.pushIncomingAudio(senderPeerId, pcm16)
+        }
+
+        override fun onRoomVisibilityUpdated(isVisible: Boolean) {
+            _voiceChatState.update { current ->
+                if (!current.inRoom || current.role == VoiceChatRole.HOST || current.activeRoomVisible == isVisible) {
+                    current
+                } else {
+                    current.copy(activeRoomVisible = isVisible)
+                }
+            }
+        }
+    }
+
+    fun setVoiceChatLobbyMode(mode: VoiceChatLobbyMode) {
+        _voiceChatState.update { it.copy(lobbyMode = mode, lobbyError = null) }
+    }
+
+    fun setVoiceChatNickname(nickname: String) {
+        val clean = nickname.take(28)
+        val trimmed = clean.trim().ifEmpty { DeviceProfile.deviceDisplayName.take(28) }
+        _voiceChatState.update { current ->
+            val updatedPeers = if (current.inRoom) {
+                current.peers.map { p -> if (p.isSelf) p.copy(nickname = trimmed) else p }
+            } else {
+                current.peers
+            }
+            current.copy(
+                nickname = trimmed,
+                peers = updatedPeers
+            )
+        }
+        prefs.edit().putString(PREF_VC_NICKNAME, trimmed).apply()
+        if (_voiceChatState.value.inRoom) {
+            vcCoordinator.updateSelfNickname(trimmed)
+        }
+    }
+
+    fun setVoiceChatJoinRoomName(name: String) {
+        _voiceChatState.update { it.copy(joinRoomName = name.take(32), lobbyError = null) }
+    }
+
+    fun setVoiceChatJoinPassword(password: String) {
+        _voiceChatState.update { it.copy(joinPassword = password.take(48), lobbyError = null) }
+    }
+
+    fun setVoiceChatMakeRoomName(name: String) {
+        _voiceChatState.update { it.copy(makeRoomName = name.take(32), lobbyError = null) }
+    }
+
+    fun setVoiceChatMakePassword(password: String) {
+        _voiceChatState.update { it.copy(makePassword = password.take(48), lobbyError = null) }
+    }
+
+    fun setVoiceChatMakeRoomVisible(visible: Boolean) {
+        _voiceChatState.update { it.copy(makeRoomVisible = visible) }
+        prefs.edit().putBoolean(PREF_VC_ROOM_VISIBLE, visible).apply()
+    }
+
+    fun setVoiceChatShowDirectHostFields(show: Boolean) {
+        _voiceChatState.update { it.copy(showDirectHostFields = show) }
+    }
+
+    fun setVoiceChatHostIp(ip: String) {
+        _voiceChatState.update { it.copy(hostIpInput = ip.trim(), lobbyError = null) }
+    }
+
+    fun setVoiceChatPort(port: String) {
+        val clean = port.filter { it.isDigit() }.take(5)
+        _voiceChatState.update { it.copy(portInput = clean, lobbyError = null) }
+        val parsed = clean.toIntOrNull()
+        if (parsed != null && parsed in 1..65535) {
+            prefs.edit().putString(PREF_VC_PORT, clean).apply()
+        }
+    }
+
+    private fun resolveVoiceChatPortOrError(portInput: String): Int? {
+        if (portInput.isBlank()) return VoiceChatLanCoordinator.DEFAULT_VC_PORT
+        val parsed = portInput.toIntOrNull()
+        return if (parsed != null && parsed in 1..65535) parsed else null
+    }
+
+    fun scanVoiceChatRooms() {
+        val state = _voiceChatState.value
+        if (state.isScanningRooms) return
+        val port = resolveVoiceChatPortOrError(state.portInput)
+        if (port == null) {
+            _voiceChatState.update { it.copy(lobbyError = "Port must be between 1 and 65535.") }
+            return
+        }
+
+        _voiceChatState.update {
+            it.copy(
+                isScanningRooms = true,
+                lobbyError = null,
+                scanStatusMessage = "Scanning Wi-Fi & USB for visible rooms…"
+            )
+        }
+
+        viewModelScope.launch {
+            val rooms = vcCoordinator.discoverRooms(
+                port = port,
+                explicitHost = state.hostIpInput
+            )
+            _voiceChatState.update { current ->
+                current.copy(
+                    isScanningRooms = false,
+                    hasScannedOnce = true,
+                    nearbyRooms = rooms,
+                    scanStatusMessage = if (rooms.isEmpty()) {
+                        "No visible rooms found on LAN"
+                    } else {
+                        "Found ${rooms.size} visible room${if (rooms.size == 1) "" else "s"}"
+                    }
+                )
+            }
+        }
+    }
+
+    fun createVoiceChatRoom() {
+        val state = _voiceChatState.value
+        if (state.isConnecting) return
+
+        val port = resolveVoiceChatPortOrError(state.portInput)
+        if (port == null) {
+            _voiceChatState.update { it.copy(lobbyError = "Port must be between 1 and 65535.") }
+            return
+        }
+
+        if (_uiState.value.isRunning) {
+            stopStreaming(getApplication())
+        }
+
+        val roomName = state.makeRoomName.trim().ifEmpty { "room-1" }
+        val password = state.makePassword
+        val visible = state.makeRoomVisible
+        val nick = state.nickname.trim().ifEmpty { DeviceProfile.deviceDisplayName.take(28) }
+        val roomId = "vc-${VoiceChatLanCoordinator.randomHex(4)}"
+
+        prefs.edit()
+            .putString(PREF_VC_NICKNAME, nick)
+            .putString(PREF_VC_PORT, port.toString())
+            .putBoolean(PREF_VC_ROOM_VISIBLE, visible)
+            .apply()
+
+        val hostResult = vcCoordinator.startHosting(
+            roomId = roomId,
+            roomName = roomName,
+            password = password,
+            isVisible = visible,
+            port = port,
+            nickname = nick,
+            deviceModel = state.deviceModel,
+            callbacks = vcSessionCallbacks
+        )
+
+        vcPeerAudioControls.clear()
+        vcStartedAtElapsedMs = SystemClock.elapsedRealtime()
+        startVcElapsedTicker()
+
+        val appState = _uiState.value
+        vcAudioEngine.start(
+            roomTokenHex = hostResult.roomTokenHex,
+            selfPeerId = 1,
+            preferredMicId = appState.preferredMicId,
+            micGain = appState.gain,
+            micMuted = false,
+            deafened = false,
+            visualizerEnabled = appState.visualizerEnabled,
+            callbacks = vcAudioEngineCallbacks
+        )
+
+        _voiceChatState.update {
+            it.copy(
+                nickname = nick,
+                isConnecting = false,
+                lobbyError = null,
+                pendingJoinRoom = null,
+                promptPassword = "",
+                promptPasswordError = null,
+                inRoom = true,
+                role = VoiceChatRole.HOST,
+                activeRoomId = roomId,
+                activeRoomName = roomName,
+                activeHostIp = hostResult.localIp,
+                activePort = port,
+                activeHasPassword = password.isNotEmpty(),
+                activeRoomVisible = visible,
+                selfPeerId = 1,
+                isMuted = false,
+                isDeafened = false,
+                isPttPressed = false,
+                elapsedSeconds = 0L,
+                roomStatusText = if (visible) {
+                    "Visible on LAN (${hostResult.localIp}:$port)"
+                } else {
+                    "Hidden room (${hostResult.localIp}:$port) • Join by exact name"
+                },
+                activeSpeakerName = nick,
+                peers = hostResult.peers
+            )
+        }
+        syncVoiceChatEffectiveMic()
+    }
+
+    fun joinVoiceChatRoom() {
+        val state = _voiceChatState.value
+        val roomName = state.joinRoomName.trim()
+        if (roomName.isEmpty()) {
+            _voiceChatState.update { it.copy(lobbyError = "Please enter the room name to join.") }
+            return
+        }
+        performJoinRoom(
+            targetRoom = null,
+            roomName = roomName,
+            password = state.joinPassword,
+            fromPasswordDialog = false
+        )
+    }
+
+    fun onTapDiscoveredRoom(room: VoiceChatDiscoveredRoom) {
+        if (room.hasPassword) {
+            _voiceChatState.update {
+                it.copy(
+                    pendingJoinRoom = room,
+                    promptPassword = "",
+                    promptPasswordError = null,
+                    lobbyError = null
+                )
+            }
+        } else {
+            performJoinRoom(
+                targetRoom = room,
+                roomName = room.roomName,
+                password = "",
+                fromPasswordDialog = false
+            )
+        }
+    }
+
+    fun setPromptPassword(password: String) {
+        _voiceChatState.update {
+            it.copy(promptPassword = password.take(48), promptPasswordError = null)
+        }
+    }
+
+    fun dismissPasswordPrompt() {
+        _voiceChatState.update {
+            it.copy(pendingJoinRoom = null, promptPassword = "", promptPasswordError = null)
+        }
+    }
+
+    fun submitPasswordPrompt() {
+        val state = _voiceChatState.value
+        val room = state.pendingJoinRoom ?: return
+        if (state.promptPassword.isEmpty()) {
+            _voiceChatState.update { it.copy(promptPasswordError = "Please enter the room password.") }
+            return
+        }
+        performJoinRoom(
+            targetRoom = room,
+            roomName = room.roomName,
+            password = state.promptPassword,
+            fromPasswordDialog = true
+        )
+    }
+
+    private fun performJoinRoom(
+        targetRoom: VoiceChatDiscoveredRoom?,
+        roomName: String,
+        password: String,
+        fromPasswordDialog: Boolean
+    ) {
+        val state = _voiceChatState.value
+        if (state.isConnecting) return
+
+        val port = targetRoom?.port ?: resolveVoiceChatPortOrError(state.portInput)
+        if (port == null) {
+            _voiceChatState.update { it.copy(lobbyError = "Port must be between 1 and 65535.") }
+            return
+        }
+
+        val nick = state.nickname.trim().ifEmpty { DeviceProfile.deviceDisplayName.take(28) }
+        prefs.edit().putString(PREF_VC_NICKNAME, nick).apply()
+
+        _voiceChatState.update { it.copy(isConnecting = true, lobbyError = null, promptPasswordError = null) }
+
+        viewModelScope.launch {
+            when (val outcome = vcCoordinator.joinRoom(
+                targetRoom = targetRoom,
+                roomName = roomName,
+                password = password,
+                explicitHost = state.hostIpInput,
+                port = port,
+                nickname = nick,
+                deviceModel = state.deviceModel,
+                callbacks = vcSessionCallbacks
+            )) {
+                is VoiceChatLanCoordinator.JoinOutcome.Success -> {
+                    if (_uiState.value.isRunning) {
+                        stopStreaming(getApplication())
+                    }
+                    vcPeerAudioControls.clear()
+                    vcStartedAtElapsedMs = SystemClock.elapsedRealtime()
+                    startVcElapsedTicker()
+
+                    val appState = _uiState.value
+                    vcAudioEngine.start(
+                        roomTokenHex = outcome.roomTokenHex,
+                        selfPeerId = outcome.selfPeerId,
+                        preferredMicId = appState.preferredMicId,
+                        micGain = appState.gain,
+                        micMuted = false,
+                        deafened = false,
+                        visualizerEnabled = appState.visualizerEnabled,
+                        callbacks = vcAudioEngineCallbacks
+                    )
+
+                    _voiceChatState.update {
+                        it.copy(
+                            nickname = nick,
+                            isConnecting = false,
+                            lobbyError = null,
+                            pendingJoinRoom = null,
+                            promptPassword = "",
+                            promptPasswordError = null,
+                            inRoom = true,
+                            role = VoiceChatRole.CLIENT,
+                            activeRoomId = outcome.roomId,
+                            activeRoomName = outcome.roomName,
+                            activeHostIp = outcome.hostIp,
+                            activePort = outcome.port,
+                            activeHasPassword = outcome.hasPassword,
+                            activeRoomVisible = outcome.isVisible,
+                            selfPeerId = outcome.selfPeerId,
+                            isMuted = false,
+                            isDeafened = false,
+                            isPttPressed = false,
+                            elapsedSeconds = 0L,
+                            roomStatusText = "Connected to ${outcome.hostIp}:${outcome.port}",
+                            activeSpeakerName = outcome.activeSpeakerName,
+                            peers = outcome.peers
+                        )
+                    }
+                    syncVoiceChatEffectiveMic()
+                }
+                is VoiceChatLanCoordinator.JoinOutcome.Failure -> {
+                    _voiceChatState.update { current ->
+                        if (fromPasswordDialog && current.pendingJoinRoom != null) {
+                            current.copy(
+                                isConnecting = false,
+                                promptPasswordError = outcome.reason
+                            )
+                        } else {
+                            current.copy(
+                                isConnecting = false,
+                                lobbyError = outcome.reason
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun setActiveRoomVisible(visible: Boolean) {
+        val state = _voiceChatState.value
+        if (!state.inRoom || state.role != VoiceChatRole.HOST) return
+        val effectiveMuted = state.isMuted || (state.isPttEnabled && !state.isPttPressed)
+        vcCoordinator.updateHostSettings(isVisible = visible, isMuted = effectiveMuted)
+        _voiceChatState.update { current ->
+            current.copy(
+                activeRoomVisible = visible,
+                roomStatusText = if (visible) {
+                    "Visible on LAN (${current.activeHostIp}:${current.activePort})"
+                } else {
+                    "Hidden room (${current.activeHostIp}:${current.activePort}) • Join by exact name"
+                }
+            )
+        }
+    }
+
+    fun toggleVoiceChatMute() {
+        val state = _voiceChatState.value
+        if (!state.inRoom) return
+        val nextMuted = !state.isMuted
+        _voiceChatState.update { it.copy(isMuted = nextMuted) }
+        syncVoiceChatEffectiveMic()
+    }
+
+    fun setVoiceChatPttEnabled(enabled: Boolean) {
+        _voiceChatState.update { it.copy(isPttEnabled = enabled, isPttPressed = false) }
+        syncVoiceChatEffectiveMic()
+    }
+
+    fun setVoiceChatPttPressed(pressed: Boolean) {
+        _voiceChatState.update { current ->
+            if (!current.inRoom || !current.isPttEnabled || current.isPttPressed == pressed) {
+                return@update current
+            }
+            current.copy(isPttPressed = pressed)
+        }
+        syncVoiceChatEffectiveMic()
+    }
+
+    private fun syncVoiceChatEffectiveMic() {
+        val current = _voiceChatState.value
+        if (!current.inRoom) return
+        val effectiveMuted = current.isMuted || (current.isPttEnabled && !current.isPttPressed)
+        vcAudioEngine.setMicMuted(effectiveMuted)
+        if (current.role == VoiceChatRole.HOST) {
+            vcCoordinator.updateHostSettings(isVisible = current.activeRoomVisible, isMuted = effectiveMuted)
+        } else {
+            vcCoordinator.updateClientMuted(effectiveMuted)
+        }
+        _voiceChatState.update { latest ->
+            val updatedPeers = latest.peers.map { p ->
+                if (p.isSelf) {
+                    p.copy(
+                        muted = effectiveMuted,
+                        talking = !effectiveMuted,
+                        activeSpeaker = !effectiveMuted
+                    )
+                } else {
+                    p
+                }
+            }
+            val nextSpeaker = updatedPeers.firstOrNull { it.activeSpeaker }?.nickname ?: ""
+            latest.copy(
+                peers = updatedPeers,
+                activeSpeakerName = nextSpeaker
+            )
+        }
+    }
+
+    fun toggleVoiceChatDeafen() {
+        val state = _voiceChatState.value
+        if (!state.inRoom) return
+        val nextDeafened = !state.isDeafened
+        vcAudioEngine.setSpeakerDeafened(nextDeafened)
+        _voiceChatState.update { it.copy(isDeafened = nextDeafened) }
+    }
+
+    fun togglePeerLocallyMuted(peerId: Int) {
+        val state = _voiceChatState.value
+        if (!state.inRoom || peerId == state.selfPeerId) return
+        val existing = vcPeerAudioControls[peerId] ?: (false to 1.0f)
+        val nextMuted = !existing.first
+        vcPeerAudioControls[peerId] = nextMuted to existing.second
+        vcAudioEngine.setPeerAudioControl(peerId, nextMuted, existing.second)
+        _voiceChatState.update { current ->
+            current.copy(
+                peers = current.peers.map { p ->
+                    if (p.peerId == peerId) p.copy(locallyMuted = nextMuted) else p
+                }
+            )
+        }
+    }
+
+    fun setPeerLocalVolume(peerId: Int, volume: Float) {
+        val state = _voiceChatState.value
+        if (!state.inRoom || peerId == state.selfPeerId) return
+        val clamped = volume.coerceIn(0f, 1f)
+        val existing = vcPeerAudioControls[peerId] ?: (false to 1.0f)
+        val nextMuted = if (clamped > 0.01f && existing.first) false else existing.first
+        vcPeerAudioControls[peerId] = nextMuted to clamped
+        vcAudioEngine.setPeerAudioControl(peerId, nextMuted, clamped)
+        _voiceChatState.update { current ->
+            current.copy(
+                peers = current.peers.map { p ->
+                    if (p.peerId == peerId) {
+                        p.copy(locallyMuted = nextMuted, localVolume = clamped)
+                    } else {
+                        p
+                    }
+                }
+            )
+        }
+    }
+
+    fun kickVoiceChatPeer(peerId: Int) {
+        val state = _voiceChatState.value
+        if (!state.inRoom || state.role != VoiceChatRole.HOST || peerId == state.selfPeerId) return
+        vcPeerAudioControls.remove(peerId)
+        vcAudioEngine.removePeer(peerId)
+        val coordinatorResult = vcCoordinator.kickPeer(peerId)
+        _voiceChatState.update { current ->
+            val updatedPeers = coordinatorResult?.first ?: current.peers.filterNot { it.peerId == peerId }
+            val merged = mergePeerAudioControls(updatedPeers)
+            val nextSpeaker = coordinatorResult?.second
+                ?: merged.firstOrNull { it.activeSpeaker }?.nickname
+                ?: ""
+            current.copy(
+                peers = merged,
+                activeSpeakerName = nextSpeaker
+            )
+        }
+    }
+
+    fun leaveVoiceChatRoom() {
+        vcAudioEngine.stop()
+        vcCoordinator.stop()
+        stopVcElapsedTicker()
+        vcPeerAudioControls.clear()
+        _voiceChatState.update { current ->
+            current.copy(
+                inRoom = false,
+                isConnecting = false,
+                activeRoomId = "",
+                activeRoomName = "",
+                isPttPressed = false,
+                peers = emptyList(),
+                activeSpeakerName = "",
+                elapsedSeconds = 0L,
+                roomStatusText = ""
+            )
+        }
+    }
+
+    private fun mergePeerAudioControls(peers: List<VoiceChatPeer>): List<VoiceChatPeer> {
+        return peers.map { peer ->
+            val saved = vcPeerAudioControls[peer.peerId]
+            if (saved != null && !peer.isSelf) {
+                peer.copy(locallyMuted = saved.first, localVolume = saved.second)
+            } else {
+                peer
+            }
+        }
+    }
+
+    internal fun setDiscoveredRoomsForTest(rooms: List<VoiceChatDiscoveredRoom>) {
+        _voiceChatState.update {
+            it.copy(
+                nearbyRooms = rooms,
+                hasScannedOnce = true,
+                scanStatusMessage = if (rooms.isEmpty()) "No visible rooms found on LAN" else "Found ${rooms.size} visible rooms"
+            )
+        }
+    }
+
+    internal fun setVoiceChatPeersForTest(peers: List<VoiceChatPeer>) {
+        _voiceChatState.update { current ->
+            current.copy(
+                peers = mergePeerAudioControls(peers),
+                activeSpeakerName = peers.firstOrNull { it.activeSpeaker }?.nickname ?: ""
+            )
+        }
+    }
+
+    private fun startVcElapsedTicker() {
+        if (!vcElapsedTickerRunning) {
+            vcElapsedTickerRunning = true
+            uiHandler.post(vcElapsedTicker)
+        }
+    }
+
+    private fun stopVcElapsedTicker() {
+        vcElapsedTickerRunning = false
+        vcStartedAtElapsedMs = 0L
+        uiHandler.removeCallbacks(vcElapsedTicker)
+    }
+
     override fun onCleared() {
         stopElapsedTicker()
+        stopVcElapsedTicker()
+        vcAudioEngine.stop()
+        vcCoordinator.shutdown()
         try {
             prefs.unregisterOnSharedPreferenceChangeListener(overlayPrefListener)
         } catch (_: Exception) {}

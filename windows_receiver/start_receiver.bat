@@ -1,5 +1,5 @@
 @echo off
-title PhoneMic Windows Receiver v1.4.3
+title PhoneMic Windows Receiver v1.4.4
 color 0b
 
 :: 1. A compiled .exe next to this script wins

@@ -27,6 +27,10 @@ echo [*] Inbound TCP %PM_PORT% (all network profiles)
 netsh advfirewall firewall delete rule name="PhoneMic Receiver (TCP %PM_PORT%)" >nul 2>&1
 netsh advfirewall firewall add rule name="PhoneMic Receiver (TCP %PM_PORT%)" dir=in action=allow protocol=TCP localport=%PM_PORT% profile=any enable=yes
 
+echo [*] Inbound UDP 5002 (Voice Chat rooms)
+netsh advfirewall firewall delete rule name="PhoneMic Voice Chat (UDP 5002)" >nul 2>&1
+netsh advfirewall firewall add rule name="PhoneMic Voice Chat (UDP 5002)" dir=in action=allow protocol=UDP localport=5002 profile=any enable=yes
+
 if exist "%~dp0PhoneMicReceiver.exe" call :progrule "PhoneMic Receiver App" "%~dp0PhoneMicReceiver.exe"
 if exist "%~dp0dist\PhoneMicReceiver.exe" call :progrule "PhoneMic Receiver App Dist" "%~dp0dist\PhoneMicReceiver.exe"
 

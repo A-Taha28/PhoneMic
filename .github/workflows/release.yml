@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag Name (e.g. v1.4.3)'
+        description: 'Release Tag Name (e.g. v1.4.4)'
         required: true
-        default: 'v1.4.3'
+        default: 'v1.4.4'
       release_title:
         description: 'Release Title'
         required: false
-        default: 'PhoneMic v1.4.3'
+        default: 'PhoneMic v1.4.4'
       is_draft:
         description: 'Create as Draft Release'
         type: boolean
@@ -306,19 +306,19 @@ jobs:
             Download the bundles for your platform below:
 
             ### 📱 Android Application
-            * **`PhoneMic-debug.apk`**: Install on your Android phone to stream microphone audio over Wi-Fi or USB tethering. Features Material 3 UI (Pure OLED Black, custom Theme Color & Palette Styles, 4 live visualizers), Push-to-Talk & mute packet throttling, UDP/TCP quick controls, and `PM01–PM03` legacy + `PM04` extended audio streaming (8–48 kHz, 8/16/24-bit & Float32 PCM, Mono/Stereo).
+            * **`PhoneMic-debug.apk`**: Install on your Android phone to stream microphone audio over Wi-Fi or USB tethering or join multi-device LAN Voice Chat rooms. Features Material 3 UI (Pure OLED Black, custom Theme Color & Palette Styles, 4 live visualizers), Push-to-Talk & mute packet throttling, UDP/TCP quick controls, Voice Chat room hosting/joining with Home mic integration, and `PM01–PM03` legacy + `PM04` extended audio streaming (8–48 kHz, 8/16/24-bit & Float32 PCM, Mono/Stereo).
 
             ### 🐚 Termux CLI (Android Termux)
-            * **`PhoneMic-Termux-CLI.tar.gz`**: Zero-`pip` Python CLI transmitter (`phonemic`) for Termux on Android. Extract and run `bash setup_termux.sh`. Includes color-coded responsive ANSI studio dashboard, `phonemic config` interactive settings menu, `phonemic diagnostic`, `phonemic permission` microphone troubleshooter (`pulse` OpenSL ES + `termux-api` 16 kHz mono AMR-WB bridge), mute packet throttling, and automatic LAN/USB discovery.
+            * **`PhoneMic-Termux-CLI.tar.gz`**: Zero-`pip` Python CLI transmitter (`phonemic`) for Termux on Android. Extract and run `bash setup_termux.sh`. Includes color-coded responsive ANSI studio dashboard, `phonemic voicechat` (`vc`) LAN Voice Chat rooms, `phonemic config` interactive settings menu, `phonemic diagnostic`, `phonemic permission` microphone troubleshooter (`pulse` OpenSL ES + `termux-api` 16 kHz mono AMR-WB bridge), mute packet throttling, automatic LAN/USB discovery, and `phonemic update`.
 
             ### 💻 Windows Receiver (Tested on Windows 10/11)
             * **`PhoneMicReceiver-Windows.zip`**: Includes:
-              * **`PhoneMicReceiver.exe`**: Full Windows GUI with real-time signal processing (EQ, Noise Gate, Compressor, Voice Changer, Limiter).
+              * **`PhoneMicReceiver.exe`**: Full Windows GUI with real-time signal processing (EQ, Noise Gate, Compressor, Voice Changer, Limiter), flicker-free Connected Devices monitoring, and integrated LAN **Voice Chat** tab with platform icons.
               * **`phonemic_cli.py`**: Lightweight standalone CLI receiver with live terminal VU meters, multi-phone mixing, and real-time headphone monitoring (`M` key).
-              * **`fix_firewall.bat`**: One-click Windows firewall configuration for USB tethering and Wi-Fi streaming.
+              * **`fix_firewall.bat`**: One-click Windows firewall configuration for USB tethering, Wi-Fi streaming (`5001`), and Voice Chat (`5002/udp`).
 
             ### 🐧 Linux Receiver (Tested on Arch Linux)
             * **`PhoneMicReceiver-Linux.tar.gz`**: Includes:
-              * **`PhoneMicReceiver`**: Pre-built standalone Linux executable (requires system PortAudio + PipeWire/PulseAudio, e.g. `portaudio pipewire-pulse`).
+              * **`PhoneMicReceiver`**: Pre-built standalone Linux executable with LAN **Voice Chat** tab and PipeWire virtual microphone routing (`PhoneMic_Sink` / `PhoneMic Virtual Mic`). Requires system PortAudio + PipeWire/PulseAudio (e.g. `portaudio pipewire-pulse`).
               * **`phonemic_cli.py`**: Lightweight standalone CLI receiver.
               * **`setup_linux.sh` / `start_receiver.sh` / `linux/PKGBUILD`**: Automated `.venv` + desktop menu setup for Arch Linux (tested) and other Linux distros (untested).

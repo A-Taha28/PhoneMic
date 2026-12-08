@@ -29,13 +29,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SecondaryScrollableTabRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
-import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -54,6 +54,7 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PhoneMicTheme
 import com.example.util.ShareHelper
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReceiverGuideDialog(
     onDismissRequest: () -> Unit
@@ -123,18 +124,12 @@ python phonemic_cli.py
                     }
                 }
 
-                val tabs = listOf("Quick Start", "CLI", "Hotkeys", "Multi-Mic", "Virtual Mic")
-                TabRow(
+                val tabs = remember { listOf("Quick Start", "CLI", "Hotkeys", "Multi-Mic", "Virtual Mic") }
+                SecondaryScrollableTabRow(
                     selectedTabIndex = selectedTab,
                     containerColor = colors.nestedSurface,
                     contentColor = colors.accent,
-                    indicator = { tabPositions ->
-                        TabRowDefaults.SecondaryIndicator(
-                            modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                            color = colors.accent,
-                            height = 2.dp
-                        )
-                    }
+                    edgePadding = 8.dp
                 ) {
                     tabs.forEachIndexed { index, title ->
                         Tab(
@@ -143,9 +138,10 @@ python phonemic_cli.py
                             text = {
                                 Text(
                                     text = title,
-                                    fontSize = 10.5.sp,
+                                    fontSize = 11.5.sp,
                                     fontWeight = if (selectedTab == index) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (selectedTab == index) colors.accent else colors.textSecondary
+                                    color = if (selectedTab == index) colors.accent else colors.textSecondary,
+                                    maxLines = 1
                                 )
                             }
                         )
@@ -355,33 +351,39 @@ private fun MultiMicTab() {
 @Composable
 private fun HotkeyItem(key: String, action: String, detail: String) {
     val colors = PhoneMicTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.nestedSurface, RoundedCornerShape(8.dp))
-            .border(1.dp, colors.border, RoundedCornerShape(8.dp))
-            .padding(10.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = colors.nestedSurface,
+        border = BorderStroke(1.dp, colors.border)
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .size(34.dp)
-                .background(colors.accentSoftBg, RoundedCornerShape(6.dp))
-                .border(1.dp, colors.accent.copy(alpha = 0.5f), RoundedCornerShape(6.dp)),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = key,
-                color = colors.accent,
-                fontWeight = FontWeight.ExtraBold,
-                fontFamily = JetBrainsMonoFontFamily,
-                fontSize = 12.sp
-            )
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = action, color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            Text(text = detail, color = colors.textMuted, fontSize = 10.5.sp)
+            Surface(
+                modifier = Modifier.size(34.dp),
+                shape = RoundedCornerShape(6.dp),
+                color = colors.accentSoftBg,
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f))
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = key,
+                        color = colors.accent,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = action, color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(text = detail, color = colors.textMuted, fontSize = 10.5.sp)
+            }
         }
     }
 }
@@ -390,14 +392,16 @@ private fun HotkeyItem(key: String, action: String, detail: String) {
 private fun VbCableTab() {
     val colors = PhoneMicTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.nestedSurface, RoundedCornerShape(10.dp))
-                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                .padding(12.dp)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = colors.nestedSurface,
+            border = BorderStroke(1.dp, colors.border)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(imageVector = Icons.Default.Headphones, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
                     Text("Windows: VB-Audio Virtual Cable", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -414,14 +418,16 @@ private fun VbCableTab() {
             }
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.nestedSurface, RoundedCornerShape(10.dp))
-                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                .padding(12.dp)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+            color = colors.nestedSurface,
+            border = BorderStroke(1.dp, colors.border)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(imageVector = Icons.Default.Headphones, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
                     Text("Linux: PipeWire / PulseAudio Virtual Mic", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -445,14 +451,16 @@ private fun GuideStepBox(
     content: @Composable () -> Unit
 ) {
     val colors = PhoneMicTheme.colors
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(colors.nestedSurface, RoundedCornerShape(10.dp))
-            .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-            .padding(12.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = colors.nestedSurface,
+        border = BorderStroke(1.dp, colors.border)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Text(text = title, color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             content()
         }

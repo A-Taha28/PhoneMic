@@ -67,7 +67,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +78,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.ui.theme.PhoneMicTheme
 import com.google.zxing.BarcodeFormat
@@ -93,6 +93,7 @@ import java.net.URI
 import java.util.EnumMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 data class ScannedReceiverConfig(
@@ -123,7 +124,7 @@ fun QrScannerDialog(
     val lifecycleOwner = hostActivity ?: fallbackLifecycle
     val coroutineScope = rememberCoroutineScope()
 
-    var hasScanned by remember { mutableStateOf(false) }
+    val hasScanned = remember { AtomicBoolean(false) }
     var torchEnabled by remember { mutableStateOf(false) }
     var cameraControl: CameraControl? by remember { mutableStateOf(null) }
     var activePreviewView by remember { mutableStateOf<PreviewView?>(null) }
@@ -135,6 +136,7 @@ fun QrScannerDialog(
     val focusRingAlpha = remember { Animatable(0f) }
 
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+    val decodeWorkspace = remember { QrDecodeWorkspace() }
 
     val infiniteTransition = rememberInfiniteTransition(label = "laser_transition")
     val laserProgress by infiniteTransition.animateFloat(
@@ -299,13 +301,12 @@ fun QrScannerDialog(
 
                                 imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
                                     try {
-                                        if (hasScanned) return@setAnalyzer
+                                        if (hasScanned.get()) return@setAnalyzer
 
-                                        val rawText = decodeQrCode(imageProxy)
+                                        val rawText = decodeQrCode(imageProxy, decodeWorkspace)
                                         if (rawText != null) {
                                             val parsed = parsePhoneMicQrPayload(rawText)
-                                            if (parsed != null && !hasScanned) {
-                                                hasScanned = true
+                                            if (parsed != null && hasScanned.compareAndSet(false, true)) {
                                                 ContextCompat.getMainExecutor(ctx).execute {
                                                     onConfigScanned(parsed)
                                                     onDismiss()
@@ -484,7 +485,26 @@ fun QrScannerDialog(
     }
 }
 
-private fun decodeQrCode(image: ImageProxy): String? {
+private class QrDecodeWorkspace {
+    private val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
+        put(DecodeHintType.POSSIBLE_FORMATS, listOf(BarcodeFormat.QR_CODE))
+        put(DecodeHintType.CHARACTER_SET, "UTF-8")
+        put(DecodeHintType.TRY_HARDER, java.lang.Boolean.TRUE)
+    }
+    val reader = MultiFormatReader().apply {
+        setHints(hints)
+    }
+    private var yScratch = ByteArray(0)
+
+    fun obtainYBuffer(requiredSize: Int): ByteArray {
+        if (yScratch.size < requiredSize) {
+            yScratch = ByteArray(requiredSize)
+        }
+        return yScratch
+    }
+}
+
+private fun decodeQrCode(image: ImageProxy, workspace: QrDecodeWorkspace): String? {
     return try {
         if (image.format != ImageFormat.YUV_420_888 &&
             image.format != ImageFormat.YUV_422_888 &&
@@ -505,17 +525,11 @@ private fun decodeQrCode(image: ImageProxy): String? {
 
         val bufferRemaining = yBuffer.remaining()
         val totalSize = rowStride * height
-        val bytes = ByteArray(totalSize)
+        val bytes = workspace.obtainYBuffer(totalSize)
         val toCopy = minOf(bufferRemaining, totalSize)
         val originalPos = yBuffer.position()
         yBuffer.get(bytes, 0, toCopy)
         yBuffer.position(originalPos)
-
-        val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java).apply {
-            put(DecodeHintType.POSSIBLE_FORMATS, listOf(BarcodeFormat.QR_CODE))
-            put(DecodeHintType.CHARACTER_SET, "UTF-8")
-            put(DecodeHintType.TRY_HARDER, java.lang.Boolean.TRUE)
-        }
 
         // Standard orientation
         val source = PlanarYUVLuminanceSource(
@@ -531,17 +545,23 @@ private fun decodeQrCode(image: ImageProxy): String? {
 
         try {
             val bitmap = BinaryBitmap(HybridBinarizer(source))
-            val res = MultiFormatReader().decode(bitmap, hints)?.text
+            val res = workspace.reader.decodeWithState(bitmap)?.text
             if (!res.isNullOrBlank()) return res
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        } finally {
+            workspace.reader.reset()
+        }
 
         // Rotated orientation fallback (handles 90-degree sensor orientation mismatch)
         try {
             val rotated = source.rotateCounterClockwise()
             val bitmap = BinaryBitmap(HybridBinarizer(rotated))
-            val res = MultiFormatReader().decode(bitmap, hints)?.text
+            val res = workspace.reader.decodeWithState(bitmap)?.text
             if (!res.isNullOrBlank()) return res
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        } finally {
+            workspace.reader.reset()
+        }
 
         null
     } catch (_: Exception) {

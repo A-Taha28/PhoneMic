@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,8 +15,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
@@ -62,15 +65,20 @@ fun AudioVisualizer(
 ) {
     val colors = PhoneMicTheme.colors
 
-    Column(
+    OutlinedCard(
         modifier = modifier
             .fillMaxWidth()
-            .testTag("audio_visualizer_card")
-            .background(colors.cardSurface, RoundedCornerShape(14.dp))
-            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-            .padding(start = 12.dp, end = 12.dp, top = if (onHideClick != null) 4.dp else 12.dp, bottom = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+            .testTag("audio_visualizer_card"),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.outlinedCardColors(containerColor = colors.cardSurface),
+        border = BorderStroke(1.dp, colors.border)
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 12.dp, end = 12.dp, top = if (onHideClick != null) 4.dp else 12.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -135,6 +143,7 @@ fun AudioVisualizer(
             Text(text = "-12 dB", color = colors.textMuted, fontSize = 9.sp, fontFamily = JetBrainsMonoFontFamily)
             Text(text = "0 dB", color = colors.textMuted, fontSize = 9.sp, fontFamily = JetBrainsMonoFontFamily)
         }
+    }
     }
 }
 

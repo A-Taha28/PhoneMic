@@ -152,7 +152,7 @@ phonemic update --yes
 | `phonemic devices` | List detected capture backends, PulseAudio sources, and local IPs |
 | `phonemic check` | Quick capture backend inspection and setup advice |
 | `phonemic info` | Show hardware, network, protocol, and saved config details |
-| `phonemic update` | Check `github.com/Taha4727/PhoneMic` and self-update while preserving config |
+| `phonemic update` | Check `github.com/A-Taha28/PhoneMic` and self-update while preserving config |
 
 ---
 

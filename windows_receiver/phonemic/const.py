@@ -1,10 +1,22 @@
 """Protocol, audio and application constants (wire protocol is unchanged from v0.8)."""
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 APP_NAME = "PhoneMic Receiver"
 
 # --- Network / wire protocol (must match PhoneMicService.kt) -----------------
 DEFAULT_PORT = 5001
+DEFAULT_VC_PORT = 5002            # Voice Chat room control + 16 kHz PCM audio relay
+VC_SAMPLE_RATE = 16000
+VC_CHANNELS = 1
+VC_FRAME_SAMPLES = 160            # 10 ms at 16 kHz mono
+VC_FRAME_BYTES = VC_FRAME_SAMPLES * 2
+VC_MAGIC_DISCOVER = b"PMVD"
+VC_MAGIC_ROOM_INFO = b"PMVR"
+VC_MAGIC_JOIN = b"PMVJ"
+VC_MAGIC_JOIN_ACK = b"PMVK"
+VC_MAGIC_PEER_SYNC = b"PMVP"
+VC_MAGIC_LEAVE = b"PMVL"
+VC_MAGIC_AUDIO = b"PMVA"
 PACKET_MAGIC = b"PM01"            # 'PM01' + uint32 big-endian seq + 16-bit LE mono PCM (48 kHz)
 PACKET_MAGIC_48K = b"PM01"
 PACKET_MAGIC_24K = b"PM02"        # 24 kHz Balanced (240 samples = 480 bytes)

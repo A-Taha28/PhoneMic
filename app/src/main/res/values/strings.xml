@@ -118,9 +118,66 @@
     <string name="ptt_hold_to_talk">HOLD TO TALK</string>
     <string name="ptt_transmitting">TALKING (RELEASE TO MUTE)</string>
 
+    <string name="open_status_cd">Open Stream Status</string>
+    <string name="status_back_cd">Back from Status</string>
+
+    <string name="nav_voice_chat">Voice Chat</string>
     <string name="nav_status">Status</string>
     <string name="nav_home">Home</string>
     <string name="nav_settings">Settings</string>
+
+    <string name="voice_chat_title">Voice Chat</string>
+    <string name="voice_chat_subtitle">LAN multi-device voice rooms</string>
+    <string name="vc_edit_nickname_cd">Edit nickname</string>
+    <string name="vc_tab_join_room">Join Room</string>
+    <string name="vc_tab_make_room">Make Room</string>
+    <string name="vc_room_name_label">Room Name</string>
+    <string name="vc_join_room_name_hint">Enter exact room name</string>
+    <string name="vc_make_room_name_hint">room-1</string>
+    <string name="vc_room_password_label">Password</string>
+    <string name="vc_room_password_optional_label">Password (Optional)</string>
+    <string name="vc_join_password_hint">Leave blank if room is open</string>
+    <string name="vc_make_password_hint">Optional — leave empty for open room</string>
+    <string name="vc_toggle_password_visibility_cd">Show or hide password</string>
+    <string name="vc_direct_host_toggle">Target Host IP &amp; Port (%1$s)</string>
+    <string name="vc_host_ip_label">Host IP (Optional)</string>
+    <string name="vc_port_label">Port</string>
+    <string name="vc_visible_toggle_title">Visible to Other Devices</string>
+    <string name="vc_visible_toggle_desc_on">Public on LAN — other devices see this room and can tap to join.</string>
+    <string name="vc_visible_toggle_desc_off">Hidden — devices must enter the exact room name to join.</string>
+    <string name="vc_join_room_btn">Join Room</string>
+    <string name="vc_joining_btn">Joining…</string>
+    <string name="vc_create_room_btn">Create Room</string>
+    <string name="vc_nearby_rooms_title">NEARBY VISIBLE ROOMS</string>
+    <string name="vc_scan_btn">Scan</string>
+    <string name="vc_scanning_btn">Scanning</string>
+    <string name="vc_no_rooms_title">No visible rooms nearby</string>
+    <string name="vc_no_rooms_desc">Tap Scan to check Wi-Fi &amp; USB. Hidden rooms do not appear here — enter their name above to join.</string>
+    <string name="vc_prompt_password_title">Enter Room Password</string>
+    <string name="vc_prompt_password_hint">Room password</string>
+    <string name="vc_cancel_btn">Cancel</string>
+    <string name="vc_save_btn">Save</string>
+    <string name="vc_nickname_dialog_title">Your Display Name</string>
+    <string name="vc_nickname_dialog_desc">Other devices in the room see your nickname alongside your device model.</string>
+    <string name="vc_nickname_label">Nickname</string>
+    <string name="vc_copy_invite_btn">Copy Invite</string>
+    <string name="vc_visible_short">Visible</string>
+    <string name="vc_audio_controls_title">VOICE CONTROLS</string>
+    <string name="vc_mute_mic_btn">Mute Mic</string>
+    <string name="vc_unmute_mic_btn">Unmute Mic</string>
+    <string name="vc_mute_spk_btn">Mute Spk</string>
+    <string name="vc_unmute_spk_btn">Unmute Spk</string>
+    <string name="vc_close_room_btn">Close Room</string>
+    <string name="vc_leave_room_btn">Leave Room</string>
+    <string name="vc_exit_room_btn">Exit Room</string>
+    <string name="vc_peer_vol_label">Vol</string>
+    <string name="vc_peer_mute_cd">Mute %1$s</string>
+    <string name="vc_peer_unmute_cd">Unmute %1$s</string>
+    <string name="vc_kick_peer_cd">Kick %1$s</string>
+    <string name="home_vc_room_btn">Room</string>
+    <string name="vc_platform_device_cd">%1$s device</string>
+    <string name="btn_close_short">Close</string>
+    <string name="btn_exit_short">Exit</string>
 
     <string name="status_connected">Connected</string>
     <string name="status_connecting">Connecting…</string>
@@ -139,12 +196,17 @@
     <string name="transport_tcp_short">TCP • Reliable</string>
 
     <string name="status_section_live_stream">LIVE AUDIO STREAM</string>
+    <string name="status_section_voice_chat">VOICE CHAT ROOM</string>
     <string name="status_section_audio">AUDIO</string>
     <string name="status_section_device">DEVICE</string>
     <string name="stat_packet_loss">PACKET LOSS</string>
     <string name="stat_stream_rate">STREAM RATE</string>
     <string name="stat_transferred">TRANSFERRED</string>
     <string name="stat_bitrate">BITRATE</string>
+    <string name="stat_vc_role">ROOM ROLE</string>
+    <string name="stat_vc_devices">DEVICES</string>
+    <string name="stat_vc_speaker">ACTIVE SPEAKER</string>
+    <string name="stat_vc_output">SPEAKER AUDIO</string>
 
     <string name="setting_theme_mode_title">Theme Mode</string>
     <string name="setting_oled_colors_title">OLED Colors</string>

@@ -63,7 +63,7 @@ WIDGET_BASES = {
 
 def _classes():
     base = os.path.join(_path.ROOT, "phonemic")
-    for fn in ("widgets.py", "ui_kit.py", "gui.py", "pages.py", "minimal_gui.py", "wizard.py"):
+    for fn in ("widgets.py", "ui_kit.py", "gui.py", "pages.py", "voicechat_page.py", "minimal_gui.py", "wizard.py"):
         tree = ast.parse(open(os.path.join(base, fn), encoding="utf-8").read())
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):

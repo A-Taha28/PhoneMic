@@ -1,10 +1,10 @@
 # Maintainer: PhoneMic Contributors
 pkgname=phonemic-receiver
-pkgver=1.4.3
+pkgver=1.4.4
 pkgrel=1
 pkgdesc="Turn your Android phone into a low-latency studio microphone over Wi-Fi or USB tethering"
 arch=('any')
-url="https://github.com/your-username/PhoneMic"
+url="https://github.com/A-Taha28/PhoneMic"
 license=('MIT')
 # Note: python-sounddevice, python-customtkinter, and python-pystray live in the AUR
 # (or build without AUR via ../setup_linux.sh which sets up a --system-site-packages venv).
