@@ -30,7 +30,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import os
+import secrets
 import socket
 import struct
 import sys
@@ -44,6 +47,8 @@ DISCOVERY_PROBE = b"PM_DISCOVER"
 DISCOVERY_REPLY = b"PMA1"
 CMD_PAUSE = b"PMP1"
 CMD_RESUME = b"PMR1"
+CMD_PAUSE_AUTH = b"PMP2"
+CMD_RESUME_AUTH = b"PMR2"
 FRAME_48K = 480       # 10 ms at 48 kHz
 FRAME_24K = 240       # 10 ms at 24 kHz
 FRAME_16K = 160       # 10 ms at 16 kHz
@@ -58,6 +63,7 @@ MAGIC_U32_TO_RATE = {
     0x504D3033: 16000,  # b"PM03"
 }
 MAGIC_EXT_U32 = 0x504D3034  # b"PM04"
+MAGIC_AUTH_U32 = 0x504D3035  # b"PM05"
 MAGIC_BYTES_TO_RATE = {b"PM01": 48000, b"PM02": 24000, b"PM03": 16000}
 FMT_PCM_16 = 0
 FMT_PCM_8 = 1
@@ -71,6 +77,12 @@ FMT_BYTES_PER_SAMPLE = {
 }
 _PM04_STRUCT = struct.Struct(">IIIBBH")
 PM04_HEADER_BYTES = _PM04_STRUCT.size
+_PM05_STRUCT = struct.Struct(">IIIBBHI")
+PM05_HEADER_BYTES = _PM05_STRUCT.size
+_CTRL_AUTH_STRUCT = struct.Struct(">4sQ")
+STREAM_AUTH_MAC_BYTES = 16
+CTRL_AUTH_BYTES = _CTRL_AUTH_STRUCT.size + STREAM_AUTH_MAC_BYTES
+STREAM_KEY_BYTES = 16
 MIN_EXT_RATE = 8000
 MAX_EXT_RATE = 192000
 MAX_TCP_ACCUM_BYTES = 65536
@@ -243,6 +255,27 @@ def upsample_3x(x: np.ndarray) -> np.ndarray:
     return out
 
 
+def _normalize_stream_key_hex(raw) -> str:
+    text = str(raw or "").strip().lower()
+    if len(text) != STREAM_KEY_BYTES * 2:
+        return ""
+    try:
+        bytes.fromhex(text)
+    except ValueError:
+        return ""
+    if any(c not in "0123456789abcdef" for c in text):
+        return ""
+    return text
+
+
+def _decode_stream_key(raw) -> bytes:
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        b = bytes(raw)
+        return b if len(b) == STREAM_KEY_BYTES else b""
+    norm = _normalize_stream_key_hex(raw)
+    return bytes.fromhex(norm) if norm else b""
+
+
 def _pm04_frame_bytes(sample_rate: int, channels: int, fmt_code: int) -> int:
     if not (MIN_EXT_RATE <= sample_rate <= MAX_EXT_RATE) or channels not in (1, 2):
         return 0
@@ -252,6 +285,19 @@ def _pm04_frame_bytes(sample_rate: int, channels: int, fmt_code: int) -> int:
     samples = max(1, (sample_rate * 10) // 1000)
     fb = samples * channels * bps
     if fb <= 0 or (PM04_HEADER_BYTES + fb) > (MAX_TCP_ACCUM_BYTES // 2):
+        return 0
+    return fb
+
+
+def _pm05_frame_bytes(sample_rate: int, channels: int, fmt_code: int) -> int:
+    if not (MIN_EXT_RATE <= sample_rate <= MAX_EXT_RATE) or channels not in (1, 2):
+        return 0
+    bps = FMT_BYTES_PER_SAMPLE.get(fmt_code)
+    if bps is None:
+        return 0
+    samples = max(1, (sample_rate * 10) // 1000)
+    fb = samples * channels * bps
+    if fb <= 0 or (PM05_HEADER_BYTES + fb + STREAM_AUTH_MAC_BYTES) > (MAX_TCP_ACCUM_BYTES // 2):
         return 0
     return fb
 
@@ -266,6 +312,91 @@ def _parse_pm04_header(buf, offset: int = 0):
     if fb <= 0:
         return None
     return seq, sr, ch, fmt_code, fb
+
+
+def _parse_pm05_header(buf, offset: int = 0):
+    if len(buf) - offset < PM05_HEADER_BYTES:
+        return None
+    magic_u32, epoch, seq, ch, fmt_code, _flags, sr = _PM05_STRUCT.unpack_from(buf, offset)
+    if magic_u32 != MAGIC_AUTH_U32 or epoch == 0:
+        return None
+    fb = _pm05_frame_bytes(sr, ch, fmt_code)
+    if fb <= 0:
+        return None
+    return epoch, seq, sr, ch, fmt_code, fb
+
+
+def _verify_pm05_packet(pkt, key_bytes: bytes):
+    if len(key_bytes) != STREAM_KEY_BYTES:
+        return None
+    mv = memoryview(pkt)
+    try:
+        n = len(mv)
+        if n < PM05_HEADER_BYTES + STREAM_AUTH_MAC_BYTES:
+            return None
+        parsed = _parse_pm05_header(mv, 0)
+        if parsed is None:
+            return None
+        epoch, seq, sr, ch, fmt_code, _fb = parsed
+        stride = ch * FMT_BYTES_PER_SAMPLE[fmt_code]
+        payload_len = n - PM05_HEADER_BYTES - STREAM_AUTH_MAC_BYTES
+        if payload_len < stride or (payload_len % stride) != 0:
+            return None
+        if (PM05_HEADER_BYTES + payload_len + STREAM_AUTH_MAC_BYTES) > (MAX_TCP_ACCUM_BYTES // 2):
+            return None
+        body_end = PM05_HEADER_BYTES + payload_len
+        expected = hmac.new(key_bytes, mv[:body_end], hashlib.sha256).digest()[:STREAM_AUTH_MAC_BYTES]
+        if not hmac.compare_digest(expected, bytes(mv[body_end:n])):
+            return None
+        return epoch, seq, sr, ch, fmt_code, bytes(mv[PM05_HEADER_BYTES:body_end])
+    finally:
+        mv.release()
+
+
+def _pack_auth_cmd(cmd: bytes, ctrl_seq: int, key_bytes: bytes) -> bytes:
+    magic = CMD_PAUSE_AUTH if cmd in (CMD_PAUSE, CMD_PAUSE_AUTH) else CMD_RESUME_AUTH
+    body = _CTRL_AUTH_STRUCT.pack(magic, int(ctrl_seq))
+    tag = hmac.new(key_bytes, body, hashlib.sha256).digest()[:STREAM_AUTH_MAC_BYTES]
+    return body + tag
+
+
+class _CliReplayGuard:
+    def __init__(self, max_epochs: int = 64):
+        self._max_epochs = max(4, int(max_epochs))
+        self._lock = threading.Lock()
+        self._epochs = {}
+        self._order = deque()
+
+    def accept(self, epoch: int, seq: int) -> bool:
+        ep = int(epoch) & MASK32
+        sq = int(seq) & MASK32
+        if ep == 0:
+            return False
+        with self._lock:
+            state = self._epochs.get(ep)
+            if state is None:
+                if len(self._epochs) >= self._max_epochs:
+                    oldest = self._order.popleft()
+                    self._epochs.pop(oldest, None)
+                self._epochs[ep] = [sq, 1]
+                self._order.append(ep)
+                return True
+            max_seq, mask = state
+            diff = ((sq - max_seq + 0x80000000) & MASK32) - 0x80000000
+            if diff > 0:
+                if diff > 60000:
+                    return False
+                mask = 1 if diff >= 64 else (((mask << diff) | 1) & 0xFFFFFFFFFFFFFFFF)
+                state[0] = sq
+                state[1] = mask
+                return True
+            if diff >= -63:
+                bit = 1 << (-diff)
+                if (mask & bit) != 0:
+                    return False
+                state[1] = mask | bit
+                return True
+            return False
 
 
 def resample_linear_to_48k(x: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -297,18 +428,22 @@ def resample_linear_to_48k(x: np.ndarray, sample_rate: int) -> np.ndarray:
 # Wire Parser (Raw 48k/24k/16k PCM + Compat Framed PM01..PM04) & Ring Buffer
 # -----------------------------------------------------------------------------
 class _CliTcpStreamParser:
-    """Standalone stateful TCP parser preserving raw PCM across 48k/24k/16k
-    plus strict byte-0 dual-header compat detection for PM01..PM04 streams.
+    """Standalone stateful TCP parser preserving raw PCM across 48k/24k/16k,
+    compat dual-header detection for PM01..PM04, and HMAC-authenticated PM05 streams.
     """
 
-    def __init__(self, default_rate: int = 48000):
+    def __init__(self, default_rate: int = 48000, stream_key=b"", require_auth: bool = False):
         rate = int(default_rate) if default_rate in RATE_TO_FRAME_BYTES else 48000
         self.default_rate = rate
         self.sample_rate = rate
         self.frame_bytes = RATE_TO_FRAME_BYTES[rate]
         self.channels = 1
         self.fmt_code = FMT_PCM_16
-        self.mode = "unknown"       # "unknown" -> "raw" | "framed"
+        self.stream_key = _decode_stream_key(stream_key)
+        self.require_auth = bool(require_auth)
+        self.authenticated = False
+        self.last_epochs = []
+        self.mode = "unknown"       # "unknown" -> "raw" | "framed" | "framed_auth"
         self.acc = bytearray()
         self.pos = 0
 
@@ -320,6 +455,7 @@ class _CliTcpStreamParser:
         return [(seq, pcm, sr) for seq, pcm, sr, _, _ in self.feed_ex(chunk)]
 
     def feed_ex(self, chunk):
+        self.last_epochs = []
         if not chunk:
             return []
         if self.buffered_bytes + len(chunk) > MAX_TCP_ACCUM_BYTES:
@@ -327,11 +463,14 @@ class _CliTcpStreamParser:
 
         self.acc.extend(chunk)
         frames = []
+        epochs = []
 
         if self.mode == "unknown":
             self._detect_mode()
 
         if self.mode == "raw":
+            if self.require_auth:
+                raise ValueError("Authentication required: unframed TCP stream rejected")
             fb = self.frame_bytes
             sr = self.sample_rate
             mv = memoryview(self.acc)
@@ -339,10 +478,13 @@ class _CliTcpStreamParser:
                 while (len(self.acc) - self.pos) >= fb:
                     end = self.pos + fb
                     frames.append((-1, bytes(mv[self.pos:end]), sr, 1, FMT_PCM_16))
+                    epochs.append(0)
                     self.pos = end
             finally:
                 mv.release()
         elif self.mode == "framed":
+            if self.require_auth:
+                raise ValueError("Authentication required: unauthenticated framed TCP stream rejected")
             mv = memoryview(self.acc)
             try:
                 while (len(self.acc) - self.pos) >= 8:
@@ -372,9 +514,40 @@ class _CliTcpStreamParser:
                     self.fmt_code = fmt_code
                     self.frame_bytes = fb
                     frames.append((seq, bytes(mv[start:end]), sr, ch, fmt_code))
+                    epochs.append(0)
                     self.pos = end
             finally:
                 mv.release()
+        elif self.mode == "framed_auth":
+            if len(self.stream_key) != STREAM_KEY_BYTES:
+                raise ValueError("Missing stream authentication key")
+            mv = memoryview(self.acc)
+            try:
+                while (len(self.acc) - self.pos) >= PM05_HEADER_BYTES:
+                    parsed = _parse_pm05_header(self.acc, self.pos)
+                    if parsed is None:
+                        raise ValueError("Invalid PM05 header inside authenticated TCP stream")
+                    epoch, seq, sr, ch, fmt_code, fb = parsed
+                    need = PM05_HEADER_BYTES + fb + STREAM_AUTH_MAC_BYTES
+                    if (len(self.acc) - self.pos) < need:
+                        break
+                    body_end = self.pos + PM05_HEADER_BYTES + fb
+                    mac_end = body_end + STREAM_AUTH_MAC_BYTES
+                    expected = hmac.new(self.stream_key, mv[self.pos:body_end], hashlib.sha256).digest()[:STREAM_AUTH_MAC_BYTES]
+                    if not hmac.compare_digest(expected, bytes(mv[body_end:mac_end])):
+                        raise ValueError("Invalid PM05 MAC inside TCP stream")
+                    self.authenticated = True
+                    self.sample_rate = sr
+                    self.channels = ch
+                    self.fmt_code = fmt_code
+                    self.frame_bytes = fb
+                    frames.append((seq, bytes(mv[self.pos + PM05_HEADER_BYTES:body_end]), sr, ch, fmt_code))
+                    epochs.append(epoch)
+                    self.pos = mac_end
+            finally:
+                mv.release()
+
+        self.last_epochs = epochs
 
         if self.pos > 0:
             if self.pos >= len(self.acc):
@@ -388,6 +561,8 @@ class _CliTcpStreamParser:
         return frames
 
     def _lock_raw(self):
+        if self.require_auth:
+            raise ValueError("Authentication required: raw TCP stream rejected")
         self.mode = "raw"
         self.sample_rate = self.default_rate
         self.frame_bytes = RATE_TO_FRAME_BYTES[self.default_rate]
@@ -401,6 +576,34 @@ class _CliTcpStreamParser:
         mv = memoryview(self.acc)
         try:
             head0 = bytes(mv[self.pos:self.pos + 4])
+            if head0 == b"PM05":
+                if len(self.stream_key) != STREAM_KEY_BYTES:
+                    raise ValueError("Received PM05 stream without valid stream key")
+                if avail < PM05_HEADER_BYTES:
+                    return
+                parsed0 = _parse_pm05_header(self.acc, self.pos)
+                if parsed0 is None:
+                    raise ValueError("Invalid PM05 header")
+                _ep0, _seq0, sr0, ch0, fmt0, fb0 = parsed0
+                need = PM05_HEADER_BYTES + fb0 + STREAM_AUTH_MAC_BYTES
+                if avail < need:
+                    return
+                body_end = self.pos + PM05_HEADER_BYTES + fb0
+                mac_end = body_end + STREAM_AUTH_MAC_BYTES
+                expected = hmac.new(self.stream_key, mv[self.pos:body_end], hashlib.sha256).digest()[:STREAM_AUTH_MAC_BYTES]
+                if not hmac.compare_digest(expected, bytes(mv[body_end:mac_end])):
+                    raise ValueError("Invalid PM05 authentication MAC")
+                self.mode = "framed_auth"
+                self.authenticated = True
+                self.sample_rate = sr0
+                self.channels = ch0
+                self.fmt_code = fmt0
+                self.frame_bytes = fb0
+                return
+
+            if self.require_auth:
+                raise ValueError("Authentication required: expected PM05 stream")
+
             if head0 == b"PM04":
                 if avail < PM04_HEADER_BYTES:
                     return
@@ -523,13 +726,14 @@ class Ring:
 # Per-Client Stream Tracking & Metrics
 # -----------------------------------------------------------------------------
 class ClientStream:
-    def __init__(self, addr, sample_rate=48000, target_packets=3, channels=1, fmt_code=FMT_PCM_16):
+    def __init__(self, addr, sample_rate=48000, target_packets=3, channels=1, fmt_code=FMT_PCM_16, authenticated=False):
         self.addr = addr
         self.ip = addr[0]
         self.port = addr[1]
         self.sample_rate = sample_rate
         self.channels = channels
         self.fmt_code = fmt_code
+        self.authenticated = bool(authenticated)
         self.queue = deque(maxlen=30)
         self.target_packets = target_packets
         self.connected_at = time.monotonic()
@@ -683,13 +887,22 @@ class ClientStream:
 # -----------------------------------------------------------------------------
 class CliReceiver:
     def __init__(self, port=DEFAULT_PORT, device_name=None, monitor_device=None, mix_mode="sum",
-                 use_tcp=False, raw_tcp_rate=48000):
+                 use_tcp=False, raw_tcp_rate=48000, require_auth=False, stream_key=""):
         self.port = port
         self.device_name = device_name
         self.monitor_device_name = monitor_device
         self.mix_mode = mix_mode    # "sum" or "duck"
         self.use_tcp = use_tcp
         self.raw_tcp_rate = int(raw_tcp_rate) if raw_tcp_rate in RAW_TCP_RATES else 48000
+        self.require_auth = bool(require_auth or _decode_stream_key(stream_key))
+        norm_key = _normalize_stream_key_hex(stream_key)
+        if self.require_auth and not norm_key:
+            norm_key = secrets.token_hex(16)
+        self.stream_key = norm_key
+        self.stream_key_bytes = _decode_stream_key(norm_key)
+        self._replay_guard = _CliReplayGuard()
+        self._ctrl_lock = threading.Lock()
+        self._tx_ctrl_seq = 0
         self.running = False
         self.muted = False
         self.gain_db = 0.0
@@ -720,6 +933,7 @@ class CliReceiver:
         self._tcp_lock = threading.Lock()
         self._tcp_conns = set()
         self._tcp_conns_by_addr = {}
+        self._tcp_auth = {}
         self._tcp_threads = []
         self._net_thread = None
         self._mixer_thread = None
@@ -935,15 +1149,35 @@ class CliReceiver:
             outdata.fill(0.0)
 
     # -- Remote Mute / Pause Control -------------------------------------------
+    def _next_auth_cmd(self, cmd: bytes) -> bytes:
+        with self._ctrl_lock:
+            self._tx_ctrl_seq += 1
+            seq = self._tx_ctrl_seq
+        return _pack_auth_cmd(cmd, seq, self.stream_key_bytes)
+
     def send_control(self, cmd: bytes) -> bool:
-        """Broadcast pause/resume control packet (`PMP1` / `PMR1`) to connected phones."""
+        """Broadcast pause/resume control packet (`PMP1`/`PMR1` or signed `PMP2`/`PMR2`) to connected phones."""
         sent = False
+        has_key = len(self.stream_key_bytes) == STREAM_KEY_BYTES
+        signed_pkt = None
         if self.use_tcp:
             with self._tcp_lock:
-                conns = list(self._tcp_conns)
-            for conn in conns:
+                items = [(c, bool(self._tcp_auth.get(a, False))) for a, c in self._tcp_conns_by_addr.items()]
+                known = {c for _, c in self._tcp_conns_by_addr.items()}
+                for c in self._tcp_conns:
+                    if c not in known:
+                        items.append((c, False))
+            for conn, is_auth in items:
+                if self.require_auth and not has_key:
+                    continue
+                if has_key and (self.require_auth or is_auth):
+                    if signed_pkt is None:
+                        signed_pkt = self._next_auth_cmd(cmd)
+                    pkt = signed_pkt
+                else:
+                    pkt = cmd
                 try:
-                    conn.sendall(cmd)
+                    conn.sendall(pkt)
                     sent = True
                 except Exception:
                     pass
@@ -951,10 +1185,18 @@ class CliReceiver:
             sock = self._udp_sock
             if sock is not None:
                 with self.clients_lock:
-                    addrs = list(self.clients.keys())
-                for addr in addrs:
+                    items = [(addr, bool(c.authenticated)) for addr, c in self.clients.items()]
+                for addr, is_auth in items:
+                    if self.require_auth and not has_key:
+                        continue
+                    if has_key and (self.require_auth or is_auth):
+                        if signed_pkt is None:
+                            signed_pkt = self._next_auth_cmd(cmd)
+                        pkt = signed_pkt
+                    else:
+                        pkt = cmd
                     try:
-                        sock.sendto(cmd, addr)
+                        sock.sendto(pkt, addr)
                         sent = True
                     except Exception:
                         pass
@@ -1040,6 +1282,37 @@ class CliReceiver:
                     continue
 
                 magic_u32 = struct.unpack_from(">I", buf, 0)[0]
+                # Auto-discovery probe (PMD0 or PM_DISCOVER)
+                head = bytes(mv[:min(n, 32)])
+                if (magic_u32 == 0x504D4430 or magic_u32 == 0x504D5F44
+                        or head.startswith((b"PMD", DISCOVERY_PROBE))
+                        or b"PMD0" in head or DISCOVERY_PROBE in head):
+                    try:
+                        sock.sendto(self._reply_for_remote(addr[0]), addr)
+                    except OSError:
+                        pass
+                    continue
+
+                if magic_u32 == MAGIC_AUTH_U32 and n >= PM05_HEADER_BYTES:
+                    if len(self.stream_key_bytes) == STREAM_KEY_BYTES:
+                        verified = _verify_pm05_packet(mv[:n], self.stream_key_bytes)
+                        if verified is not None:
+                            epoch, seq_v, sr, ch, fmt_code, pcm = verified
+                            if self._replay_guard.accept(epoch, seq_v):
+                                self._on_client_packet(
+                                    addr,
+                                    pcm,
+                                    sr,
+                                    seq_v,
+                                    channels=ch,
+                                    fmt_code=fmt_code,
+                                    authenticated=True,
+                                )
+                    continue
+
+                if self.require_auth:
+                    continue
+
                 sr = MAGIC_U32_TO_RATE.get(magic_u32)
                 if sr is not None and n >= 8:
                     seq = struct.unpack_from(">I", buf, 4)[0]
@@ -1065,17 +1338,6 @@ class CliReceiver:
                             )
                     continue
 
-                # Auto-discovery probe (PMD0 or PM_DISCOVER)
-                if n >= 4:
-                    head = bytes(mv[:min(n, 32)])
-                    if (magic_u32 == 0x504D4430 or magic_u32 == 0x504D5F44
-                            or head.startswith((b"PMD", DISCOVERY_PROBE))
-                            or b"PMD0" in head or DISCOVERY_PROBE in head):
-                        try:
-                            sock.sendto(self._reply_for_remote(addr[0]), addr)
-                        except OSError:
-                            pass
-                        continue
                 if n >= 320 and (n & 1) == 0:
                     # Raw PCM fallback
                     self._on_client_packet(addr, bytes(mv[:n]), 48000, -1)
@@ -1144,7 +1406,11 @@ class CliReceiver:
         except Exception:
             pass
         conn.settimeout(2.0)
-        parser = _CliTcpStreamParser(default_rate=self.raw_tcp_rate)
+        parser = _CliTcpStreamParser(
+            default_rate=self.raw_tcp_rate,
+            stream_key=self.stream_key_bytes,
+            require_auth=self.require_auth,
+        )
         try:
             while self.running:
                 try:
@@ -1153,8 +1419,17 @@ class CliReceiver:
                     continue
                 if not chunk:
                     break
-                for seq, pcm, sr, ch, fmt_code in parser.feed_ex(chunk):
-                    self._on_client_packet(addr, pcm, sr, seq, channels=ch, fmt_code=fmt_code)
+                frames = parser.feed_ex(chunk)
+                if parser.authenticated:
+                    with self._tcp_lock:
+                        self._tcp_auth[addr] = True
+                epochs = parser.last_epochs
+                for idx, (seq, pcm, sr, ch, fmt_code) in enumerate(frames):
+                    ep = epochs[idx] if idx < len(epochs) else 0
+                    if ep != 0 and not self._replay_guard.accept(ep, seq):
+                        return
+                    is_auth = bool(parser.authenticated and ep != 0)
+                    self._on_client_packet(addr, pcm, sr, seq, channels=ch, fmt_code=fmt_code, authenticated=is_auth)
         except Exception:
             pass
         finally:
@@ -1162,12 +1437,13 @@ class CliReceiver:
                 self._tcp_conns.discard(conn)
                 if self._tcp_conns_by_addr.get(addr) is conn:
                     del self._tcp_conns_by_addr[addr]
+                self._tcp_auth.pop(addr, None)
             try:
                 conn.close()
             except Exception:
                 pass
 
-    def _on_client_packet(self, addr, pcm, sample_rate, seq, channels=1, fmt_code=FMT_PCM_16):
+    def _on_client_packet(self, addr, pcm, sample_rate, seq, channels=1, fmt_code=FMT_PCM_16, authenticated=False):
         now = time.monotonic()
         with self.clients_lock:
             client = self.clients.get(addr)
@@ -1179,8 +1455,10 @@ class CliReceiver:
                         del self.clients[oldest_addr]
                     else:
                         return
-                client = ClientStream(addr, sample_rate, channels=channels, fmt_code=fmt_code)
+                client = ClientStream(addr, sample_rate, channels=channels, fmt_code=fmt_code, authenticated=authenticated)
                 self.clients[addr] = client
+            else:
+                client.authenticated = bool(authenticated)
             client.push(pcm, sample_rate, seq, channels=channels, fmt_code=fmt_code)
         self._wake_event.set()
 
@@ -1328,6 +1606,8 @@ class CliReceiver:
                     lines = []
                     lines.append("\033[1;36m================================================================================\033[0m")
                     lines.append(f"\033[1m  PhoneMic CLI Receiver v{VERSION}\033[0m  |  Port: \033[33m{self.port}\033[0m  |  Protocol: \033[32m{'TCP' if self.use_tcp else 'UDP'}\033[0m")
+                    if self.require_auth and self.stream_key:
+                        lines.append(f"  Stream Auth   : \033[32mPM05 REQUIRED\033[0m  |  Key: \033[33m{self.stream_key}\033[0m")
                     lines.append(f"  Target Device : \033[32m{self.main_dev_info}\033[0m")
                     lines.append(f"  Monitor Audio : \033[{'32mENABLED' if mon_active else '90mDISABLED'}\033[0m ({self.monitor_dev_info})")
                     lines.append(f"  Mixer Mode    : \033[35m{self.mix_mode.upper()}\033[0m ({'Auto-Duck Priority' if self.mix_mode == 'duck' else 'Sum & Soft Limiter'}) | Gain: \033[33m{gain:+.1f} dB\033[0m | State: \033[{'31mMUTED' if is_muted else '32mSTREAMING'}\033[0m")
@@ -1408,6 +1688,10 @@ def main():
     parser.add_argument("--tcp", action="store_true", help="Use TCP transport instead of UDP")
     parser.add_argument("--tcp-rate", type=int, choices=list(RAW_TCP_RATES), default=48000,
                         help="Sample rate for unframed raw TCP streams (48000, 24000, or 16000; default 48000)")
+    parser.add_argument("--require-auth", action="store_true",
+                        help="Require HMAC-SHA256 PM05 signed audio and PMP2/PMR2 control packets")
+    parser.add_argument("--key", type=str, default="",
+                        help="32-char hex stream authentication key (implies --require-auth)")
     parser.add_argument("--list-devices", action="store_true", help="List audio output devices and exit")
     parser.add_argument("-V", "--version", action="store_true", help="Print version and exit")
     args = parser.parse_args()
@@ -1426,6 +1710,10 @@ def main():
                 print(f"  [{idx:2d}] {dev['name']} ({dev['max_output_channels']} ch)")
         return 0
 
+    if args.key and not _normalize_stream_key_hex(args.key):
+        print("Error: --key must be a 32-character hexadecimal string.", file=sys.stderr)
+        return 2
+
     if np is None:
         print("Error: numpy is required for audio processing. Please run: pip install numpy", file=sys.stderr)
         return 1
@@ -1437,6 +1725,8 @@ def main():
         mix_mode=args.mix_mode,
         use_tcp=args.tcp,
         raw_tcp_rate=args.tcp_rate,
+        require_auth=args.require_auth,
+        stream_key=args.key,
     )
     if args.monitor:
         rx.monitoring = True

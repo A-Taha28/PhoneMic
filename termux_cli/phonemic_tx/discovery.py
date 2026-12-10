@@ -192,9 +192,11 @@ def discover_receivers(
     sweep_subnets: bool = True,
     extra_targets: list[str] | tuple[str, ...] = (),
     stop_event: threading.Event | None = None,
+    last_ip: str = "",
 ) -> list[DiscoveredReceiver]:
     """Send PMD0 / PM_DISCOVER probes and collect PMA1 replies from PhoneMic receivers."""
     port = int(port)
+    clean_last_ip = str(last_ip or "").strip()
     nics = get_local_interfaces()
     targets: list[str] = []
     seen_targets: set[str] = set()
@@ -203,6 +205,9 @@ def discover_receivers(
         if ip and ip not in seen_targets:
             seen_targets.add(ip)
             targets.append(ip)
+
+    if _is_valid_unicast_ipv4(clean_last_ip):
+        add_target(clean_last_ip)
 
     for t in extra_targets:
         add_target(t)
@@ -307,8 +312,8 @@ def discover_receivers(
         while time.monotonic() < deadline and not (stop_event and stop_event.is_set()):
             with found_lock:
                 if found:
-                    # Short grace window so multiple receivers on the LAN can answer
-                    time.sleep(0.15)
+                    # Grace window so multiple receivers on the LAN can answer
+                    time.sleep(min(0.30, max(0.0, deadline - time.monotonic())))
                     break
             for ip in targets[:8]:
                 send_probe(ip)
@@ -327,7 +332,11 @@ def discover_receivers(
     def sort_key(r: DiscoveredReceiver):
         usb_hit = r.ip.startswith(("192.168.42.", "192.168.137.", "127."))
         pref_score = 0 if (usb_hit == prefer_usb) else 1
-        return (pref_score, r.rtt_ms, r.ip)
+        parts = r.raw_reply.split()
+        embedded = parts[2] if len(parts) >= 3 else ""
+        genuine_score = 0 if (embedded and embedded == r.source_ip) else 1
+        last_score = 0 if (clean_last_ip and r.ip == clean_last_ip) else 1
+        return (pref_score, genuine_score, last_score, r.rtt_ms, r.ip)
 
     items.sort(key=sort_key)
     return items

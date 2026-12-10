@@ -487,6 +487,21 @@ def test_restore_geometry_supports_negative_secondary_monitor_coords():
     assert dummy._init_w == 1000
 
 
+def test_firewall_commands_default_and_local_scope():
+    default_cmds = "\n".join(system._firewall_commands(5001))
+    assert "profile=private,domain enable=yes" in default_cmds
+    assert "profile=public remoteip=LocalSubnet,192.168.42.0/24,192.168.137.0/24 enable=yes" in default_cmds
+    assert 'name="PhoneMic Receiver (UDP 5001) Public"' in default_cmds
+    assert "localport=5001" in default_cmds
+
+    any_cmds = "\n".join(system._firewall_commands(5001, local_only=False))
+    assert "profile=any enable=yes" in any_cmds
+    assert "remoteip=" not in any_cmds
+
+    clamped = "\n".join(system._firewall_commands(99999))
+    assert "localport=65535" in clamped
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -71,6 +71,32 @@ class ExampleRobolectricTest {
   }
 
   @Test
+  fun `fileProvider restricts cache sharing to shared_scripts subfolder`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val shareDir = java.io.File(context.cacheDir, "shared_scripts").apply { mkdirs() }
+    val sharedFile = java.io.File(shareDir, "phonemic_cli.py").apply { writeText("print('ok')") }
+    val uri = androidx.core.content.FileProvider.getUriForFile(
+      context,
+      "${context.packageName}.fileprovider",
+      sharedFile
+    )
+    assertTrue(uri.toString().contains("shared_scripts/phonemic_cli.py"))
+
+    val rootCacheFile = java.io.File(context.cacheDir, "other_secret.txt").apply { writeText("secret") }
+    var blocked = false
+    try {
+      androidx.core.content.FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        rootCacheFile
+      )
+    } catch (_: IllegalArgumentException) {
+      blocked = true
+    }
+    assertTrue("Files directly under cacheDir must not be exposed by FileProvider", blocked)
+  }
+
+  @Test
   fun `viewModel persists general audio appearance and custom theme color preferences`() {
     val app = ApplicationProvider.getApplicationContext<Application>()
     app.getSharedPreferences("PhoneMicSettings", Context.MODE_PRIVATE).edit().clear().commit()
@@ -827,6 +853,111 @@ class ExampleRobolectricTest {
   }
 
   @Test
+  fun `voiceChatLanCoordinator blocks forged leave peer ip hijack and peer_id collision`() = runBlocking {
+    val freePort = DatagramSocket(0).use { it.localPort }
+    val hostCoord = VoiceChatLanCoordinator()
+    val clientCoord = VoiceChatLanCoordinator()
+    val closedReasons = CopyOnWriteArrayList<String>()
+    val noOpHostCallbacks = object : VoiceChatLanCoordinator.SessionCallbacks {
+      override fun onPeersUpdated(peers: List<VoiceChatPeer>, activeSpeakerName: String) {}
+      override fun onRoomClosed(reason: String) {}
+      override fun onHostBindingNotice(boundPort: Int?, localIp: String) {}
+    }
+    val clientCallbacks = object : VoiceChatLanCoordinator.SessionCallbacks {
+      override fun onPeersUpdated(peers: List<VoiceChatPeer>, activeSpeakerName: String) {}
+      override fun onRoomClosed(reason: String) {
+        closedReasons.add(reason)
+      }
+      override fun onHostBindingNotice(boundPort: Int?, localIp: String) {}
+    }
+
+    try {
+      hostCoord.startHosting(
+        roomId = "room-sec",
+        roomName = "sec-room",
+        password = "pw",
+        isVisible = true,
+        port = freePort,
+        nickname = "Host",
+        deviceModel = "Pixel",
+        callbacks = noOpHostCallbacks
+      )
+      delay(150L)
+
+      val joinRes = clientCoord.joinRoom(
+        targetRoom = null,
+        roomName = "sec-room",
+        password = "pw",
+        explicitHost = "127.0.0.1",
+        port = freePort,
+        nickname = "LegitClient",
+        deviceModel = "Galaxy",
+        callbacks = clientCallbacks
+      )
+      assertTrue(joinRes is VoiceChatLanCoordinator.JoinOutcome.Success)
+      val clientPid = (joinRes as VoiceChatLanCoordinator.JoinOutcome.Success).selfPeerId
+      val clientSockField = VoiceChatLanCoordinator::class.java.getDeclaredField("activeSocket").apply { isAccessible = true }
+      val clientSock = clientSockField.get(clientCoord) as DatagramSocket
+      val clientPort = clientSock.localPort
+
+      // A3: Forged PMVL from an unrelated UDP socket must NOT disconnect clientCoord
+      DatagramSocket().use { attackerSock ->
+        val forged = ("PMVL" + org.json.JSONObject().put("reason", "forged").toString()).toByteArray()
+        attackerSock.send(java.net.DatagramPacket(forged, forged.size, java.net.InetAddress.getByName("127.0.0.1"), clientPort))
+      }
+      delay(100L)
+      assertTrue("Forged PMVL must not close client session", closedReasons.isEmpty())
+
+      // A4 & A5: Inject a peer holding ID 9901 at IP 10.99.88.77 on hostCoord
+      val hostPeersField = VoiceChatLanCoordinator::class.java.getDeclaredField("hostRemotePeers").apply { isAccessible = true }
+      @Suppress("UNCHECKED_CAST")
+      val hostPeers = hostPeersField.get(hostCoord) as java.util.concurrent.ConcurrentHashMap<Int, Any>
+      val remoteEntryCls = VoiceChatLanCoordinator::class.java.declaredClasses.first { it.simpleName == "RemotePeerEntry" }
+      val ctor = remoteEntryCls.declaredConstructors.first { it.parameterTypes.size == 12 }
+      ctor.isAccessible = true
+      val foreignEntry = ctor.newInstance(
+        9901, "Victim", "Pixel", com.example.ui.voicechat.VoiceChatPlatform.ANDROID,
+        "10.99.88.77", java.net.InetAddress.getByName("10.99.88.77"), 45000,
+        false, true, System.currentTimeMillis(), 0L, -60f
+      )
+      hostPeers[9901] = foreignEntry
+
+      // Loopback peer (127.0.0.1) tries to JOIN with colliding peer_id=9901 -> host must assign a new random ID and return it in PMVK
+      DatagramSocket().use { rawJoinSock ->
+        rawJoinSock.soTimeout = 1000
+        val rooms = clientCoord.discoverRooms(port = freePort, explicitHost = "127.0.0.1", timeoutMs = 350L)
+        val proof = VoiceChatLanCoordinator.makePasswordProof("sec-room", "pw", rooms[0].nonce)
+        val joinBytes = ("PMVJ" + org.json.JSONObject()
+          .put("room_name", "sec-room")
+          .put("proof", proof)
+          .put("peer_id", 9901)
+          .put("nickname", "SecondClient")
+          .toString()).toByteArray()
+        rawJoinSock.send(java.net.DatagramPacket(joinBytes, joinBytes.size, java.net.InetAddress.getByName("127.0.0.1"), freePort))
+        val ackBuf = ByteArray(4096)
+        val ackPkt = java.net.DatagramPacket(ackBuf, ackBuf.size)
+        rawJoinSock.receive(ackPkt)
+        val ackJson = org.json.JSONObject(String(ackPkt.data, 4, ackPkt.length - 4))
+        assertTrue(ackJson.getBoolean("ok"))
+        val assigned = ackJson.getInt("peer_id")
+        assertTrue("Host must assign non-colliding peer_id", assigned > 1 && assigned != 9901)
+        assertTrue("Original foreign peer 9901 must stay untouched", hostPeers.containsKey(9901))
+        hostPeers.remove(assigned)
+      }
+      hostPeers.remove(9901)
+
+      // A3: Real host close still disconnects clientCoord
+      hostCoord.stop()
+      delay(150L)
+      assertTrue("Host stop must trigger onRoomClosed on client", closedReasons.isNotEmpty())
+      assertTrue(clientPid > 1)
+    } finally {
+      clientCoord.shutdown()
+      hostCoord.shutdown()
+    }
+  }
+
+  @Test
   @Config(qualifiers = "w411dp-h840dp")
   fun `active voice chat room supports per peer mute volume kick and home status sync`() {
     val app = ApplicationProvider.getApplicationContext<Application>()
@@ -1570,5 +1701,343 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("vc_peer_platform_2").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithTag("vc_peer_platform_3").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithTag("vc_peer_platform_4").performScrollTo().assertIsDisplayed()
+  }
+
+  @Test
+  fun `receiverDiscovery resets packet length after short stray packet and prefers genuine or lastKnownIp`() {
+    // B2: Ranking prefers mode match -> genuine embedded == sender -> lastKnownIp -> arrivalOrder
+    val spoofed = com.example.ReceiverDiscovery.parseReplyCandidate(
+      text = "PMA1 1.4.4 10.99.99.99",
+      senderIp = "192.168.1.99",
+      preferUsb = false,
+      arrivalOrder = 0
+    )!!
+    val otherGenuine = com.example.ReceiverDiscovery.parseReplyCandidate(
+      text = "PMA1 1.4.4 192.168.1.60",
+      senderIp = "192.168.1.60",
+      preferUsb = false,
+      arrivalOrder = 1
+    )!!
+    val lastUsedGenuine = com.example.ReceiverDiscovery.parseReplyCandidate(
+      text = "PMA1 1.4.4 192.168.1.50",
+      senderIp = "192.168.1.50",
+      preferUsb = false,
+      arrivalOrder = 2
+    )!!
+    assertEquals(
+      "192.168.1.50",
+      com.example.ReceiverDiscovery.selectBestCandidate(listOf(spoofed, otherGenuine, lastUsedGenuine), "192.168.1.50")
+    )
+    assertEquals(
+      "192.168.1.60",
+      com.example.ReceiverDiscovery.selectBestCandidate(listOf(spoofed, otherGenuine), null)
+    )
+
+    // A2: Short stray 2-byte UDP packet before valid "PMA1 1.4.4 127.0.0.1" reply must NOT truncate packet buffer
+    val srv = DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1"))
+    srv.soTimeout = 300
+    val port = srv.localPort
+    val stopSrv = java.util.concurrent.atomic.AtomicBoolean(false)
+    val responder = Thread {
+      val buf = ByteArray(128)
+      val pkt = java.net.DatagramPacket(buf, buf.size)
+      var sentStray = false
+      while (!stopSrv.get()) {
+        try {
+          pkt.length = buf.size
+          srv.receive(pkt)
+          val txt = String(pkt.data, 0, pkt.length, Charsets.US_ASCII)
+          if (txt.startsWith("PMD0")) {
+            if (!sentStray) {
+              sentStray = true
+              val stray = "hi".toByteArray(Charsets.US_ASCII)
+              srv.send(java.net.DatagramPacket(stray, stray.size, pkt.address, pkt.port))
+            }
+            val reply = "PMA1 1.4.4 127.0.0.1".toByteArray(Charsets.US_ASCII)
+            srv.send(java.net.DatagramPacket(reply, reply.size, pkt.address, pkt.port))
+          }
+        } catch (_: java.net.SocketTimeoutException) {
+        } catch (_: Exception) {
+          break
+        }
+      }
+    }.apply { isDaemon = true; start() }
+
+    try {
+      val found = com.example.ReceiverDiscovery.executeDiscovery(
+        port = port,
+        preferUsb = true,
+        extraTargets = listOf("127.0.0.1")
+      )
+      assertEquals("127.0.0.1", found)
+    } finally {
+      stopSrv.set(true)
+      srv.close()
+      responder.join(500)
+    }
+  }
+
+  @Test
+  fun `voiceChatLanCoordinator host uses random CSPRNG token rather than derived room metadata`() {
+    val coord = VoiceChatLanCoordinator()
+    val cb = object : VoiceChatLanCoordinator.SessionCallbacks {
+      override fun onPeersUpdated(peers: List<VoiceChatPeer>, activeSpeakerName: String) {}
+      override fun onRoomClosed(reason: String) {}
+      override fun onHostBindingNotice(boundPort: Int?, localIp: String) {}
+    }
+    try {
+      val freePort = DatagramSocket(0).use { it.localPort }
+      val started = coord.startHosting("room-rand", "pub-room", "", true, freePort, "Host", "Pixel", cb)
+      assertEquals(16, started.roomTokenHex.length)
+      assertTrue(VoiceChatLanCoordinator.deriveRoomTokenHex("room-rand", "pub-room", "") != started.roomTokenHex)
+    } finally {
+      coord.shutdown()
+    }
+  }
+
+  @Test
+  fun `voiceChatC1V2CryptoKatAuthReplayAndMixedCompat`() = runBlocking {
+    fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+
+    // 1) Cross-platform Known-Answer Test (matches Python vc_protocol.py & voicechat.py byte-for-byte)
+    val mk = VoiceChatLanCoordinator.deriveVcMasterKey("room-kat", "pw-kat-123", "0123456789abcdef", 10_000)
+    assertEquals("88b40ac61edd6cde6455d147583cb5a1c78cd8676787226e9c7f050a0b567adb", mk.toHex())
+    assertEquals(
+      "c158638929b217f5c40188c9ca5dea68a25d3bac695b5cf8d5da65ab4ebe3300",
+      VoiceChatLanCoordinator.makePasswordProofV2(mk, "room-kat", "fedcba9876543210")
+    )
+    val tok = VoiceChatAudioCodec.hexToTokenBytes("a1b2c3d4e5f60708")
+    val sk = VoiceChatLanCoordinator.deriveVcSessionKey(mk, tok)
+    assertEquals("e871476928a8cf7dc3a0fb63af8e9ef3c9aee193de2020f23e17dcc6a31600f6", sk.toHex())
+
+    val rawPcm = byteArrayOf(1, 2, 3, 4)
+    val rawPkt = VoiceChatAudioCodec.packAudioPacket(tok, 42, 7, rawPcm)
+    val signedPkt = VoiceChatAudioCodec.signAudioPacket(rawPkt, sk)
+    assertEquals("afddab7c8894e1a71ea581eb71ca485b", signedPkt.copyOfRange(signedPkt.size - 16, signedPkt.size).toHex())
+    assertTrue(VoiceChatAudioCodec.verifyAudioMac(signedPkt, signedPkt.size, sk))
+    val tamperedAudio = signedPkt.copyOf().apply { this[size - 1] = (this[size - 1].toInt() xor 0xFF).toByte() }
+    assertFalse(VoiceChatAudioCodec.verifyAudioMac(tamperedAudio, tamperedAudio.size, sk))
+    val decodedV2 = VoiceChatAudioCodec.unpackAudioPacket(signedPkt, signedPkt.size)!!
+    assertArrayEquals(rawPcm, decodedV2.pcm16)
+    val stripped = VoiceChatAudioCodec.stripAudioMac(signedPkt, signedPkt.size)
+    assertEquals(rawPkt.size, stripped.size)
+    assertEquals(0, stripped[23].toInt() and VoiceChatAudioCodec.AUDIO_FLAG_AUTH_MAC)
+
+    assertEquals(
+      "aea41fd3f1dc253e39ef31e4067e51e6",
+      VoiceChatAudioCodec.hmacSha256Tag16(sk, VoiceChatLanCoordinator.canonicalPmvpClient("a1b2c3d4e5f60708", 42, 3L, false, "Ali")).toHex()
+    )
+    assertEquals(
+      "df26cfec6bb52ddbd6081903b818562a",
+      VoiceChatAudioCodec.hmacSha256Tag16(sk, VoiceChatLanCoordinator.canonicalPmvpHost("rm1", 5L, true, listOf(1, 42), 42)).toHex()
+    )
+    assertEquals(
+      "fed55f7fd9042edbe8d1842db356a256",
+      VoiceChatAudioCodec.hmacSha256Tag16(sk, VoiceChatLanCoordinator.canonicalPmvlHost("rm1", 6L, 42, true, "kicked!")).toHex()
+    )
+
+    // 2) Live loopback: retry_auth on stale nonce, signed PMVP & cseq anti-replay, mixed v1 <-> v2 relay
+    val freePort = DatagramSocket(0).use { it.localPort }
+    val hostCoord = VoiceChatLanCoordinator()
+    val clientCoord = VoiceChatLanCoordinator()
+    val latestPeers = CopyOnWriteArrayList<VoiceChatPeer>()
+    val hostCb = object : VoiceChatLanCoordinator.SessionCallbacks {
+      override fun onPeersUpdated(peers: List<VoiceChatPeer>, activeSpeakerName: String) {
+        latestPeers.clear()
+        latestPeers.addAll(peers)
+      }
+      override fun onRoomClosed(reason: String) {}
+      override fun onHostBindingNotice(boundPort: Int?, localIp: String) {}
+    }
+    val cliCb = object : VoiceChatLanCoordinator.SessionCallbacks {
+      override fun onPeersUpdated(peers: List<VoiceChatPeer>, activeSpeakerName: String) {}
+      override fun onRoomClosed(reason: String) {}
+      override fun onHostBindingNotice(boundPort: Int?, localIp: String) {}
+    }
+    try {
+      hostCoord.startHosting("rm-c1", "c1-room", "secret42", true, freePort, "Host", "Pixel", hostCb)
+      delay(150L)
+      val rooms = clientCoord.discoverRooms(port = freePort, explicitHost = "127.0.0.1", timeoutMs = 500L)
+      assertEquals(1, rooms.size)
+      assertEquals(2, rooms[0].protoVersion)
+      assertTrue(rooms[0].kdfSalt.isNotEmpty())
+
+      // Stale nonce is refreshed transparently via retry_auth
+      val staleRoom = rooms[0].copy(nonce = "0000badc0ffee000")
+      val joinRes = clientCoord.joinRoom(staleRoom, "c1-room", "secret42", "127.0.0.1", freePort, "DroidV2", "Galaxy", cliCb)
+      assertTrue("Expected retry_auth recovery, got $joinRes", joinRes is VoiceChatLanCoordinator.JoinOutcome.Success)
+      val succ = joinRes as VoiceChatLanCoordinator.JoinOutcome.Success
+
+      val cliSockField = VoiceChatLanCoordinator::class.java.getDeclaredField("activeSocket").apply { isAccessible = true }
+      val cliSessKeyField = VoiceChatLanCoordinator::class.java.getDeclaredField("clientSessionKey").apply { isAccessible = true }
+      val cliSock = cliSockField.get(clientCoord) as DatagramSocket
+      val cliSessKey = cliSessKeyField.get(clientCoord) as ByteArray
+      assertEquals(32, cliSessKey.size)
+      val hostAddr = java.net.InetAddress.getByName("127.0.0.1")
+
+      // Signed PMVP with monotonic cseq updates nickname; tampered or replayed PMVP is dropped
+      val goodPmvp = VoiceChatLanCoordinator.signCtrlPayload(
+        "PMVP",
+        org.json.JSONObject()
+          .put("room_token", succ.roomTokenHex)
+          .put("peer_id", succ.selfPeerId)
+          .put("cseq", 300L)
+          .put("muted", false)
+          .put("nickname", "AuthDroid"),
+        cliSessKey,
+        VoiceChatLanCoordinator.canonicalPmvpClient(succ.roomTokenHex, succ.selfPeerId, 300L, false, "AuthDroid")
+      )
+      cliSock.send(java.net.DatagramPacket(goodPmvp, goodPmvp.size, hostAddr, freePort))
+      delay(100L)
+      assertTrue(latestPeers.any { it.peerId == succ.selfPeerId && it.nickname == "AuthDroid" })
+
+      val badPmvp = ("PMVP" + org.json.JSONObject()
+        .put("room_token", succ.roomTokenHex)
+        .put("peer_id", succ.selfPeerId)
+        .put("cseq", 301L)
+        .put("muted", false)
+        .put("nickname", "HijackNick")
+        .put("auth", "00".repeat(16))
+        .toString()).toByteArray()
+      val replayPmvp = VoiceChatLanCoordinator.signCtrlPayload(
+        "PMVP",
+        org.json.JSONObject()
+          .put("room_token", succ.roomTokenHex)
+          .put("peer_id", succ.selfPeerId)
+          .put("cseq", 299L)
+          .put("muted", false)
+          .put("nickname", "ReplayNick"),
+        cliSessKey,
+        VoiceChatLanCoordinator.canonicalPmvpClient(succ.roomTokenHex, succ.selfPeerId, 299L, false, "ReplayNick")
+      )
+      cliSock.send(java.net.DatagramPacket(badPmvp, badPmvp.size, hostAddr, freePort))
+      cliSock.send(java.net.DatagramPacket(replayPmvp, replayPmvp.size, hostAddr, freePort))
+      delay(100L)
+      assertFalse(latestPeers.any { it.nickname == "HijackNick" || it.nickname == "ReplayNick" })
+      assertTrue(latestPeers.any { it.peerId == succ.selfPeerId && it.nickname == "AuthDroid" })
+
+      // Mixed v1 peer receives relayed audio stripped of MAC tail
+      DatagramSocket().use { v1Sock ->
+        v1Sock.soTimeout = 1000
+        val v1Room = clientCoord.discoverRooms(port = freePort, explicitHost = "127.0.0.1", timeoutMs = 400L)[0]
+        val v1Join = ("PMVJ" + org.json.JSONObject()
+          .put("room_name", "c1-room")
+          .put("proof", VoiceChatLanCoordinator.makePasswordProof("c1-room", "secret42", v1Room.nonce))
+          .put("peer_id", 4444)
+          .put("nickname", "LegacyPeer")
+          .toString()).toByteArray()
+        v1Sock.send(java.net.DatagramPacket(v1Join, v1Join.size, hostAddr, freePort))
+        val drainBuf = ByteArray(4096)
+        val drainPkt = java.net.DatagramPacket(drainBuf, drainBuf.size)
+        v1Sock.receive(drainPkt) // PMVK
+        delay(80L)
+        v1Sock.soTimeout = 50
+        while (true) {
+          try { v1Sock.receive(java.net.DatagramPacket(drainBuf, drainBuf.size)) } catch (_: Exception) { break }
+        }
+        v1Sock.soTimeout = 1000
+        val pcmSample = ByteArray(320) { 0x22 }
+        val v2Audio = VoiceChatAudioCodec.signAudioPacket(
+          VoiceChatAudioCodec.packAudioPacket(VoiceChatAudioCodec.hexToTokenBytes(succ.roomTokenHex), succ.selfPeerId, 10, pcmSample),
+          cliSessKey
+        )
+        cliSock.send(java.net.DatagramPacket(v2Audio, v2Audio.size, hostAddr, freePort))
+        var relayedLen = -1
+        val rxPkt = java.net.DatagramPacket(drainBuf, drainBuf.size)
+        for (attempt in 0 until 8) {
+          v1Sock.receive(rxPkt)
+          if (VoiceChatAudioCodec.isAudioPacket(rxPkt.data, rxPkt.length)) {
+            relayedLen = rxPkt.length
+            val dec = VoiceChatAudioCodec.unpackAudioPacket(rxPkt.data, rxPkt.length)!!
+            assertEquals(0, dec.flags and VoiceChatAudioCodec.AUDIO_FLAG_AUTH_MAC)
+            assertArrayEquals(pcmSample, dec.pcm16)
+            break
+          }
+        }
+        assertEquals(24 + 320, relayedLen)
+      }
+    } finally {
+      clientCoord.shutdown()
+      hostCoord.shutdown()
+    }
+  }
+
+  @Test
+  fun `c2Pm05ProtocolKatControlVerificationQrAndViewModelPersistence`() {
+    fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+
+    val keyHex = "00112233445566778899aabbccddeeff"
+    assertEquals(keyHex, com.example.audio.AudioProtocol.normalizeStreamKeyHex("  ${keyHex.uppercase()} "))
+    assertEquals("", com.example.audio.AudioProtocol.normalizeStreamKeyHex("not-a-key"))
+    val keyBytes = com.example.audio.AudioProtocol.decodeStreamKeyHex(keyHex)!!
+    assertEquals(16, keyBytes.size)
+
+    // 1. Cross-platform Known-Answer Test matching Python wire.py / phonemic_cli.py / termux_cli
+    val pm05Pkt = com.example.audio.AudioProtocol.buildPm05Packet(
+      epoch = 0x12345678,
+      seq = 7,
+      sampleRate = 48000,
+      channels = 1,
+      formatCode = 0,
+      payload = byteArrayOf(1, 2, 3, 4),
+      keyBytes = keyBytes
+    )
+    assertEquals(
+      "504d30351234567800000007010000000000bb80010203041751d4625e86897b8d0f0a8e649d9df4",
+      pm05Pkt.toHex()
+    )
+
+    // 2. Signed PMP2 / PMR2 KAT + PhoneMicService control parser & anti-replay
+    val pmp2 = com.example.audio.AudioProtocol.buildAuthControlCommand("PMP1", 42L, keyBytes)
+    val pmr2 = com.example.audio.AudioProtocol.buildAuthControlCommand("PMR1", 43L, keyBytes)
+    assertEquals("504d5032000000000000002af900be91b86010cfa3c7be304e22d35c", pmp2.toHex())
+    assertEquals("504d5232000000000000002b17ce5430aa4a5c5c4ff6895c29d0d433", pmr2.toHex())
+
+    // Keyed mode rejects unsigned PMP1, accepts monotonic PMP2/PMR2, rejects replay & tampered MAC
+    val unsigned = "PMP1".toByteArray(Charsets.US_ASCII)
+    assertNull(PhoneMicService.parseControlPacket(unsigned, unsigned.size, keyBytes, 0L))
+    val a1 = PhoneMicService.parseControlPacket(pmp2, pmp2.size, keyBytes, 0L)
+    assertNotNull(a1)
+    assertTrue(a1!!.pause)
+    assertEquals(42L, a1.nextSeq)
+    assertNull(PhoneMicService.parseControlPacket(pmp2, pmp2.size, keyBytes, 42L))
+    val a2 = PhoneMicService.parseControlPacket(pmr2, pmr2.size, keyBytes, 42L)
+    assertNotNull(a2)
+    assertFalse(a2!!.pause)
+    assertEquals(43L, a2.nextSeq)
+    val tampered = pmp2.copyOf().apply { this[size - 1] = (this[size - 1].toInt() xor 0xFF).toByte() }
+    assertNull(PhoneMicService.parseControlPacket(tampered, tampered.size, keyBytes, 0L))
+
+    // Unkeyed legacy mode continues accepting PMP1/PMR1
+    val leg = PhoneMicService.parseControlPacket(unsigned, unsigned.size, null, 0L)
+    assertNotNull(leg)
+    assertTrue(leg!!.pause)
+
+    // Non-zero epoch generator
+    val ep = PhoneMicService.generateNonZeroEpoch()
+    assertTrue(ep != 0)
+
+    // 3. QR parser extracts &k= and ViewModel persists streamKeyHex
+    val scannedAuth = com.example.ui.components.parsePhoneMicQrPayload(
+      "phonemic://192.168.1.50:5001?t=TCP&k=${keyHex.uppercase()}"
+    )!!
+    assertEquals("192.168.1.50", scannedAuth.ip)
+    assertEquals(5001, scannedAuth.port)
+    assertEquals("TCP", scannedAuth.transport)
+    assertEquals(keyHex, scannedAuth.streamKeyHex)
+
+    val scannedLegacy = com.example.ui.components.parsePhoneMicQrPayload("phonemic://192.168.1.51:5001?t=UDP")!!
+    assertEquals("", scannedLegacy.streamKeyHex)
+
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    app.getSharedPreferences(PhoneMicViewModel.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+    val vm1 = PhoneMicViewModel(app)
+    assertEquals("", vm1.uiState.value.streamKeyHex)
+    vm1.applyScannedConfig(scannedAuth)
+    assertEquals(keyHex, vm1.uiState.value.streamKeyHex)
+    assertEquals(keyHex, PhoneMicViewModel(app).uiState.value.streamKeyHex)
+    vm1.clearStreamKey()
+    assertEquals("", vm1.uiState.value.streamKeyHex)
+    assertEquals("", PhoneMicViewModel(app).uiState.value.streamKeyHex)
   }
 }

@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.max
@@ -40,6 +41,11 @@ class VoiceChatLanCoordinator(
         const val ACTIVE_SPEAKER_HOLD_MS = 550L
         const val HOST_HEARTBEAT_TIMEOUT_MS = 10_000L
         const val PEER_TIMEOUT_MS = 12_000L
+        const val VC_PROTO_VERSION = 2
+        const val VC_KDF_ITERATIONS = 10_000
+        const val VC_MAC_BYTES = 16
+        const val NONCE_TTL_MS = 600_000L
+        const val NONCE_GRACE_MS = 5_000L
 
         private const val MAGIC_DISCOVER = "PMVD"
         private const val MAGIC_ROOM_INFO = "PMVR"
@@ -81,6 +87,157 @@ class VoiceChatLanCoordinator(
                 expected.toByteArray(StandardCharsets.UTF_8),
                 proof.toByteArray(StandardCharsets.UTF_8)
             )
+        }
+
+        fun pbkdf2HmacSha256(
+            passwordBytes: ByteArray,
+            saltBytes: ByteArray,
+            iterations: Int,
+            dkLen: Int = 32
+        ): ByteArray {
+            val mac = Mac.getInstance("HmacSHA256")
+            val safeKey = if (passwordBytes.isEmpty()) ByteArray(64) else passwordBytes
+            mac.init(SecretKeySpec(safeKey, "HmacSHA256"))
+            val hashLen = 32
+            val blockCount = (dkLen + hashLen - 1) / hashLen
+            val out = ByteArray(dkLen)
+            val blockInput = ByteArray(saltBytes.size + 4)
+            System.arraycopy(saltBytes, 0, blockInput, 0, saltBytes.size)
+            var outOffset = 0
+            for (blockIdx in 1..blockCount) {
+                blockInput[saltBytes.size] = ((blockIdx ushr 24) and 0xFF).toByte()
+                blockInput[saltBytes.size + 1] = ((blockIdx ushr 16) and 0xFF).toByte()
+                blockInput[saltBytes.size + 2] = ((blockIdx ushr 8) and 0xFF).toByte()
+                blockInput[saltBytes.size + 3] = (blockIdx and 0xFF).toByte()
+                var u = mac.doFinal(blockInput)
+                val t = u.copyOf()
+                for (iter in 2..iterations) {
+                    u = mac.doFinal(u)
+                    for (j in t.indices) {
+                        t[j] = (t[j].toInt() xor u[j].toInt()).toByte()
+                    }
+                }
+                val copyLen = minOf(hashLen, dkLen - outOffset)
+                System.arraycopy(t, 0, out, outOffset, copyLen)
+                outOffset += copyLen
+            }
+            return out
+        }
+
+        fun deriveVcMasterKey(
+            roomName: String,
+            password: String,
+            kdfSalt: String,
+            iterations: Int = VC_KDF_ITERATIONS
+        ): ByteArray {
+            val iters = iterations.coerceIn(1000, 100_000)
+            val pwBytes = password.toByteArray(StandardCharsets.UTF_8)
+            val saltBytes = "phonemic-vc-salt:$kdfSalt:$roomName".toByteArray(StandardCharsets.UTF_8)
+            return pbkdf2HmacSha256(pwBytes, saltBytes, iters, 32)
+        }
+
+        fun makePasswordProofV2(masterKey: ByteArray, roomName: String, nonce: String): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            val safeKey = if (masterKey.isEmpty()) ByteArray(64) else masterKey
+            mac.init(SecretKeySpec(safeKey, "HmacSHA256"))
+            val msg = "phonemic-vc-v2:$roomName:$nonce".toByteArray(StandardCharsets.UTF_8)
+            return mac.doFinal(msg).joinToString("") { "%02x".format(it) }
+        }
+
+        fun verifyPasswordProofV2(
+            masterKey: ByteArray,
+            roomName: String,
+            nonce: String,
+            proof: String
+        ): Boolean {
+            val expected = makePasswordProofV2(masterKey, roomName, nonce)
+            return MessageDigest.isEqual(
+                expected.toByteArray(StandardCharsets.UTF_8),
+                proof.lowercase().toByteArray(StandardCharsets.UTF_8)
+            )
+        }
+
+        fun deriveVcSessionKey(masterKey: ByteArray, roomTokenBytes: ByteArray): ByteArray {
+            val tok = ByteArray(8)
+            System.arraycopy(roomTokenBytes, 0, tok, 0, minOf(8, roomTokenBytes.size))
+            val prefix = "phonemic-vc-session:".toByteArray(StandardCharsets.UTF_8)
+            val msg = ByteArray(prefix.size + 8)
+            System.arraycopy(prefix, 0, msg, 0, prefix.size)
+            System.arraycopy(tok, 0, msg, prefix.size, 8)
+            val mac = Mac.getInstance("HmacSHA256")
+            val safeKey = if (masterKey.isEmpty()) ByteArray(64) else masterKey
+            mac.init(SecretKeySpec(safeKey, "HmacSHA256"))
+            return mac.doFinal(msg)
+        }
+
+        fun signCtrlPayload(
+            magic: String,
+            payload: JSONObject,
+            sessionKey: ByteArray,
+            canonicalMsg: ByteArray
+        ): ByteArray {
+            val out = JSONObject(payload.toString())
+            val tagHex = VoiceChatAudioCodec.hmacSha256Tag16(sessionKey, canonicalMsg)
+                .joinToString("") { "%02x".format(it) }
+            out.put("auth", tagHex)
+            return encodePacket(magic, out)
+        }
+
+        fun verifyCtrlMac(
+            payload: JSONObject,
+            sessionKey: ByteArray,
+            canonicalMsg: ByteArray
+        ): Boolean {
+            val tagHex = payload.optString("auth", "").lowercase()
+            if (tagHex.length != VC_MAC_BYTES * 2) return false
+            val expected = VoiceChatAudioCodec.hmacSha256Tag16(sessionKey, canonicalMsg)
+                .joinToString("") { "%02x".format(it) }
+            return MessageDigest.isEqual(
+                expected.toByteArray(StandardCharsets.UTF_8),
+                tagHex.toByteArray(StandardCharsets.UTF_8)
+            )
+        }
+
+        fun canonicalPmvpClient(
+            roomTokenHex: String,
+            peerId: Int,
+            cseq: Long,
+            muted: Boolean,
+            nickname: String
+        ): ByteArray {
+            val nickBytes = nickname.toByteArray(StandardCharsets.UTF_8)
+            val prefix = "PMVP|C|$roomTokenHex|$peerId|$cseq|${if (muted) 1 else 0}|${nickBytes.size}:"
+                .toByteArray(StandardCharsets.UTF_8)
+            return prefix + nickBytes
+        }
+
+        fun canonicalPmvpHost(
+            roomId: String,
+            cseq: Long,
+            isVisible: Boolean,
+            rosterIds: List<Int>,
+            activeSpeakerId: Int
+        ): ByteArray {
+            val idsCsv = rosterIds.joinToString(",")
+            return "PMVP|H|$roomId|$cseq|${if (isVisible) 1 else 0}|${rosterIds.size}|$idsCsv|$activeSpeakerId"
+                .toByteArray(StandardCharsets.UTF_8)
+        }
+
+        fun canonicalPmvlClient(roomTokenHex: String, peerId: Int, cseq: Long): ByteArray {
+            return "PMVL|C|$roomTokenHex|$peerId|$cseq".toByteArray(StandardCharsets.UTF_8)
+        }
+
+        fun canonicalPmvlHost(
+            roomId: String,
+            cseq: Long,
+            peerId: Int,
+            kicked: Boolean,
+            reason: String
+        ): ByteArray {
+            val reasonBytes = reason.toByteArray(StandardCharsets.UTF_8)
+            val prefix = "PMVL|H|$roomId|$cseq|$peerId|${if (kicked) 1 else 0}|${reasonBytes.size}:"
+                .toByteArray(StandardCharsets.UTF_8)
+            return prefix + reasonBytes
         }
 
         fun deriveRoomTokenHex(roomId: String, roomName: String, password: String): String {
@@ -289,6 +446,18 @@ class VoiceChatLanCoordinator(
     private var hostTokenBytes: ByteArray = ByteArray(8)
 
     @Volatile
+    private var hostKdfSalt: String = ""
+
+    @Volatile
+    private var hostMasterKey: ByteArray = ByteArray(0)
+
+    @Volatile
+    private var hostSessionKey: ByteArray = ByteArray(0)
+
+    private val txCtrlSeq = AtomicLong(0L)
+    private val hostTxLock = Any()
+
+    @Volatile
     private var hostLocalIp: String = "127.0.0.1"
 
     @Volatile
@@ -299,6 +468,14 @@ class VoiceChatLanCoordinator(
 
     @Volatile
     private var lastKnownActiveSpeakerId: Int = 0
+
+    private data class NonceMeta(
+        val nonce: String,
+        val consumed: Boolean,
+        val graceUntilMs: Long,
+        val port: Int,
+        val peerId: Int
+    )
 
     private data class RemotePeerEntry(
         val peerId: Int,
@@ -313,9 +490,13 @@ class VoiceChatLanCoordinator(
         var lastSeenMs: Long = System.currentTimeMillis(),
         var lastAudioAtMs: Long = 0L,
         var levelDb: Float = -60f
-    )
+    ) {
+        var protoVersion: Int = 1
+        var lastCtrlSeq: Long = 0L
+    }
 
-    private val hostClientNonces = ConcurrentHashMap<String, String>()
+    private val hostClientNonces = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val hostClientNonceMeta = ConcurrentHashMap<String, NonceMeta>()
     private val hostRemotePeers = ConcurrentHashMap<Int, RemotePeerEntry>()
 
     @Volatile
@@ -332,6 +513,21 @@ class VoiceChatLanCoordinator(
 
     @Volatile
     private var clientRoomTokenBytes: ByteArray = ByteArray(8)
+
+    @Volatile
+    private var clientProtoVersion: Int = 1
+
+    @Volatile
+    private var clientVisible: Boolean = true
+
+    @Volatile
+    private var clientMasterKey: ByteArray = ByteArray(0)
+
+    @Volatile
+    private var clientSessionKey: ByteArray = ByteArray(0)
+
+    @Volatile
+    private var rxHostCtrlSeq: Long = 0L
 
     @Volatile
     private var clientSelfPeerId: Int = 0
@@ -437,7 +633,10 @@ class VoiceChatLanCoordinator(
                     port = pkt.port,
                     peerCount = max(1, payload.optInt("peer_count", 1)),
                     rttMs = max(1, (System.currentTimeMillis() - startedAt).toInt()),
-                    hostPlatform = hostPlatform
+                    hostPlatform = hostPlatform,
+                    protoVersion = max(1, payload.optInt("v", 1)),
+                    kdfSalt = payload.optString("kdf_salt", ""),
+                    kdfIter = payload.optInt("kdf_iter", VC_KDF_ITERATIONS).coerceIn(1000, 100_000)
                 )
             }
         } catch (_: Exception) {
@@ -473,9 +672,15 @@ class VoiceChatLanCoordinator(
         hostLastAudioAtMs = 0L
         hostLevelDb = -60f
         hostFallbackNonce = randomHex(8)
-        hostTokenHex = deriveRoomTokenHex(roomId, roomName, password)
+        hostTokenHex = randomHex(8)
         hostTokenBytes = VoiceChatAudioCodec.hexToTokenBytes(hostTokenHex)
+        hostKdfSalt = randomHex(8)
+        hostMasterKey = deriveVcMasterKey(roomName, password, hostKdfSalt, VC_KDF_ITERATIONS)
+        hostSessionKey = deriveVcSessionKey(hostMasterKey, hostTokenBytes)
+        txCtrlSeq.set(0L)
+        rxHostCtrlSeq = 0L
         hostClientNonces.clear()
+        hostClientNonceMeta.clear()
         hostRemotePeers.clear()
         lastKnownActiveSpeakerId = 0
         lastSpeakerNotifyMs = 0L
@@ -583,12 +788,16 @@ class VoiceChatLanCoordinator(
             hostLastAudioAtMs = now
             hostLevelDb = rmsDb
             if (hostRemotePeers.isNotEmpty()) {
-                val outPkt = DatagramPacket(packetBytes, packetBytes.size)
-                for (peer in hostRemotePeers.values) {
+                val peers = hostRemotePeers.values.toList()
+                val skey = hostSessionKey
+                val hasV1 = peers.any { it.protoVersion < 2 }
+                val hasV2 = peers.any { it.protoVersion >= 2 } && skey.isNotEmpty()
+                val pktV1 = if (hasV1) VoiceChatAudioCodec.stripAudioMac(packetBytes) else null
+                val pktV2 = if (hasV2) VoiceChatAudioCodec.signAudioPacket(packetBytes, skey) else null
+                for (peer in peers) {
+                    val outBytes = if (peer.protoVersion >= 2 && pktV2 != null) pktV2 else (pktV1 ?: continue)
                     try {
-                        outPkt.address = peer.address
-                        outPkt.port = peer.port
-                        sock.send(outPkt)
+                        sock.send(DatagramPacket(outBytes, outBytes.size, peer.address, peer.port))
                     } catch (_: Exception) {
                     }
                 }
@@ -596,8 +805,14 @@ class VoiceChatLanCoordinator(
             maybeNotifySpeakerChange(hostLocalIp, hostCallbacks, now)
         } else {
             val hAddr = clientHostAddress ?: return
+            val skey = clientSessionKey
+            val outBytes = if (clientProtoVersion >= 2 && skey.isNotEmpty()) {
+                VoiceChatAudioCodec.signAudioPacket(packetBytes, skey)
+            } else {
+                packetBytes
+            }
             try {
-                sock.send(DatagramPacket(packetBytes, packetBytes.size, hAddr, clientHostPort))
+                sock.send(DatagramPacket(outBytes, outBytes.size, hAddr, clientHostPort))
             } catch (_: Exception) {
             }
         }
@@ -611,14 +826,28 @@ class VoiceChatLanCoordinator(
         val removed = hostRemotePeers.remove(peerId) ?: return null
         val sock = activeSocket
         if (sock != null && !sock.isClosed) {
-            val pkt = encodePacket(
-                MAGIC_LEAVE,
-                JSONObject()
-                    .put("reason", reason)
-                    .put("kicked", true)
-                    .put("peer_id", peerId)
-            )
+            val skey = hostSessionKey
+            val rId = hostRoomId
+            val payload = JSONObject()
+                .put("reason", reason)
+                .put("kicked", true)
+                .put("peer_id", peerId)
+                .put("room_id", rId)
             scope.launch {
+                val pkt = synchronized(hostTxLock) {
+                    if (removed.protoVersion >= 2 && skey.isNotEmpty()) {
+                        val cseq = txCtrlSeq.incrementAndGet()
+                        payload.put("cseq", cseq)
+                        signCtrlPayload(
+                            MAGIC_LEAVE,
+                            payload,
+                            skey,
+                            canonicalPmvlHost(rId, cseq, peerId, true, reason)
+                        )
+                    } else {
+                        encodePacket(MAGIC_LEAVE, payload)
+                    }
+                }
                 repeat(2) {
                     try {
                         sock.send(DatagramPacket(pkt, pkt.size, removed.address, removed.port))
@@ -680,28 +909,62 @@ class VoiceChatLanCoordinator(
         }
 
         val selfPid = randomPeerId()
-        val proof = makePasswordProof(resolvedRoom.roomName, password, resolvedRoom.nonce)
-        val joinPayload = JSONObject().apply {
-            put("room_name", resolvedRoom.roomName)
-            put("proof", proof)
-            put("peer_id", selfPid)
-            put("nickname", nickname)
-            put("device_model", deviceModel)
-            put("platform", VoiceChatPlatform.ANDROID.wireId)
-            put("mode", "voicechat")
+        fun buildJoinPacket(
+            nonceVal: String,
+            saltVal: String,
+            itersVal: Int,
+            protoVer: Int
+        ): Pair<ByteArray, ByteArray> {
+            if (protoVer >= 2 && saltVal.isNotEmpty()) {
+                val mk = deriveVcMasterKey(resolvedRoom.roomName, password, saltVal, itersVal)
+                val p2 = makePasswordProofV2(mk, resolvedRoom.roomName, nonceVal)
+                val joinPayload = JSONObject().apply {
+                    put("v", VC_PROTO_VERSION)
+                    put("room_name", resolvedRoom.roomName)
+                    put("nonce", nonceVal)
+                    put("proof_v2", p2)
+                    put("peer_id", selfPid)
+                    put("nickname", nickname)
+                    put("device_model", deviceModel)
+                    put("platform", VoiceChatPlatform.ANDROID.wireId)
+                    put("mode", "voicechat")
+                }
+                return encodePacket(MAGIC_JOIN, joinPayload) to mk
+            }
+            val proof = makePasswordProof(resolvedRoom.roomName, password, nonceVal)
+            val joinPayload = JSONObject().apply {
+                put("room_name", resolvedRoom.roomName)
+                put("proof", proof)
+                put("peer_id", selfPid)
+                put("nickname", nickname)
+                put("device_model", deviceModel)
+                put("platform", VoiceChatPlatform.ANDROID.wireId)
+                put("mode", "voicechat")
+            }
+            return encodePacket(MAGIC_JOIN, joinPayload) to ByteArray(0)
         }
-        val joinBytes = encodePacket(MAGIC_JOIN, joinPayload)
+
+        val useV2 = resolvedRoom.protoVersion >= 2 && resolvedRoom.kdfSalt.isNotEmpty()
+        var curSalt = resolvedRoom.kdfSalt
+        var curIter = resolvedRoom.kdfIter
+        var (joinBytes, masterKey) = buildJoinPacket(
+            resolvedRoom.nonce,
+            curSalt,
+            curIter,
+            if (useV2) VC_PROTO_VERSION else 1
+        )
+        var retriedChallenge = false
 
         var sock: DatagramSocket? = null
         try {
             sock = DatagramSocket().apply {
-                soTimeout = 700
+                soTimeout = 400
             }
             val hostAddr = InetAddress.getByName(resolvedRoom.hostIp)
             sock.send(DatagramPacket(joinBytes, joinBytes.size, hostAddr, resolvedRoom.port))
             var lastSendMs = System.currentTimeMillis()
 
-            val deadline = lastSendMs + 2200L
+            val deadline = lastSendMs + 2400L
             val buf = ByteArray(4096)
             while (System.currentTimeMillis() < deadline) {
                 val now = System.currentTimeMillis()
@@ -719,6 +982,23 @@ class VoiceChatLanCoordinator(
                 if (decoded.first != MAGIC_JOIN_ACK) continue
                 val ack = decoded.second
                 if (!ack.optBoolean("ok", false)) {
+                    val retryNonce = ack.optString("nonce", "")
+                    if (ack.optBoolean("retry_auth", false) && !retriedChallenge && retryNonce.isNotEmpty()) {
+                        retriedChallenge = true
+                        curSalt = ack.optString("kdf_salt", curSalt).ifEmpty { curSalt }
+                        curIter = ack.optInt("kdf_iter", curIter).coerceIn(1000, 100_000)
+                        val rebuilt = buildJoinPacket(
+                            retryNonce,
+                            curSalt,
+                            curIter,
+                            if (curSalt.isNotEmpty()) VC_PROTO_VERSION else 1
+                        )
+                        joinBytes = rebuilt.first
+                        masterKey = rebuilt.second
+                        sock.send(DatagramPacket(joinBytes, joinBytes.size, hostAddr, resolvedRoom.port))
+                        lastSendMs = System.currentTimeMillis()
+                        continue
+                    }
                     val err = ack.optString("error", "Host rejected join request.")
                     val badPw = err.contains("password", ignoreCase = true)
                     sock.close()
@@ -726,12 +1006,29 @@ class VoiceChatLanCoordinator(
                 }
 
                 val tokHex = ack.optString("room_token", "")
+                val tokBytes = VoiceChatAudioCodec.hexToTokenBytes(tokHex)
+                val assignedPid = ack.optInt("peer_id", 0)
+                val effectiveSelfPid = if (assignedPid > 1) assignedPid else selfPid
+                val ackProto = max(1, ack.optInt("v", 1))
+                val sessionKey = if (ackProto >= 2 && masterKey.isNotEmpty()) {
+                    deriveVcSessionKey(masterKey, tokBytes)
+                } else {
+                    ByteArray(0)
+                }
+                val roomVisible = ack.optBoolean("is_visible", targetRoom != null)
+
                 clientHostAddress = hostAddr
                 clientHostPort = resolvedRoom.port
                 clientRoomId = ack.optString("room_id", resolvedRoom.roomId)
                 clientRoomTokenHex = tokHex
-                clientRoomTokenBytes = VoiceChatAudioCodec.hexToTokenBytes(tokHex)
-                clientSelfPeerId = selfPid
+                clientRoomTokenBytes = tokBytes
+                clientVisible = roomVisible
+                clientMasterKey = masterKey
+                clientSessionKey = sessionKey
+                clientProtoVersion = if (sessionKey.isNotEmpty()) VC_PROTO_VERSION else 1
+                txCtrlSeq.set(0L)
+                rxHostCtrlSeq = 0L
+                clientSelfPeerId = effectiveSelfPid
                 clientNickname = nickname
                 clientDeviceModel = deviceModel
                 clientMuted = false
@@ -739,9 +1036,8 @@ class VoiceChatLanCoordinator(
                 clientCallbacks = callbacks
                 activeSocket = sock
 
-                val initialPeers = parsePeersArray(ack.optJSONArray("peers"), selfPid)
+                val initialPeers = parsePeersArray(ack.optJSONArray("peers"), effectiveSelfPid)
                 val speakerName = ack.optString("active_speaker_name", "")
-                val roomVisible = ack.optBoolean("is_visible", targetRoom != null)
 
                 startClientLoops(sock, callbacks)
 
@@ -753,7 +1049,7 @@ class VoiceChatLanCoordinator(
                     isVisible = roomVisible,
                     hostIp = resolvedRoom.hostIp,
                     port = resolvedRoom.port,
-                    selfPeerId = selfPid,
+                    selfPeerId = effectiveSelfPid,
                     peers = initialPeers,
                     activeSpeakerName = speakerName
                 )
@@ -780,13 +1076,46 @@ class VoiceChatLanCoordinator(
         val token = clientRoomTokenHex
         val pid = clientSelfPeerId
         val wasHosting = hostRoomName.isNotEmpty()
-        val remoteAddrs = hostRemotePeers.values.map { it.address to it.port }
+        val hRoomId = hostRoomId
+        val hSessionKey = hostSessionKey
+        val cSessionKey = clientSessionKey
+        val cProtoVer = clientProtoVersion
+        val clientLeaveSeq = if (!wasHosting) txCtrlSeq.incrementAndGet() else 0L
+        val remoteTargets = hostRemotePeers.values.map { Triple(it.address, it.port, it.protoVersion) }
 
         sessionJob?.cancel()
         syncJob?.cancel()
         sessionJob = null
         syncJob = null
         activeSocket = null
+
+        val hostLeavePackets = if (wasHosting && remoteTargets.isNotEmpty()) {
+            synchronized(hostTxLock) {
+                val hostLeaveSeq = txCtrlSeq.incrementAndGet()
+                val closeReason = "Host closed the room."
+                val basePayload = JSONObject()
+                    .put("reason", closeReason)
+                    .put("room_id", hRoomId)
+                val pktV1 = encodePacket(MAGIC_LEAVE, basePayload)
+                val pktV2 = if (hSessionKey.isNotEmpty()) {
+                    val v2Payload = JSONObject(basePayload.toString())
+                        .put("peer_id", 0)
+                        .put("kicked", false)
+                        .put("cseq", hostLeaveSeq)
+                    signCtrlPayload(
+                        MAGIC_LEAVE,
+                        v2Payload,
+                        hSessionKey,
+                        canonicalPmvlHost(hRoomId, hostLeaveSeq, 0, false, closeReason)
+                    )
+                } else {
+                    pktV1
+                }
+                pktV1 to pktV2
+            }
+        } else {
+            null
+        }
 
         if (sock != null && !sock.isClosed) {
             val prevCleanup = cleanupJob
@@ -796,24 +1125,34 @@ class VoiceChatLanCoordinator(
                 } catch (_: Exception) {
                 }
                 try {
-                    if (wasHosting) {
-                        val pkt = encodePacket(
-                            MAGIC_LEAVE,
-                            JSONObject().put("reason", "Host closed the room.")
-                        )
-                        for ((addr, port) in remoteAddrs) {
+                    if (hostLeavePackets != null) {
+                        val (pktV1, pktV2) = hostLeavePackets
+                        for ((addr, port, pv) in remoteTargets) {
+                            val outBytes = if (pv >= 2 && hSessionKey.isNotEmpty()) pktV2 else pktV1
                             try {
-                                sock.send(DatagramPacket(pkt, pkt.size, addr, port))
+                                sock.send(DatagramPacket(outBytes, outBytes.size, addr, port))
                             } catch (_: Exception) {
                             }
                         }
                     } else if (hAddr != null && token.isNotEmpty()) {
-                        val pkt = encodePacket(
-                            MAGIC_LEAVE,
-                            JSONObject()
-                                .put("peer_id", pid)
-                                .put("room_token", token)
-                        )
+                        val pkt = if (cProtoVer >= 2 && cSessionKey.isNotEmpty()) {
+                            signCtrlPayload(
+                                MAGIC_LEAVE,
+                                JSONObject()
+                                    .put("peer_id", pid)
+                                    .put("room_token", token)
+                                    .put("cseq", clientLeaveSeq),
+                                cSessionKey,
+                                canonicalPmvlClient(token, pid, clientLeaveSeq)
+                            )
+                        } else {
+                            encodePacket(
+                                MAGIC_LEAVE,
+                                JSONObject()
+                                    .put("peer_id", pid)
+                                    .put("room_token", token)
+                            )
+                        }
                         sock.send(DatagramPacket(pkt, pkt.size, hAddr, clientHostPort))
                     }
                 } catch (_: Exception) {
@@ -834,17 +1173,27 @@ class VoiceChatLanCoordinator(
         hostLevelDb = -60f
         hostTokenHex = ""
         hostTokenBytes = ByteArray(8)
+        hostKdfSalt = ""
+        hostMasterKey = ByteArray(0)
+        hostSessionKey = ByteArray(0)
         hostCallbacks = null
         hostRemotePeers.clear()
         hostClientNonces.clear()
+        hostClientNonceMeta.clear()
         lastKnownActiveSpeakerId = 0
         lastSpeakerNotifyMs = 0L
         clientHostAddress = null
         clientRoomId = ""
         clientSelfPeerId = 0
         clientMuted = false
+        clientVisible = true
         clientRoomTokenHex = ""
         clientRoomTokenBytes = ByteArray(8)
+        clientProtoVersion = 1
+        clientMasterKey = ByteArray(0)
+        clientSessionKey = ByteArray(0)
+        txCtrlSeq.set(0L)
+        rxHostCtrlSeq = 0L
         clientCallbacks = null
         clientLastHostContactMs = 0L
     }
@@ -881,6 +1230,12 @@ class VoiceChatLanCoordinator(
                         audio.pcm16.isNotEmpty() &&
                         MessageDigest.isEqual(audio.roomTokenBytes, clientRoomTokenBytes)
                     ) {
+                        val skey = clientSessionKey
+                        if (clientProtoVersion >= 2 && skey.isNotEmpty()) {
+                            if (!VoiceChatAudioCodec.verifyAudioMac(pkt.data, pkt.length, skey)) {
+                                continue
+                            }
+                        }
                         clientLastHostContactMs = System.currentTimeMillis()
                         val rmsDb = VoiceChatAudioCodec.computePcm16RmsDb(audio.pcm16)
                         callbacks.onAudioPacketReceived(audio.senderPeerId, audio.pcm16, rmsDb)
@@ -891,18 +1246,76 @@ class VoiceChatLanCoordinator(
                 val decoded = decodePacket(pkt.data, pkt.length) ?: continue
                 when (decoded.first) {
                     MAGIC_PEER_SYNC -> {
-                        if (decoded.second.optString("room_id") == clientRoomId) {
-                            clientLastHostContactMs = System.currentTimeMillis()
-                            if (decoded.second.has("is_visible")) {
-                                callbacks.onRoomVisibilityUpdated(decoded.second.optBoolean("is_visible", true))
+                        val payload = decoded.second
+                        if (payload.optString("room_id") == clientRoomId) {
+                            val peersArray = payload.optJSONArray("peers")
+                            val skey = clientSessionKey
+                            if (clientProtoVersion >= 2 && skey.isNotEmpty()) {
+                                val cseq = payload.optLong("cseq", 0L)
+                                if (cseq <= rxHostCtrlSeq) continue
+                                val isVis = payload.optBoolean("is_visible", clientVisible)
+                                val actId = payload.optInt("active_speaker_id", 0)
+                                val rosterIds = buildList {
+                                    if (peersArray != null) {
+                                        for (i in 0 until peersArray.length()) {
+                                            peersArray.optJSONObject(i)?.let { add(it.optInt("peer_id", 0)) }
+                                        }
+                                    }
+                                }
+                                if (!verifyCtrlMac(
+                                        payload,
+                                        skey,
+                                        canonicalPmvpHost(clientRoomId, cseq, isVis, rosterIds, actId)
+                                    )
+                                ) {
+                                    continue
+                                }
+                                rxHostCtrlSeq = cseq
                             }
-                            val peers = parsePeersArray(decoded.second.optJSONArray("peers"), clientSelfPeerId)
-                            val speaker = decoded.second.optString("active_speaker_name", "")
+                            clientLastHostContactMs = System.currentTimeMillis()
+                            if (payload.has("is_visible")) {
+                                val vis = payload.optBoolean("is_visible", true)
+                                clientVisible = vis
+                                callbacks.onRoomVisibilityUpdated(vis)
+                            }
+                            val peers = parsePeersArray(peersArray, clientSelfPeerId)
+                            val speaker = payload.optString("active_speaker_name", "")
                             callbacks.onPeersUpdated(peers, speaker)
                         }
                     }
                     MAGIC_LEAVE -> {
-                        val reason = decoded.second.optString("reason", "Host closed the room.")
+                        val expectedHost = clientHostAddress
+                        if (expectedHost == null || pkt.port != clientHostPort ||
+                            (pkt.address != expectedHost && pkt.address?.hostAddress != expectedHost.hostAddress)
+                        ) {
+                            continue
+                        }
+                        val payload = decoded.second
+                        if (payload.has("room_id") && payload.optString("room_id", "") != clientRoomId) {
+                            continue
+                        }
+                        if (payload.has("room_token") &&
+                            (clientRoomTokenHex.isEmpty() || payload.optString("room_token", "") != clientRoomTokenHex)
+                        ) {
+                            continue
+                        }
+                        val reason = payload.optString("reason", "Host closed the room.")
+                        val skey = clientSessionKey
+                        if (clientProtoVersion >= 2 && skey.isNotEmpty()) {
+                            val cseq = payload.optLong("cseq", 0L)
+                            if (cseq <= rxHostCtrlSeq) continue
+                            val lPid = payload.optInt("peer_id", 0)
+                            val lKicked = payload.optBoolean("kicked", false)
+                            if (!verifyCtrlMac(
+                                    payload,
+                                    skey,
+                                    canonicalPmvlHost(clientRoomId, cseq, lPid, lKicked, reason)
+                                )
+                            ) {
+                                continue
+                            }
+                            rxHostCtrlSeq = cseq
+                        }
                         closeClientSession(sock, callbacks, reason)
                         break
                     }
@@ -913,17 +1326,33 @@ class VoiceChatLanCoordinator(
         syncJob = scope.launch {
             while (isActive) {
                 val addr = clientHostAddress ?: break
+                val skey = clientSessionKey
+                val tokHex = clientRoomTokenHex
+                val selfPid = clientSelfPeerId
+                val mutedNow = clientMuted
+                val nickNow = clientNickname
                 val payload = JSONObject().apply {
-                    put("room_token", clientRoomTokenHex)
-                    put("peer_id", clientSelfPeerId)
-                    put("nickname", clientNickname)
+                    put("room_token", tokHex)
+                    put("peer_id", selfPid)
+                    put("nickname", nickNow)
                     put("device_model", clientDeviceModel)
                     put("platform", VoiceChatPlatform.ANDROID.wireId)
                     put("mode", "voicechat")
-                    put("talking", !clientMuted)
-                    put("muted", clientMuted)
+                    put("talking", !mutedNow)
+                    put("muted", mutedNow)
                 }
-                val bytes = encodePacket(MAGIC_PEER_SYNC, payload)
+                val bytes = if (clientProtoVersion >= 2 && skey.isNotEmpty()) {
+                    val cseq = txCtrlSeq.incrementAndGet()
+                    payload.put("cseq", cseq)
+                    signCtrlPayload(
+                        MAGIC_PEER_SYNC,
+                        payload,
+                        skey,
+                        canonicalPmvpClient(tokHex, selfPid, cseq, mutedNow, nickNow)
+                    )
+                } else {
+                    encodePacket(MAGIC_PEER_SYNC, payload)
+                }
                 try {
                     sock.send(DatagramPacket(bytes, bytes.size, addr, clientHostPort))
                 } catch (_: Exception) {
@@ -945,6 +1374,10 @@ class VoiceChatLanCoordinator(
         clientHostAddress = null
         clientRoomTokenHex = ""
         clientRoomTokenBytes = ByteArray(8)
+        clientProtoVersion = 1
+        clientMasterKey = ByteArray(0)
+        clientSessionKey = ByteArray(0)
+        rxHostCtrlSeq = 0L
         clientCallbacks = null
         try {
             sock.close()
@@ -967,6 +1400,12 @@ class VoiceChatLanCoordinator(
         if (!MessageDigest.isEqual(audio.roomTokenBytes, hostTokenBytes)) return
 
         val entry = hostRemotePeers[audio.senderPeerId] ?: return
+        val senderIp = pkt.address?.hostAddress ?: return
+        if (senderIp != entry.ip) return
+        val skey = hostSessionKey
+        if (entry.protoVersion >= 2 && skey.isNotEmpty()) {
+            if (!VoiceChatAudioCodec.verifyAudioMac(pkt.data, pkt.length, skey)) return
+        }
         val now = System.currentTimeMillis()
         val rmsDb = VoiceChatAudioCodec.computePcm16RmsDb(audio.pcm16)
 
@@ -975,17 +1414,27 @@ class VoiceChatLanCoordinator(
         entry.levelDb = rmsDb
         entry.address = pkt.address
         entry.port = pkt.port
-        pkt.address?.hostAddress?.let { entry.ip = it }
 
-        // Forward packet to all other authenticated room peers
+        // Forward packet to all other authenticated room peers (converting MAC between v1 & v2 peers)
         if (hostRemotePeers.size > 1) {
-            val fwdPkt = DatagramPacket(pkt.data, pkt.length)
-            for ((pid, target) in hostRemotePeers.entries) {
-                if (pid == audio.senderPeerId) continue
+            val targets = hostRemotePeers.values.filter { it.peerId != audio.senderPeerId }
+            val hasV2 = targets.any { it.protoVersion >= 2 } && skey.isNotEmpty()
+            val hasV1 = targets.any { it.protoVersion < 2 }
+            val hasMacFlag = (audio.flags and VoiceChatAudioCodec.AUDIO_FLAG_AUTH_MAC) != 0
+            val pktV2 = if (hasV2) {
+                if (hasMacFlag) pkt.data.copyOf(pkt.length) else VoiceChatAudioCodec.signAudioPacket(pkt.data, skey, pkt.length)
+            } else {
+                null
+            }
+            val pktV1 = if (hasV1) {
+                if (hasMacFlag) VoiceChatAudioCodec.stripAudioMac(pkt.data, pkt.length) else pkt.data.copyOf(pkt.length)
+            } else {
+                null
+            }
+            for (target in targets) {
+                val outBytes = if (target.protoVersion >= 2 && pktV2 != null) pktV2 else (pktV1 ?: continue)
                 try {
-                    fwdPkt.address = target.address
-                    fwdPkt.port = target.port
-                    sock.send(fwdPkt)
+                    sock.send(DatagramPacket(outBytes, outBytes.size, target.address, target.port))
                 } catch (_: Exception) {
                 }
             }
@@ -1033,16 +1482,32 @@ class VoiceChatLanCoordinator(
                     return
                 }
                 val nonce = randomHex(8)
-                if (hostClientNonces.size > 256) {
-                    hostClientNonces.clear()
+                val nowMs = System.currentTimeMillis()
+                hostClientNonces.entries.removeIf {
+                    if (it.value.second < nowMs) {
+                        hostClientNonceMeta.remove(it.key)
+                        true
+                    } else {
+                        false
+                    }
                 }
-                hostClientNonces[senderIp] = nonce
+                if (hostClientNonces.size >= 256 && !hostClientNonces.containsKey(senderIp)) {
+                    val oldestIp = hostClientNonces.entries.minByOrNull { it.value.second }?.key
+                    if (oldestIp != null) {
+                        hostClientNonces.remove(oldestIp)
+                        hostClientNonceMeta.remove(oldestIp)
+                    }
+                }
+                hostClientNonces[senderIp] = nonce to (nowMs + NONCE_TTL_MS)
+                hostClientNonceMeta[senderIp] = NonceMeta(nonce, false, 0L, 0, 0)
                 val info = JSONObject().apply {
-                    put("v", 1)
+                    put("v", VC_PROTO_VERSION)
                     put("room_id", hostRoomId)
                     put("room_name", hostRoomName)
                     put("has_password", hostPassword.isNotEmpty())
                     put("is_visible", hostVisible)
+                    put("kdf_salt", hostKdfSalt)
+                    put("kdf_iter", VC_KDF_ITERATIONS)
                     put("nonce", nonce)
                     put("host_name", hostNickname)
                     put("host_device", hostDeviceModel)
@@ -1071,25 +1536,124 @@ class VoiceChatLanCoordinator(
                     }
                     return
                 }
-                val nonce = hostClientNonces[senderIp] ?: hostFallbackNonce
-                val proof = payload.optString("proof", "")
-                if (!verifyPasswordProof(hostRoomName, hostPassword, nonce, proof)) {
-                    val ack = JSONObject().apply {
-                        put("ok", false)
-                        put(
-                            "error",
-                            if (hostPassword.isNotEmpty()) "Incorrect room password." else "Room verification failed."
-                        )
+                val nowMs = System.currentTimeMillis()
+                val rawReqPid = payload.optInt("peer_id", 0)
+                val proofV2 = payload.optString("proof_v2", "")
+                var peerProto = 1
+
+                if (proofV2.isNotEmpty()) {
+                    val reqNonce = payload.optString("nonce", "")
+                    val nonceEntry = hostClientNonces[senderIp]
+                    val meta = hostClientNonceMeta[senderIp]
+                    val nonceValid = nonceEntry != null &&
+                        nonceEntry.second >= nowMs &&
+                        reqNonce.isNotEmpty() &&
+                        nonceEntry.first == reqNonce
+                    val inGrace = nonceValid &&
+                        meta != null &&
+                        meta.nonce == reqNonce &&
+                        meta.consumed &&
+                        nowMs <= meta.graceUntilMs &&
+                        port == meta.port &&
+                        rawReqPid == meta.peerId
+                    val alreadyUsed = nonceValid &&
+                        meta != null &&
+                        meta.nonce == reqNonce &&
+                        meta.consumed &&
+                        !inGrace
+
+                    if (!nonceValid || alreadyUsed) {
+                        val freshNonce = randomHex(8)
+                        hostClientNonces[senderIp] = freshNonce to (nowMs + NONCE_TTL_MS)
+                        hostClientNonceMeta[senderIp] = NonceMeta(freshNonce, false, 0L, 0, 0)
+                        val ack = JSONObject().apply {
+                            put("ok", false)
+                            put("retry_auth", true)
+                            put("v", VC_PROTO_VERSION)
+                            put("nonce", freshNonce)
+                            put("kdf_salt", hostKdfSalt)
+                            put("kdf_iter", VC_KDF_ITERATIONS)
+                            put("error", "Challenge expired; retrying...")
+                        }
+                        val bytes = encodePacket(MAGIC_JOIN_ACK, ack)
+                        try {
+                            sock.send(DatagramPacket(bytes, bytes.size, addr, port))
+                        } catch (_: Exception) {
+                        }
+                        return
                     }
-                    val bytes = encodePacket(MAGIC_JOIN_ACK, ack)
-                    try {
-                        sock.send(DatagramPacket(bytes, bytes.size, addr, port))
-                    } catch (_: Exception) {
+
+                    if (!verifyPasswordProofV2(hostMasterKey, hostRoomName, reqNonce, proofV2)) {
+                        hostClientNonces.remove(senderIp)
+                        hostClientNonceMeta.remove(senderIp)
+                        val ack = JSONObject().apply {
+                            put("ok", false)
+                            put("retry_auth", false)
+                            put(
+                                "error",
+                                if (hostPassword.isNotEmpty()) "Incorrect room password." else "Room verification failed."
+                            )
+                        }
+                        val bytes = encodePacket(MAGIC_JOIN_ACK, ack)
+                        try {
+                            sock.send(DatagramPacket(bytes, bytes.size, addr, port))
+                        } catch (_: Exception) {
+                        }
+                        return
                     }
-                    return
+
+                    hostClientNonceMeta[senderIp] = NonceMeta(reqNonce, true, nowMs + NONCE_GRACE_MS, port, rawReqPid)
+                    peerProto = VC_PROTO_VERSION
+                } else {
+                    val nonceEntry = hostClientNonces[senderIp]
+                    val meta = hostClientNonceMeta[senderIp]
+                    val nonce = if (nonceEntry != null && nonceEntry.second >= nowMs) {
+                        if (meta != null && meta.nonce == nonceEntry.first && meta.consumed) {
+                            val freshNonce = randomHex(8)
+                            hostClientNonces[senderIp] = freshNonce to (nowMs + NONCE_TTL_MS)
+                            hostClientNonceMeta[senderIp] = NonceMeta(freshNonce, false, 0L, 0, 0)
+                            val ack = JSONObject().apply {
+                                put("ok", false)
+                                put("retry_auth", true)
+                                put("nonce", freshNonce)
+                                put("error", "Challenge expired; please retry.")
+                            }
+                            val bytes = encodePacket(MAGIC_JOIN_ACK, ack)
+                            try {
+                                sock.send(DatagramPacket(bytes, bytes.size, addr, port))
+                            } catch (_: Exception) {
+                            }
+                            return
+                        }
+                        nonceEntry.first
+                    } else {
+                        hostFallbackNonce
+                    }
+                    val proof = payload.optString("proof", "")
+                    if (!verifyPasswordProof(hostRoomName, hostPassword, nonce, proof)) {
+                        val ack = JSONObject().apply {
+                            put("ok", false)
+                            put(
+                                "error",
+                                if (hostPassword.isNotEmpty()) "Incorrect room password." else "Room verification failed."
+                            )
+                        }
+                        val bytes = encodePacket(MAGIC_JOIN_ACK, ack)
+                        try {
+                            sock.send(DatagramPacket(bytes, bytes.size, addr, port))
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
                 }
 
-                val pid = payload.optInt("peer_id", 0).let { if (it > 1) it else randomPeerId() }
+                var pid = rawReqPid.let { if (it > 1) it else randomPeerId() }
+                val existingWithPid = hostRemotePeers[pid]
+                if (existingWithPid != null && existingWithPid.ip != senderIp) {
+                    do {
+                        pid = randomPeerId()
+                    } while (pid <= 1 || hostRemotePeers.containsKey(pid))
+                }
                 val nick = payload.optString("nickname", senderIp).trim().take(28).ifEmpty { senderIp }
                 val dev = payload.optString("device_model", "").trim().take(28)
                 val plat = VoiceChatPlatform.fromWire(payload.optString("platform", ""), dev)
@@ -1112,18 +1676,23 @@ class VoiceChatLanCoordinator(
                     muted = false,
                     talking = true,
                     lastSeenMs = System.currentTimeMillis()
-                )
+                ).apply {
+                    this.protoVersion = peerProto
+                    this.lastCtrlSeq = 0L
+                }
 
                 val now = System.currentTimeMillis()
                 val roster = buildHostRoster(localIp, now)
                 val (activeId, speaker) = computeActiveSpeaker(now)
                 val ack = JSONObject().apply {
                     put("ok", true)
+                    put("v", peerProto)
                     put("room_id", hostRoomId)
                     put("room_name", hostRoomName)
                     put("has_password", hostPassword.isNotEmpty())
                     put("is_visible", hostVisible)
                     put("room_token", hostTokenHex)
+                    put("peer_id", pid)
                     put("sample_rate", VoiceChatAudioCodec.VC_SAMPLE_RATE)
                     put("peers", peersToJsonArray(roster))
                     put("active_speaker_id", activeId)
@@ -1139,13 +1708,30 @@ class VoiceChatLanCoordinator(
             }
 
             MAGIC_PEER_SYNC -> {
-                if (payload.optString("room_token") != hostTokenHex) return
+                val tokHex = payload.optString("room_token", "")
+                if (tokHex != hostTokenHex) return
                 val pid = payload.optInt("peer_id", 0)
                 if (pid <= 1) return
                 val existing = hostRemotePeers[pid] ?: return
+                if (senderIp != existing.ip) return
+                val skey = hostSessionKey
+                if (existing.protoVersion >= 2 && skey.isNotEmpty()) {
+                    val cseq = payload.optLong("cseq", 0L)
+                    if (cseq <= existing.lastCtrlSeq) return
+                    val pMuted = payload.optBoolean("muted", existing.muted)
+                    val rawNick = payload.optString("nickname", "")
+                    if (!verifyCtrlMac(
+                            payload,
+                            skey,
+                            canonicalPmvpClient(tokHex, pid, cseq, pMuted, rawNick)
+                        )
+                    ) {
+                        return
+                    }
+                    existing.lastCtrlSeq = cseq
+                }
                 val now = System.currentTimeMillis()
                 existing.lastSeenMs = now
-                existing.ip = senderIp
                 existing.address = addr
                 existing.port = port
                 existing.muted = payload.optBoolean("muted", existing.muted)
@@ -1171,8 +1757,19 @@ class VoiceChatLanCoordinator(
             }
 
             MAGIC_LEAVE -> {
-                if (payload.optString("room_token") != hostTokenHex) return
+                val tokHex = payload.optString("room_token", "")
+                if (tokHex != hostTokenHex) return
                 val pid = payload.optInt("peer_id", 0)
+                if (pid <= 1) return
+                val existing = hostRemotePeers[pid] ?: return
+                if (senderIp != existing.ip) return
+                val skey = hostSessionKey
+                if (existing.protoVersion >= 2 && skey.isNotEmpty()) {
+                    val cseq = payload.optLong("cseq", 0L)
+                    if (cseq <= existing.lastCtrlSeq) return
+                    if (!verifyCtrlMac(payload, skey, canonicalPmvlClient(tokHex, pid, cseq))) return
+                    existing.lastCtrlSeq = cseq
+                }
                 if (hostRemotePeers.remove(pid) != null) {
                     val now = System.currentTimeMillis()
                     val roster = buildHostRoster(localIp, now)
@@ -1208,22 +1805,41 @@ class VoiceChatLanCoordinator(
         val now = System.currentTimeMillis()
         val roster = buildHostRoster(localIp, now)
         val (activeId, speaker) = computeActiveSpeaker(now)
+        val hRoomId = hostRoomId
+        val hVisible = hostVisible
+        val skey = hostSessionKey
+        val targets = hostRemotePeers.values.toList()
+        val hasV1 = targets.any { it.protoVersion < 2 }
+        val hasV2 = targets.any { it.protoVersion >= 2 } && skey.isNotEmpty()
         val payload = JSONObject().apply {
-            put("room_id", hostRoomId)
+            put("room_id", hRoomId)
             put("room_name", hostRoomName)
-            put("is_visible", hostVisible)
+            put("is_visible", hVisible)
             put("peers", peersToJsonArray(roster))
             put("active_speaker_id", activeId)
             put("active_speaker_name", speaker)
         }
-        val bytes = encodePacket(MAGIC_PEER_SYNC, payload)
-        val outPkt = DatagramPacket(bytes, bytes.size)
-        for (peer in hostRemotePeers.values) {
-            try {
-                outPkt.address = peer.address
-                outPkt.port = peer.port
-                sock.send(outPkt)
-            } catch (_: Exception) {
+        val bytesV1 = if (hasV1) encodePacket(MAGIC_PEER_SYNC, payload) else null
+        synchronized(hostTxLock) {
+            if (activeSocket !== sock || hostRoomName.isEmpty()) return
+            val bytesV2 = if (hasV2) {
+                val cseq = txCtrlSeq.incrementAndGet()
+                val v2Payload = JSONObject(payload.toString()).put("cseq", cseq)
+                signCtrlPayload(
+                    MAGIC_PEER_SYNC,
+                    v2Payload,
+                    skey,
+                    canonicalPmvpHost(hRoomId, cseq, hVisible, roster.map { it.peerId }, activeId)
+                )
+            } else {
+                null
+            }
+            for (peer in targets) {
+                val outBytes = if (peer.protoVersion >= 2 && bytesV2 != null) bytesV2 else (bytesV1 ?: continue)
+                try {
+                    sock.send(DatagramPacket(outBytes, outBytes.size, peer.address, peer.port))
+                } catch (_: Exception) {
+                }
             }
         }
     }

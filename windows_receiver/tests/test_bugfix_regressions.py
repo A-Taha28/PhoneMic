@@ -157,7 +157,9 @@ def _install_stubs_if_numpy_missing():
     # Minimal phonemic.dsp stub so real phonemic.engine loads cleanly without real numpy
     import phonemic  # noqa: F401
     dsp_mod = types.ModuleType("phonemic.dsp")
+    dsp_mod.EQ_BANDS = 5
     dsp_mod.FX_BASE = {"active_preset": "Default"}
+    dsp_mod.db_to_lin = lambda db: 10.0 ** (float(db) / 20.0)
 
     class _StubProcessor:
         def __init__(self, config=None, fs=48000):
@@ -318,6 +320,312 @@ class KeepaliveAndConsoleTests(unittest.TestCase):
         self.assertTrue(ok2)
         k32_alloc.AttachConsole.assert_called_once_with(-1)
         k32_alloc.AllocConsole.assert_called_once_with()
+
+    def test_a6_tcp_per_ip_limit_8_different_ips_and_first_frame_timeout(self):
+        import socket
+        import struct
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(os.path.join(tmp, "cfg.json"))
+            cfg.data["network"]["beacon"] = False
+            rx = engine_mod.Receiver(cfg, sd_module=None)
+            rx.running = True
+            net = rx.net
+            net.TCP_FIRST_FRAME_TIMEOUT_S = 0.6
+
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+
+            net.port = port
+            net.gen = 1
+            t_tcp = threading.Thread(target=net._tcp_loop, args=(1,), daemon=True)
+            t_tcp.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while net.tcp_server is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNotNone(net.tcp_server)
+
+                # 1 & 2 phones from 127.0.0.1 connect and stay open with valid PM01 frames
+                pm01_frame = b"PM01" + struct.pack(">I", 1) + (b"\x00\x02" * 480)
+                c1 = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                c2 = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                c3 = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                try:
+                    for c in (c1, c2, c3):
+                        c.sendall(pm01_frame)
+                    time.sleep(0.15)
+                    self.assertEqual(len(net._tcp_clients), 3)
+
+                    # 4th simultaneous connection from same IP is rejected by per-IP cap (3)
+                    c4 = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                    try:
+                        time.sleep(0.15)
+                        self.assertEqual(len(net._tcp_clients), 3)
+                    finally:
+                        c4.close()
+                finally:
+                    for c in (c1, c2, c3):
+                        c.close()
+
+                deadline = time.monotonic() + 1.5
+                while net._tcp_clients and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+                # Trickle attacker sending 1 byte repeatedly without valid frame is evicted after TCP_FIRST_FRAME_TIMEOUT_S
+                trickle = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                try:
+                    t_end = time.monotonic() + 1.1
+                    closed_by_server = False
+                    while time.monotonic() < t_end:
+                        try:
+                            trickle.sendall(b"X")
+                            trickle.settimeout(0.05)
+                            try:
+                                r = trickle.recv(16)
+                                if r == b"":
+                                    closed_by_server = True
+                                    break
+                            except socket.timeout:
+                                pass
+                        except OSError:
+                            closed_by_server = True
+                            break
+                        time.sleep(0.15)
+                    self.assertTrue(closed_by_server or len(net._tcp_clients) == 0)
+                finally:
+                    trickle.close()
+            finally:
+                net.stop()
+                t_tcp.join(timeout=1.5)
+                cfg.close()
+
+        # Verify 8 different-IP phones all connect concurrently via _tcp_loop
+        with tempfile.TemporaryDirectory() as tmp2:
+            cfg2 = ConfigManager(os.path.join(tmp2, "cfg.json"))
+            cfg2.data["network"]["beacon"] = False
+            rx2 = engine_mod.Receiver(cfg2, sd_module=None)
+            rx2.running = True
+            net2 = rx2.net
+            listener2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener2.bind(("127.0.0.1", 0))
+            listener2.listen(16)
+            lport2 = listener2.getsockname()[1]
+            pairs = []
+            for _ in range(8):
+                cs = socket.create_connection(("127.0.0.1", lport2), timeout=1.0)
+                ss, _ = listener2.accept()
+                pairs.append((ss, cs))
+            listener2.close()
+            accept_items = [(pairs[i][0], (f"10.0.0.{i + 1}", 50000 + i)) for i in range(8)]
+            idx = [0]
+
+            class _FakeSrv:
+                def setsockopt(self, *a): pass
+                def bind(self, *a): pass
+                def listen(self, *a): pass
+                def settimeout(self, *a): pass
+                def close(self): pass
+                def accept(self):
+                    if idx[0] < len(accept_items):
+                        item = accept_items[idx[0]]
+                        idx[0] += 1
+                        return item
+                    time.sleep(0.05)
+                    raise socket.timeout()
+
+            orig_make = net2._make_socket
+            net2._make_socket = lambda kind: _FakeSrv() if kind == socket.SOCK_STREAM else orig_make(kind)
+            net2.gen = 1
+            net2.port = 5001
+            t_loop = threading.Thread(target=net2._tcp_loop, args=(1,), daemon=True)
+            t_loop.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while idx[0] < 8 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                pm01_frame = b"PM01" + struct.pack(">I", 1) + (b"\x00\x02" * 480)
+                for _, client_sock in pairs:
+                    client_sock.sendall(pm01_frame)
+                time.sleep(0.15)
+                self.assertEqual(len(net2._tcp_clients), 8)
+            finally:
+                net2.stop()
+                t_loop.join(timeout=1.5)
+                for a_s, b_s in pairs:
+                    for s in (a_s, b_s):
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                cfg2.close()
+
+    def test_a7_primary_only_client_format_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(os.path.join(tmp, "cfg.json"))
+            cfg.data["network"]["beacon"] = False
+            cfg.data["network"]["lock_client"] = False
+            rx = engine_mod.Receiver(cfg, sd_module=None)
+            rx.running = True
+            try:
+                p1 = ("192.168.1.10", 50001)
+                p2 = ("192.168.1.20", 50002)
+                rx.on_packet(1, b"\x00" * 960, p1, "UDP", sample_rate=48000, channels=1, fmt_code=FMT_PCM_16)
+                rx.on_packet(1, b"\x00" * 960, p2, "UDP", sample_rate=16000, channels=2, fmt_code=FMT_PCM_24)
+                # Primary metadata stays pinned to phone 1
+                self.assertEqual(rx.client_sample_rate, 48000)
+                self.assertEqual(rx.client_channels, 1)
+                self.assertEqual(rx.client_fmt_code, FMT_PCM_16)
+                self.assertEqual(rx.client_streams[p2].sample_rate, 16000)
+                self.assertEqual(rx.client_streams[p2].channels, 2)
+                self.assertEqual(rx.client_streams[p2].fmt_code, FMT_PCM_24)
+
+                # With lock_client=True, rejected packet from p3 must not overwrite rate
+                cfg.data["network"]["lock_client"] = True
+                rx.on_packet(1, b"\x00" * 960, ("192.168.1.30", 50003), "UDP", sample_rate=8000, channels=2, fmt_code=FMT_PCM_8)
+                self.assertEqual(rx.client_sample_rate, 48000)
+                self.assertEqual(rx.client_channels, 1)
+                self.assertEqual(rx.client_fmt_code, FMT_PCM_16)
+            finally:
+                cfg.close()
+
+    def test_a8_no_so_reuseaddr_on_posix_udp_socket(self):
+        import socket
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(os.path.join(tmp, "cfg.json"))
+            cfg.data["network"]["beacon"] = False
+            rx1 = engine_mod.Receiver(cfg, sd_module=None)
+            rx2 = engine_mod.Receiver(cfg, sd_module=None)
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.bind(("0.0.0.0", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+            try:
+                tcp_sock = rx1.net._make_socket(socket.SOCK_STREAM)
+                try:
+                    self.assertNotEqual(tcp_sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR), 0)
+                finally:
+                    tcp_sock.close()
+
+                rx1.net.start(port)
+                deadline = time.monotonic() + 2.0
+                while rx1.net.udp is None and not rx1.net.udp_error and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(rx1.net.udp_error, "")
+
+                rx2.net.start(port)
+                deadline = time.monotonic() + 2.0
+                while not rx2.net.udp_error and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn(f"UDP port {port} unavailable:", rx2.net.udp_error)
+            finally:
+                rx2.net.stop()
+                rx1.net.stop()
+                cfg.close()
+
+    def test_c2_pm05_receiver_udp_tcp_auth_and_config(self):
+        import socket
+        import struct
+        import threading
+        import time
+        from phonemic import settings_meta as sm
+        from phonemic.bindings import SettingsBinder
+        from phonemic.const import CMD_PAUSE, CMD_PAUSE_AUTH, FMT_PCM_16
+        from phonemic.wire import decode_stream_key, pack_pm05_packet, verify_auth_cmd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ConfigManager(os.path.join(tmp, "c2_cfg.json"))
+            cfg.data["network"]["beacon"] = False
+            cfg.data["network"]["lock_client"] = False
+
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+
+            cfg.data["network"]["port"] = port
+            rx = engine_mod.Receiver(cfg, sd_module=None)
+            # Enabling require_auth via SettingsBinder auto-generates a 32-hex CSPRNG stream_key
+            binder = SettingsBinder(rx)
+            binder.set(sm.BY_KEY["network.require_auth"], True)
+            key_hex = cfg.data["network"]["stream_key"]
+            key_bytes = decode_stream_key(key_hex)
+            self.assertEqual(len(key_hex), 32)
+            self.assertEqual(len(key_bytes), 16)
+
+            rx.running = True
+            rx.net.port = port
+            rx.net.start(port)
+            time.sleep(0.2)
+
+            usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            usock.settimeout(1.5)
+            try:
+                # 1. Discovery probe still responds with PMA1 without leaking stream_key
+                usock.sendto(b"PM_DISCOVER", ("127.0.0.1", port))
+                disc_rep, _ = usock.recvfrom(256)
+                self.assertTrue(disc_rep.startswith(b"PMA1 "))
+                self.assertNotIn(key_hex.encode("ascii"), disc_rep)
+
+                # 2. Unauthenticated PM01 UDP packet is rejected when require_auth=True
+                pcm = b"\x01\x02" * 480
+                usock.sendto(b"PM01" + struct.pack(">I", 0) + pcm, ("127.0.0.1", port))
+                time.sleep(0.08)
+                self.assertEqual(rx.stats.packets, 0)
+                self.assertEqual(len(rx.client_streams), 0)
+
+                # 3. Authenticated PM05 UDP packet is accepted, replay is dropped
+                pkt0 = pack_pm05_packet(0x55667788, 0, 48000, 1, FMT_PCM_16, pcm, key_bytes)
+                usock.sendto(pkt0, ("127.0.0.1", port))
+                deadline = time.monotonic() + 1.5
+                while rx.stats.packets < 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(rx.stats.packets, 1)
+                # Replay of seq 0 in same epoch must be dropped
+                usock.sendto(pkt0, ("127.0.0.1", port))
+                time.sleep(0.08)
+                self.assertEqual(rx.stats.packets, 1)
+
+                # 4. send_control sends signed 28-byte PMP2 to authenticated UDP client
+                u_addr = ("127.0.0.1", usock.getsockname()[1])
+                self.assertTrue(rx.net.send_control(CMD_PAUSE, u_addr, "UDP"))
+                ctrl_pkt, _ = usock.recvfrom(64)
+                self.assertEqual(verify_auth_cmd(ctrl_pkt, key_bytes, 0), (CMD_PAUSE_AUTH, 1))
+
+                # 5. TCP: unauthenticated PM01 rejected, valid PM05 accepted + signed PMP2 sent
+                t_bad = socket.create_connection(("127.0.0.1", port), timeout=1.5)
+                try:
+                    t_bad.sendall(b"PM01" + struct.pack(">I", 0) + pcm)
+                    time.sleep(0.1)
+                    self.assertEqual(rx.stats.packets, 1)
+                finally:
+                    t_bad.close()
+
+                t_good = socket.create_connection(("127.0.0.1", port), timeout=1.5)
+                t_good.settimeout(1.5)
+                try:
+                    t_pkt = pack_pm05_packet(0x99AABBCC, 0, 48000, 1, FMT_PCM_16, pcm, key_bytes)
+                    t_good.sendall(t_pkt)
+                    deadline = time.monotonic() + 1.5
+                    while rx.stats.packets < 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(rx.stats.packets, 2)
+                    tcp_addr = next(a for a in rx.client_streams if a != u_addr)
+                    self.assertTrue(rx.net.send_control(CMD_PAUSE, tcp_addr, "TCP"))
+                    tcp_ctrl = t_good.recv(64)
+                    self.assertEqual(verify_auth_cmd(tcp_ctrl, key_bytes, 1), (CMD_PAUSE_AUTH, 2))
+                finally:
+                    t_good.close()
+            finally:
+                usock.close()
+                rx.net.stop()
+                cfg.close()
 
 
 if __name__ == "__main__":

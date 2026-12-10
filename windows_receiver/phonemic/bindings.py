@@ -6,6 +6,7 @@ for "Mic gain"). `conv` in the registry describes the difference.
 import math
 
 from . import settings_meta as sm, system
+from .config import ensure_network_stream_key
 from .dsp import db_to_lin
 
 
@@ -135,6 +136,10 @@ class SettingsBinder:
                 self.hooks.ensure_virtual_mic(quiet_if_active=True)
         elif k in ("app.accent", "app.soft_colors") and hasattr(self.hooks, "apply_theme"):
             self.hooks.apply_theme()
+        elif k == "network.require_auth":
+            if bool(value):
+                ensure_network_stream_key(self.cfg.data["network"])
+                self.cfg.save_soon()
         elif s.restart:
             self.hooks.notify("This takes effect the next time the app starts.", "info")
 

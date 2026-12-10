@@ -11,6 +11,8 @@ Implements full wire parity with PhoneMic Android & PC Receiver:
 from __future__ import annotations
 
 import array
+import hashlib
+import hmac
 import math
 import struct
 import sys
@@ -23,6 +25,11 @@ DISCOVERY_PROBE = b"PM_DISCOVER"
 DISCOVERY_REPLY_PREFIX = b"PMA"
 CMD_PAUSE = b"PMP1"
 CMD_RESUME = b"PMR1"
+CMD_PAUSE_AUTH = b"PMP2"
+CMD_RESUME_AUTH = b"PMR2"
+MAGIC_AUTH = b"PM05"
+STREAM_AUTH_MAC_BYTES = 16
+STREAM_KEY_BYTES = 16
 
 SUPPORTED_SAMPLE_RATES = (8000, 16000, 24000, 32000, 44100, 48000)
 
@@ -76,11 +83,36 @@ LEGACY_TAG_BY_RATE = {
 
 _LEGACY_STRUCT = struct.Struct(">4sI")
 _PM04_STRUCT = struct.Struct(">4sIIBBH")
+_PM05_STRUCT = struct.Struct(">4sIIBBHI")
+_CTRL_AUTH_STRUCT = struct.Struct(">4sQ")
 _F32_STRUCT = struct.Struct("<f")
 
 LEGACY_HEADER_SIZE = _LEGACY_STRUCT.size  # 8 bytes
 PM04_HEADER_SIZE = _PM04_STRUCT.size      # 16 bytes
+PM05_HEADER_SIZE = _PM05_STRUCT.size      # 20 bytes
+CTRL_AUTH_SIZE = _CTRL_AUTH_STRUCT.size + STREAM_AUTH_MAC_BYTES  # 28 bytes
 _IS_BIG_ENDIAN = sys.byteorder == "big"
+
+
+def normalize_stream_key_hex(raw) -> str:
+    text = str(raw or "").strip().lower()
+    if len(text) != STREAM_KEY_BYTES * 2:
+        return ""
+    try:
+        bytes.fromhex(text)
+    except ValueError:
+        return ""
+    if any(c not in "0123456789abcdef" for c in text):
+        return ""
+    return text
+
+
+def decode_stream_key(raw) -> bytes:
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        b = bytes(raw)
+        return b if len(b) == STREAM_KEY_BYTES else b""
+    norm = normalize_stream_key_hex(raw)
+    return bytes.fromhex(norm) if norm else b""
 
 
 def normalize_format_name(name: str | None) -> str:
@@ -140,7 +172,9 @@ def estimated_kbps(sample_rate: int, channels: int, fmt_name: str) -> int:
     return (int(sample_rate) * ch * format_bytes_per_sample(fmt_name) * 8) // 1000
 
 
-def wire_mode_label(transport: str, sample_rate: int, channels: int, fmt_name: str) -> str:
+def wire_mode_label(transport: str, sample_rate: int, channels: int, fmt_name: str, stream_key: str = "") -> str:
+    if decode_stream_key(stream_key):
+        return "PM05"
     tr = (transport or "udp").upper()
     if is_legacy_standard(sample_rate, channels, fmt_name):
         if tr == "TCP":
@@ -155,7 +189,67 @@ def build_silence_payload(sample_rate: int, channels: int, fmt_name: str) -> byt
     return fill * n
 
 
-def build_udp_packet(seq: int, sample_rate: int, channels: int, fmt_name: str, payload: bytes) -> bytes:
+def build_packet_pm05(
+    epoch: int,
+    seq: int,
+    sample_rate: int,
+    channels: int,
+    fmt_name: str,
+    payload: bytes,
+    key_bytes: bytes,
+) -> bytes:
+    key = decode_stream_key(key_bytes)
+    if len(key) != STREAM_KEY_BYTES:
+        raise ValueError("PM05 requires a 16-byte stream key")
+    ep = int(epoch) & 0xFFFFFFFF
+    if ep == 0:
+        raise ValueError("PM05 epoch must be non-zero")
+    fmt_name = normalize_format_name(fmt_name)
+    ch = 2 if int(channels) == 2 else 1
+    seq32 = int(seq) & 0xFFFFFFFF
+    hdr = _PM05_STRUCT.pack(MAGIC_AUTH, ep, seq32, ch, format_code(fmt_name), 0, int(sample_rate))
+    body = hdr + bytes(payload)
+    tag = hmac.new(key, body, hashlib.sha256).digest()[:STREAM_AUTH_MAC_BYTES]
+    return body + tag
+
+
+def pack_auth_ctrl_cmd(cmd: bytes, ctrl_seq: int, key_bytes: bytes) -> bytes:
+    key = decode_stream_key(key_bytes)
+    if len(key) != STREAM_KEY_BYTES:
+        raise ValueError("Authenticated control command requires a 16-byte key")
+    magic = CMD_PAUSE_AUTH if cmd in (CMD_PAUSE, CMD_PAUSE_AUTH) else CMD_RESUME_AUTH
+    body = _CTRL_AUTH_STRUCT.pack(magic, int(ctrl_seq))
+    tag = hmac.new(key, body, hashlib.sha256).digest()[:STREAM_AUTH_MAC_BYTES]
+    return body + tag
+
+
+def verify_auth_ctrl_cmd(data: bytes, key_bytes: bytes, last_seq: int = 0):
+    key = decode_stream_key(key_bytes)
+    if len(key) != STREAM_KEY_BYTES or len(data) != CTRL_AUTH_SIZE:
+        return None
+    magic, seq = _CTRL_AUTH_STRUCT.unpack_from(data, 0)
+    if magic not in (CMD_PAUSE_AUTH, CMD_RESUME_AUTH):
+        return None
+    if seq <= int(last_seq):
+        return None
+    expected = hmac.new(key, data[:12], hashlib.sha256).digest()[:STREAM_AUTH_MAC_BYTES]
+    if not hmac.compare_digest(expected, data[12:]):
+        return None
+    return magic, seq
+
+
+def build_udp_packet(
+    seq: int,
+    sample_rate: int,
+    channels: int,
+    fmt_name: str,
+    payload: bytes,
+    stream_key: bytes | str = b"",
+    epoch: int = 0,
+) -> bytes:
+    key = decode_stream_key(stream_key)
+    if key:
+        return build_packet_pm05(epoch or 1, seq, sample_rate, channels, fmt_name, payload, key)
     fmt_name = normalize_format_name(fmt_name)
     ch = 2 if int(channels) == 2 else 1
     seq32 = int(seq) & 0xFFFFFFFF
@@ -165,7 +259,18 @@ def build_udp_packet(seq: int, sample_rate: int, channels: int, fmt_name: str, p
     return _PM04_STRUCT.pack(b"PM04", seq32, int(sample_rate), ch, format_code(fmt_name), 0) + payload
 
 
-def build_tcp_chunk(seq: int, sample_rate: int, channels: int, fmt_name: str, payload: bytes) -> bytes:
+def build_tcp_chunk(
+    seq: int,
+    sample_rate: int,
+    channels: int,
+    fmt_name: str,
+    payload: bytes,
+    stream_key: bytes | str = b"",
+    epoch: int = 0,
+) -> bytes:
+    key = decode_stream_key(stream_key)
+    if key:
+        return build_packet_pm05(epoch or 1, seq, sample_rate, channels, fmt_name, payload, key)
     fmt_name = normalize_format_name(fmt_name)
     ch = 2 if int(channels) == 2 else 1
     if is_legacy_standard(sample_rate, ch, fmt_name):
@@ -179,10 +284,11 @@ class ParsedTarget:
     host: str
     port: int | None = None
     transport: str | None = None
+    stream_key: str = ""
 
 
 def parse_target_uri(raw: str) -> ParsedTarget:
-    """Parse 'phonemic://192.168.1.50:5001?t=UDP', 'host:port', or 'host'."""
+    """Parse 'phonemic://192.168.1.50:5001?t=UDP[&k=<32hex>]', 'host:port', or 'host'."""
     text = (raw or "").strip()
     if not text:
         raise ValueError("Empty target host/URI")
@@ -199,7 +305,9 @@ def parse_target_uri(raw: str) -> ParsedTarget:
         tr = tr_vals[0].strip().lower() if tr_vals else None
         if tr not in (None, "udp", "tcp"):
             tr = None
-        return ParsedTarget(host=host, port=port, transport=tr)
+        key_vals = qs.get("k") or qs.get("key") or []
+        key_hex = normalize_stream_key_hex(key_vals[0]) if key_vals else ""
+        return ParsedTarget(host=host, port=port, transport=tr, stream_key=key_hex)
 
     if ":" in text and text.count(":") == 1:
         host_part, port_part = text.split(":", 1)

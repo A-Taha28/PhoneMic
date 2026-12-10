@@ -20,6 +20,7 @@ from .widgets import (T, HAS_CTK, ctk, dp, font, set_scale, create_root, create_
 from .ui_kit import SettingRow, GaugeRow, SearchBox
 from .minimal_gui import MinimalView
 from .qr import generate_qr_matrix
+from .wire import build_pairing_uri
 from . import icon
 
 
@@ -1806,8 +1807,14 @@ class DashboardPage(Page):
 
     def _open_qr(self):
         rx = self.app.rx
-        port = self.app.cfg.data["network"]["port"]
-        payload = f"phonemic://{rx.netinfo.best_ip()}:{port}?t=UDP"
+        net = self.app.cfg.data["network"]
+        payload = build_pairing_uri(
+            rx.netinfo.best_ip(),
+            net["port"],
+            "UDP",
+            net.get("stream_key", ""),
+            bool(net.get("require_auth", False)),
+        )
         QRPopupDialog(self.app, payload)
 
     def _viz_mode(self, mode):

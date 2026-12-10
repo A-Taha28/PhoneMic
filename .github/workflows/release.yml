@@ -75,16 +75,35 @@ jobs:
       - name: Build Debug APK
         run: gradle :app:assembleDebug --no-daemon --stacktrace
 
+      - name: Build Signed Release APK (when upload keystore secrets are configured)
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$UPLOAD_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            KEYSTORE_PATH="$(mktemp /tmp/phonemic-upload-XXXXXX.jks)"
+            trap 'rm -f "$KEYSTORE_PATH"' EXIT
+            printf '%s' "$UPLOAD_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            export KEYSTORE_PATH
+            gradle :app:assembleRelease --no-daemon --stacktrace
+          else
+            echo "Release signing secrets not set; skipping assembleRelease."
+          fi
+
       - name: Stage APK artifact
         run: |
           mkdir -p release_assets
           cp app/build/outputs/apk/debug/app-debug.apk release_assets/PhoneMic-debug.apk
+          if [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
+            cp app/build/outputs/apk/release/app-release.apk release_assets/PhoneMic-release.apk
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v5
         with:
-          name: PhoneMic-debug-apk
-          path: release_assets/PhoneMic-debug.apk
+          name: PhoneMic-apk
+          path: release_assets/PhoneMic-*.apk
           retention-days: 7
 
   # ---------------------------------------------------------------------------
@@ -264,7 +283,7 @@ jobs:
       - name: Download Android APK
         uses: actions/download-artifact@v5
         with:
-          name: PhoneMic-debug-apk
+          name: PhoneMic-apk
           path: release_files
 
       - name: Download Termux CLI Bundle
@@ -293,7 +312,7 @@ jobs:
           draft: ${{ github.event.inputs.is_draft == 'true' }}
           prerelease: false
           files: |
-            release_files/PhoneMic-debug.apk
+            release_files/PhoneMic-*.apk
             release_files/PhoneMic-Termux-CLI.tar.gz
             release_files/PhoneMicReceiver-Windows.zip
             release_files/PhoneMicReceiver-Linux.tar.gz

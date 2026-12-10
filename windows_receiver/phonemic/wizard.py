@@ -9,6 +9,7 @@ from .dsp import lin_to_db
 from .widgets import T, dp, font, autowrap, FlatButton, Combo, Card, LevelMeter, ProgressBar, SurfaceBox, PillBadge
 from .gui import Page
 from .qr import generate_qr_matrix
+from .wire import build_pairing_uri
 
 STEP_TITLES = (
     "Welcome",
@@ -299,7 +300,11 @@ class WizardPage(Page):
         qr_c = tk.Canvas(qr_box, width=dp(116), height=dp(116), bg="#ffffff", highlightthickness=0)
         qr_c.pack(padx=dp(4), pady=dp(4))
         self.refs["qr"] = qr_c
-        self._paint_qr(qr_c, f"phonemic://{best_ip}:{port}?t=UDP")
+        net = app.cfg.data["network"]
+        self._paint_qr(
+            qr_c,
+            build_pairing_uri(best_ip, port, "UDP", net.get("stream_key", ""), bool(net.get("require_auth", False))),
+        )
 
         self.refs["live"] = tk.Label(self.stage, text="Waiting for your phone...", bg=T.SURFACE, fg=T.MUTED, font=font(11, "bold"), anchor="w")
         self.refs["live"].pack(fill="x", pady=(dp(16), dp(6)))

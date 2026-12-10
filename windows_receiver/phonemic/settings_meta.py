@@ -433,6 +433,11 @@ cfg("network.raw_tcp_rate", "network", "options", "Raw TCP sample rate", "Sample
     "unframed 24 kHz or 16 kHz audio.", "choice",
     choices=((48000, "48 kHz (Studio)"), (24000, "24 kHz (Balanced)"), (16000, "16 kHz (Economy)")),
     advanced=True, short="TCP sample rate", keywords="tcp sample rate 48 24 16 raw")
+cfg("network.require_auth", "network", "options", "Require stream authentication",
+    "Requires phones to sign audio frames with the pairing key.",
+    "Turns on HMAC-SHA256 signing (PM05) for UDP and TCP audio streams plus mute and resume control messages. Re-scan the QR "
+    "code on your phone or enter the hex key after enabling this.",
+    "toggle", short="Require authentication", keywords="auth hmac pm05 security key pairing token")
 
 # ---- settings --------------------------------------------------------------------------------------------------------
 add(key="sys.start_with_windows", target="sys", page="settings", group="general", label="Start at login",

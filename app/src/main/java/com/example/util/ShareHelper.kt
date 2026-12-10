@@ -11,7 +11,8 @@ object ShareHelper {
 
     fun shareCliReceiver(context: Context) {
         try {
-            val cacheFile = File(context.cacheDir, "phonemic_cli.py")
+            val shareDir = File(context.cacheDir, "shared_scripts").apply { mkdirs() }
+            val cacheFile = File(shareDir, "phonemic_cli.py")
             context.assets.open("phonemic_cli.py").use { input ->
                 FileOutputStream(cacheFile).use { output ->
                     input.copyTo(output)

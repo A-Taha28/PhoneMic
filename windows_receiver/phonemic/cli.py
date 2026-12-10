@@ -254,8 +254,12 @@ def _draw(rx, interactive):
     out = ["\033[H\033[J" if interactive else ""]
     out.append(_c("bold", f"PhoneMic Receiver v{VERSION}") + "  (console mode)\n")
     out.append(f"Status  : {_c(col, state.upper())}  {rx.client_ip} {rx.transport if rx.client_ip else ''}\n")
-    out.append(f"Listen  : {rx.netinfo.best_ip()}:{rx.config.data['network']['port']}  "
+    net_cfg = rx.config.data["network"]
+    out.append(f"Listen  : {rx.netinfo.best_ip()}:{net_cfg['port']}  "
                f"{_c('red', rx.net.udp_error) if rx.net.udp_error else ''}\n")
+    if net_cfg.get("require_auth") and net_cfg.get("stream_key"):
+        sk = net_cfg["stream_key"]
+        out.append(f"Auth    : {_c('green', 'PM05 required')}  key={sk}\n")
     out.append(f"Output  : {dev} [{rx.api}]  latency ~ {rx.latency_estimate_ms():.0f} ms\n")
     out.append(f"Level   : [{bar}] {db:6.1f} dBFS\n")
     out.append(f"Network : jitter {st.jitter_ms:4.1f} ms | loss {st.loss_pct:4.2f}% | {st.bitrate_kbps:4.0f} kbps | "

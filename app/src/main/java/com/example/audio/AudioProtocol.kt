@@ -6,6 +6,9 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.Build
+import java.security.MessageDigest
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -124,7 +127,44 @@ object AudioProtocol {
     val SUPPORTED_SAMPLE_RATES = listOf(8000, 16000, 24000, 32000, 44100, 48000)
 
     const val PM04_HEADER_SIZE = 16
+    const val PM05_HEADER_SIZE = 20
+    const val PM05_MAC_SIZE = 16
+    const val CTRL_AUTH_SIZE = 28
+    const val STREAM_KEY_BYTES = 16
     const val LEGACY_HEADER_SIZE = 8
+    const val CMD_PAUSE = "PMP1"
+    const val CMD_RESUME = "PMR1"
+    const val CMD_PAUSE_AUTH = "PMP2"
+    const val CMD_RESUME_AUTH = "PMR2"
+
+    fun normalizeStreamKeyHex(raw: String?): String {
+        val text = (raw ?: "").trim().lowercase()
+        if (text.length != STREAM_KEY_BYTES * 2) return ""
+        for (c in text) {
+            if (c !in '0'..'9' && c !in 'a'..'f') return ""
+        }
+        return text
+    }
+
+    fun decodeStreamKeyHex(raw: String?): ByteArray? {
+        val norm = normalizeStreamKeyHex(raw)
+        if (norm.isEmpty()) return null
+        val out = ByteArray(STREAM_KEY_BYTES)
+        for (i in 0 until STREAM_KEY_BYTES) {
+            val hi = Character.digit(norm[i * 2], 16)
+            val lo = Character.digit(norm[i * 2 + 1], 16)
+            if (hi < 0 || lo < 0) return null
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
+
+    fun newHmacSha256(keyBytes: ByteArray): Mac {
+        require(keyBytes.size == STREAM_KEY_BYTES) { "Stream key must be $STREAM_KEY_BYTES bytes" }
+        return Mac.getInstance("HmacSHA256").apply {
+            init(SecretKeySpec(keyBytes, "HmacSHA256"))
+        }
+    }
 
     fun isLegacyStandardStream(
         sampleRate: Int,
@@ -191,6 +231,129 @@ object AudioProtocol {
         packet[13] = (formatCode and 0xFF).toByte()
         packet[14] = ((flags ushr 8) and 0xFF).toByte()
         packet[15] = (flags and 0xFF).toByte()
+    }
+
+    /** Zero-allocation big-endian 20-byte 'PM05' header writer (>4sIIBBHI). */
+    fun writePm05Header(
+        packet: ByteArray,
+        epoch: Int,
+        seq: Int,
+        sampleRate: Int,
+        channels: Int,
+        formatCode: Int,
+        flags: Int = 0
+    ) {
+        packet[0] = 'P'.code.toByte()
+        packet[1] = 'M'.code.toByte()
+        packet[2] = '0'.code.toByte()
+        packet[3] = '5'.code.toByte()
+        packet[4] = ((epoch ushr 24) and 0xFF).toByte()
+        packet[5] = ((epoch ushr 16) and 0xFF).toByte()
+        packet[6] = ((epoch ushr 8) and 0xFF).toByte()
+        packet[7] = (epoch and 0xFF).toByte()
+        packet[8] = ((seq ushr 24) and 0xFF).toByte()
+        packet[9] = ((seq ushr 16) and 0xFF).toByte()
+        packet[10] = ((seq ushr 8) and 0xFF).toByte()
+        packet[11] = (seq and 0xFF).toByte()
+        packet[12] = (channels and 0xFF).toByte()
+        packet[13] = (formatCode and 0xFF).toByte()
+        packet[14] = ((flags ushr 8) and 0xFF).toByte()
+        packet[15] = (flags and 0xFF).toByte()
+        packet[16] = ((sampleRate ushr 24) and 0xFF).toByte()
+        packet[17] = ((sampleRate ushr 16) and 0xFF).toByte()
+        packet[18] = ((sampleRate ushr 8) and 0xFF).toByte()
+        packet[19] = (sampleRate and 0xFF).toByte()
+    }
+
+    /** Signs [0, PM05_HEADER_SIZE + payloadLength) and writes 16-byte truncated HMAC-SHA256 tag. */
+    fun signPm05Packet(
+        packet: ByteArray,
+        payloadLength: Int,
+        keyBytes: ByteArray,
+        mac: Mac? = null,
+        digestScratch: ByteArray? = null
+    ) {
+        val activeMac = mac ?: newHmacSha256(keyBytes)
+        val bodyLen = PM05_HEADER_SIZE + payloadLength
+        activeMac.update(packet, 0, bodyLen)
+        val digest = if (digestScratch != null && digestScratch.size >= 32) {
+            activeMac.doFinal(digestScratch, 0)
+            digestScratch
+        } else {
+            activeMac.doFinal()
+        }
+        System.arraycopy(digest, 0, packet, bodyLen, PM05_MAC_SIZE)
+    }
+
+    fun buildPm05Packet(
+        epoch: Int,
+        seq: Int,
+        sampleRate: Int,
+        channels: Int,
+        formatCode: Int,
+        payload: ByteArray,
+        keyBytes: ByteArray,
+        flags: Int = 0
+    ): ByteArray {
+        require(epoch != 0) { "PM05 epoch must be non-zero" }
+        val out = ByteArray(PM05_HEADER_SIZE + payload.size + PM05_MAC_SIZE)
+        writePm05Header(out, epoch, seq, sampleRate, channels, formatCode, flags)
+        System.arraycopy(payload, 0, out, PM05_HEADER_SIZE, payload.size)
+        signPm05Packet(out, payload.size, keyBytes)
+        return out
+    }
+
+    fun buildAuthControlCommand(
+        cmd: String,
+        ctrlSeq: Long,
+        keyBytes: ByteArray
+    ): ByteArray {
+        val magic = when (cmd) {
+            CMD_PAUSE, CMD_PAUSE_AUTH -> CMD_PAUSE_AUTH
+            CMD_RESUME, CMD_RESUME_AUTH -> CMD_RESUME_AUTH
+            else -> throw IllegalArgumentException("Unsupported control command: $cmd")
+        }
+        val out = ByteArray(CTRL_AUTH_SIZE)
+        out[0] = magic[0].code.toByte()
+        out[1] = magic[1].code.toByte()
+        out[2] = magic[2].code.toByte()
+        out[3] = magic[3].code.toByte()
+        for (i in 0 until 8) {
+            out[4 + i] = ((ctrlSeq ushr ((7 - i) * 8)) and 0xFFL).toByte()
+        }
+        val mac = newHmacSha256(keyBytes)
+        mac.update(out, 0, 12)
+        val tag = mac.doFinal()
+        System.arraycopy(tag, 0, out, 12, PM05_MAC_SIZE)
+        return out
+    }
+
+    fun verifyAuthControlCommand(
+        packet: ByteArray,
+        offset: Int,
+        length: Int,
+        keyBytes: ByteArray,
+        lastSeq: Long = 0L
+    ): Pair<String, Long>? {
+        if (length != CTRL_AUTH_SIZE || offset < 0 || offset + length > packet.size) return null
+        if (keyBytes.size != STREAM_KEY_BYTES) return null
+        val cmdStr = String(packet, offset, 4, Charsets.US_ASCII)
+        if (cmdStr != CMD_PAUSE_AUTH && cmdStr != CMD_RESUME_AUTH) return null
+        var seq = 0L
+        for (i in 0 until 8) {
+            seq = (seq shl 8) or (packet[offset + 4 + i].toLong() and 0xFFL)
+        }
+        if (java.lang.Long.compareUnsigned(seq, lastSeq) <= 0) return null
+        val expected = try {
+            val mac = newHmacSha256(keyBytes)
+            mac.update(packet, offset, 12)
+            mac.doFinal().copyOfRange(0, PM05_MAC_SIZE)
+        } catch (_: Exception) {
+            return null
+        }
+        val received = packet.copyOfRange(offset + 12, offset + CTRL_AUTH_SIZE)
+        if (!MessageDigest.isEqual(expected, received)) return null
+        return cmdStr to seq
     }
 
     fun fillSilence(buf: ByteArray, format: AudioFormatOption) {

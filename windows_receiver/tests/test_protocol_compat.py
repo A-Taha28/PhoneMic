@@ -504,6 +504,98 @@ def test_pm04_wire_and_engine_formats():
         cfg.close()
 
 
+def test_c2_pm05_wire_replay_and_auth_control():
+    from phonemic.const import (
+        CMD_PAUSE,
+        CMD_PAUSE_AUTH,
+        CMD_RESUME,
+        CMD_RESUME_AUTH,
+        FMT_PCM_16,
+        FMT_PCM_FLOAT32,
+    )
+    from phonemic.wire import (
+        StreamReplayGuard,
+        TcpStreamParser,
+        build_pairing_uri,
+        decode_stream_key,
+        normalize_stream_key_hex,
+        pack_auth_cmd,
+        pack_pm05_packet,
+        verify_auth_cmd,
+        verify_pm05_packet,
+    )
+
+    key_hex = "00112233445566778899aabbccddeeff"
+    assert normalize_stream_key_hex("  " + key_hex.upper() + " ") == key_hex
+    assert normalize_stream_key_hex("zzzz") == ""
+    key = decode_stream_key(key_hex)
+    assert len(key) == 16
+
+    # Cross-platform Known-Answer Test
+    kat_pkt = pack_pm05_packet(0x12345678, 7, 48000, 1, FMT_PCM_16, b"\x01\x02\x03\x04", key)
+    assert kat_pkt.hex() == "504d30351234567800000007010000000000bb80010203041751d4625e86897b8d0f0a8e649d9df4"
+    assert verify_pm05_packet(kat_pkt, key) == (0x12345678, 7, 48000, 1, FMT_PCM_16, b"\x01\x02\x03\x04")
+    assert verify_pm05_packet(kat_pkt[:-1] + bytes([kat_pkt[-1] ^ 0xFF]), key) is None
+    assert verify_pm05_packet(kat_pkt, b"\xaa" * 16) is None
+
+    # Authenticated control KAT + replay guard
+    c1 = pack_auth_cmd(CMD_PAUSE, 42, key)
+    c2 = pack_auth_cmd(CMD_RESUME, 43, key)
+    assert c1.hex() == "504d5032000000000000002af900be91b86010cfa3c7be304e22d35c"
+    assert c2.hex() == "504d5232000000000000002b17ce5430aa4a5c5c4ff6895c29d0d433"
+    assert verify_auth_cmd(c1, key, last_seq=0) == (CMD_PAUSE_AUTH, 42)
+    assert verify_auth_cmd(c1, key, last_seq=42) is None
+    assert verify_auth_cmd(c2, key, last_seq=42) == (CMD_RESUME_AUTH, 43)
+    assert verify_auth_cmd(c1[:-1] + bytes([c1[-1] ^ 1]), key, last_seq=0) is None
+
+    # Pairing URI builder
+    assert build_pairing_uri("192.168.1.50", 5001, "TCP", key_hex, require_auth=True) == f"phonemic://192.168.1.50:5001?t=TCP&k={key_hex}"
+    assert build_pairing_uri("192.168.1.50", 5001, "UDP", key_hex, require_auth=False) == "phonemic://192.168.1.50:5001?t=UDP"
+
+    # Anti-replay sliding window + epoch isolation + bounded LRU
+    rg = StreamReplayGuard(max_epochs=4)
+    assert rg.accept(100, 0) is True
+    assert rg.accept(100, 0) is False  # duplicate
+    assert rg.accept(100, 3) is True
+    assert rg.accept(100, 2) is True   # out of order within 64-window
+    assert rg.accept(100, 2) is False  # duplicate out of order
+    assert rg.accept(100, 80) is True
+    assert rg.accept(100, 1) is False  # older than window
+    assert rg.accept(200, 0) is True   # fresh epoch starts clean
+    for ep in (300, 400, 500, 600):
+        assert rg.accept(ep, 1) is True
+    assert len(rg._epochs) <= 4
+
+    # TcpStreamParser PM05 split-chunk framing + require_auth rejection of legacy PM01/raw
+    pcm = b"\x11\x22" * 441 * 2
+    stream = b"".join(
+        pack_pm05_packet(0xAABBCCDD, s, 44100, 2, FMT_PCM_FLOAT32, (b"\x00\x00\x00\x3f" * (441 * 2)), key)
+        for s in (0, 1, 2)
+    )
+    p_auth = TcpStreamParser(default_rate=48000, stream_key=key, require_auth=True)
+    frames = []
+    epochs = []
+    for off in range(0, len(stream), 97):
+        frames.extend(p_auth.feed_ex(stream[off:off + 97]))
+        epochs.extend(p_auth.last_epochs)
+    assert p_auth.mode == "framed_auth"
+    assert [(f[0], f[2], f[3], f[4], len(f[1])) for f in frames] == [
+        (0, 44100, 2, FMT_PCM_FLOAT32, 441 * 2 * 4),
+        (1, 44100, 2, FMT_PCM_FLOAT32, 441 * 2 * 4),
+        (2, 44100, 2, FMT_PCM_FLOAT32, 441 * 2 * 4),
+    ]
+    assert epochs == [0xAABBCCDD, 0xAABBCCDD, 0xAABBCCDD]
+
+    # Legacy PM01 / raw PCM rejected when require_auth=True
+    p_reject = TcpStreamParser(default_rate=48000, stream_key=key, require_auth=True)
+    rejected = False
+    try:
+        p_reject.feed_ex(b"PM01" + struct.pack(">I", 0) + (b"\x00\x00" * 480))
+    except ValueError:
+        rejected = True
+    assert rejected, "Expected ValueError for unauthenticated stream when require_auth=True"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -80,6 +80,7 @@ data class PhoneMicUiState(
     val port: String = "5001",
     val connectionMode: String = PhoneMicService.CONNECTION_WIFI,
     val transportMode: String = PhoneMicService.TRANSPORT_UDP,
+    val streamKeyHex: String = "",
     val micMode: String = PhoneMicService.MIC_STANDARD,
     val gain: Float = 1.0f,
     val isRunning: Boolean = false,
@@ -169,6 +170,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         private const val PREF_VC_NICKNAME = "vc_nickname"
         private const val PREF_VC_PORT = "vc_port"
         private const val PREF_VC_ROOM_VISIBLE = "vc_room_visible"
+        private const val PREF_STREAM_KEY = "stream_key_hex"
 
         private val IPV4_PATTERN = Pattern.compile(
             "^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$"
@@ -303,6 +305,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         val savedUsbIp = prefs.getString(PREF_USB_IP, "192.168.42.129") ?: "192.168.42.129"
         val savedPort = prefs.getString(PREF_PORT, "5001") ?: "5001"
         val savedTransport = prefs.getString(PREF_TRANSPORT, PhoneMicService.TRANSPORT_UDP) ?: PhoneMicService.TRANSPORT_UDP
+        val savedStreamKeyHex = AudioProtocol.normalizeStreamKeyHex(prefs.getString(PREF_STREAM_KEY, ""))
         val savedConnection = prefs.getString(PREF_CONNECTION, PhoneMicService.CONNECTION_WIFI) ?: PhoneMicService.CONNECTION_WIFI
         val savedMic = prefs.getString(PREF_MIC, PhoneMicService.MIC_STANDARD) ?: PhoneMicService.MIC_STANDARD
         val savedGain = prefs.getFloat(PREF_GAIN, 1.0f)
@@ -361,6 +364,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
             port = savedPort,
             connectionMode = savedConnection,
             transportMode = savedTransport,
+            streamKeyHex = savedStreamKeyHex,
             micMode = savedMic,
             gain = savedGain,
             audioQuality = savedQuality,
@@ -485,6 +489,17 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
 
     fun setTransportMode(mode: String) {
         _uiState.update { it.copy(transportMode = mode) }
+        savePreferences()
+    }
+
+    fun setStreamKeyHex(raw: String) {
+        val norm = AudioProtocol.normalizeStreamKeyHex(raw)
+        _uiState.update { it.copy(streamKeyHex = norm) }
+        savePreferences()
+    }
+
+    fun clearStreamKey() {
+        _uiState.update { it.copy(streamKeyHex = "", scanFeedback = null) }
         savePreferences()
     }
 
@@ -685,6 +700,12 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
     fun applyScannedConfig(config: com.example.ui.components.ScannedReceiverConfig) {
         val cleanIp = config.ip.trim()
         val portStr = config.port.toString()
+        val normKey = AudioProtocol.normalizeStreamKeyHex(config.streamKeyHex)
+        val feedback = if (normKey.isNotEmpty()) {
+            "Paired with $cleanIp:$portStr via QR code (PM05)"
+        } else {
+            "Paired with $cleanIp:$portStr via QR code"
+        }
         _uiState.update { current ->
             if (current.connectionMode == PhoneMicService.CONNECTION_USB) {
                 current.copy(
@@ -692,7 +713,8 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                     usbIp = cleanIp,
                     port = portStr,
                     transportMode = config.transport,
-                    scanFeedback = "Paired with $cleanIp:$portStr via QR code"
+                    streamKeyHex = normKey,
+                    scanFeedback = feedback
                 )
             } else {
                 current.copy(
@@ -700,7 +722,8 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                     wifiIp = cleanIp,
                     port = portStr,
                     transportMode = config.transport,
-                    scanFeedback = "Paired with $cleanIp:$portStr via QR code"
+                    streamKeyHex = normKey,
+                    scanFeedback = feedback
                 )
             }
         }
@@ -770,6 +793,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
             putExtra(PhoneMicService.EXTRA_PTT_MODE, state.pushToTalkEnabled)
             putExtra(PhoneMicService.EXTRA_PTT_PRESSED, state.isPttPressed)
             putExtra(PhoneMicService.EXTRA_VISUALIZER_ENABLED, state.visualizerEnabled)
+            putExtra(PhoneMicService.EXTRA_STREAM_KEY, state.streamKeyHex)
         }
 
         try {
@@ -832,6 +856,8 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
+        val lastIp = if (preferUsb) _uiState.value.usbIp else _uiState.value.wifiIp
+
         ReceiverDiscovery.find(
             context,
             port,
@@ -867,7 +893,8 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                 }
-            }
+            },
+            lastKnownIp = lastIp
         )
     }
 
@@ -911,6 +938,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
             .putString(PREF_HORIZONTAL_NAV_MODE, state.horizontalNavMode.id)
             .putBoolean(PREF_KEEP_SCREEN_AWAKE, state.keepScreenAwake)
             .putBoolean(PREF_OVERLAY, state.isOverlayEnabled)
+            .putString(PREF_STREAM_KEY, state.streamKeyHex)
             .apply()
     }
 

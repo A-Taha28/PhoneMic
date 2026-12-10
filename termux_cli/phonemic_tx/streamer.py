@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import math
+import secrets
 import socket
 import threading
 import time
@@ -13,7 +14,10 @@ from .audio_backends import WakeLockGuard, open_capture_stream
 from .discovery import NetworkInterfaceInfo, get_local_interfaces
 from .protocol import (
     CMD_PAUSE,
+    CMD_PAUSE_AUTH,
     CMD_RESUME,
+    CMD_RESUME_AUTH,
+    CTRL_AUTH_SIZE,
     DEFAULT_PORT,
     FrameProcessor,
     build_silence_payload,
@@ -21,11 +25,14 @@ from .protocol import (
     build_udp_packet,
     convert_pcm16_to_target,
     db_to_gain,
+    decode_stream_key,
     estimated_kbps,
     format_label,
     frame_payload_bytes,
     frame_samples,
     normalize_format_name,
+    normalize_stream_key_hex,
+    verify_auth_ctrl_cmd,
     wire_mode_label,
 )
 
@@ -46,6 +53,7 @@ class StreamConfig:
     wakelock: bool = True
     receiver_version: str = ""
     mute_keepalive_sec: float = 0.8
+    stream_key: str = ""
 
 
 @dataclass
@@ -106,6 +114,8 @@ class MicStreamer:
         self.cfg.transport = "tcp" if str(cfg.transport).lower() == "tcp" else "udp"
         self.cfg.channels = 2 if int(cfg.channels) == 2 else 1
         self.cfg.gain_db = max(-12.0, min(12.0, float(cfg.gain_db)))
+        self.cfg.stream_key = normalize_stream_key_hex(cfg.stream_key)
+        self._stream_key_bytes = decode_stream_key(self.cfg.stream_key)
 
         self._capture_factory = capture_factory
         self._processor = FrameProcessor()
@@ -292,7 +302,7 @@ class MicStreamer:
                 port=self.cfg.port,
                 transport=self.cfg.transport,
                 connection=self.cfg.connection,
-                wire_mode=wire_mode_label(self.cfg.transport, self.cfg.sample_rate, self.cfg.channels, self.cfg.format),
+                wire_mode=wire_mode_label(self.cfg.transport, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, self.cfg.stream_key),
                 sample_rate=self.cfg.sample_rate,
                 format=self.cfg.format,
                 format_label=format_label(self.cfg.format),
@@ -404,27 +414,57 @@ class MicStreamer:
             self._wakelock.release()
 
     def _spawn_ctrl_listener(self, sock: socket.socket, use_tcp: bool, target_ip: str, done_evt: threading.Event):
+        key_bytes = self._stream_key_bytes
+
         def _loop():
             buf = bytearray()
+            last_ctrl_seq = 0
             while not done_evt.is_set() and not self._stop_event.is_set():
                 try:
                     if use_tcp:
-                        chunk = sock.recv(64)
+                        chunk = sock.recv(128)
                         if not chunk:
                             break
                         buf.extend(chunk)
-                        while len(buf) >= 4:
-                            tok = bytes(buf[:4])
-                            del buf[:4]
-                            if tok == CMD_PAUSE:
-                                self.set_muted(True, remote=True)
-                            elif tok == CMD_RESUME:
-                                self.set_muted(False, remote=False)
+                        if key_bytes:
+                            while len(buf) >= CTRL_AUTH_SIZE:
+                                pkt = bytes(buf[:CTRL_AUTH_SIZE])
+                                res = verify_auth_ctrl_cmd(pkt, key_bytes, last_ctrl_seq)
+                                if res is not None:
+                                    magic, seq = res
+                                    last_ctrl_seq = seq
+                                    if magic == CMD_PAUSE_AUTH:
+                                        self.set_muted(True, remote=True)
+                                    elif magic == CMD_RESUME_AUTH:
+                                        self.set_muted(False, remote=False)
+                                    del buf[:CTRL_AUTH_SIZE]
+                                else:
+                                    idx_p = buf.find(CMD_PAUSE_AUTH, 1)
+                                    idx_r = buf.find(CMD_RESUME_AUTH, 1)
+                                    cands = [i for i in (idx_p, idx_r) if i > 0]
+                                    del buf[: min(cands) if cands else CTRL_AUTH_SIZE]
+                        else:
+                            while len(buf) >= 4:
+                                tok = bytes(buf[:4])
+                                del buf[:4]
+                                if tok == CMD_PAUSE:
+                                    self.set_muted(True, remote=True)
+                                elif tok == CMD_RESUME:
+                                    self.set_muted(False, remote=False)
                     else:
-                        data, addr = sock.recvfrom(64)
+                        data, addr = sock.recvfrom(128)
                         if target_ip and addr[0] != target_ip:
                             continue
-                        if len(data) >= 4:
+                        if key_bytes:
+                            res = verify_auth_ctrl_cmd(data, key_bytes, last_ctrl_seq)
+                            if res is not None:
+                                magic, seq = res
+                                last_ctrl_seq = seq
+                                if magic == CMD_PAUSE_AUTH:
+                                    self.set_muted(True, remote=True)
+                                elif magic == CMD_RESUME_AUTH:
+                                    self.set_muted(False, remote=False)
+                        elif len(data) >= 4:
                             tok = data[:4]
                             if tok == CMD_PAUSE:
                                 self.set_muted(True, remote=True)
@@ -472,6 +512,7 @@ class MicStreamer:
                 self._record_event_locked(f"Connected ({self.cfg.transport.upper()}) -> {resolved_ip}:{port}")
 
             silence = build_silence_payload(self.cfg.sample_rate, self.cfg.channels, self.cfg.format)
+            epoch = (secrets.randbits(32) or 1) if self._stream_key_bytes else 0
             seq = 0
             pkts_in_win = 0
             bytes_in_win = 0
@@ -505,9 +546,25 @@ class MicStreamer:
 
                     if send_keepalive:
                         pkt = (
-                            build_tcp_chunk(seq, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, silence)
+                            build_tcp_chunk(
+                                seq,
+                                self.cfg.sample_rate,
+                                self.cfg.channels,
+                                self.cfg.format,
+                                silence,
+                                stream_key=self._stream_key_bytes,
+                                epoch=epoch,
+                            )
                             if use_tcp
-                            else build_udp_packet(seq, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, silence)
+                            else build_udp_packet(
+                                seq,
+                                self.cfg.sample_rate,
+                                self.cfg.channels,
+                                self.cfg.format,
+                                silence,
+                                stream_key=self._stream_key_bytes,
+                                epoch=epoch,
+                            )
                         )
                         seq = (seq + 1) & 0xFFFFFFFF
                         if use_tcp:
@@ -582,9 +639,25 @@ class MicStreamer:
                     last_viz = now
 
                 pkt = (
-                    build_tcp_chunk(seq, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, processed)
+                    build_tcp_chunk(
+                        seq,
+                        self.cfg.sample_rate,
+                        self.cfg.channels,
+                        self.cfg.format,
+                        processed,
+                        stream_key=self._stream_key_bytes,
+                        epoch=epoch,
+                    )
                     if use_tcp
-                    else build_udp_packet(seq, self.cfg.sample_rate, self.cfg.channels, self.cfg.format, processed)
+                    else build_udp_packet(
+                        seq,
+                        self.cfg.sample_rate,
+                        self.cfg.channels,
+                        self.cfg.format,
+                        processed,
+                        stream_key=self._stream_key_bytes,
+                        epoch=epoch,
+                    )
                 )
                 seq = (seq + 1) & 0xFFFFFFFF
 

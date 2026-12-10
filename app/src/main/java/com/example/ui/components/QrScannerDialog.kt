@@ -80,6 +80,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
+import com.example.audio.AudioProtocol
 import com.example.ui.theme.PhoneMicTheme
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -99,7 +100,8 @@ import kotlin.math.roundToInt
 data class ScannedReceiverConfig(
     val ip: String,
     val port: Int,
-    val transport: String
+    val transport: String,
+    val streamKeyHex: String = ""
 )
 
 private fun Context.findActivity(): ComponentActivity? {
@@ -580,15 +582,18 @@ fun parsePhoneMicQrPayload(raw: String): ScannedReceiverConfig? {
             if (port !in 1..65535) return null
             val query = uri.query ?: ""
             var transport = "UDP"
+            var streamKeyHex = ""
             for (param in query.split("&")) {
-                val parts = param.split("=")
+                val parts = param.split("=", limit = 2)
                 if (parts.size == 2) {
                     if (parts[0].equals("t", ignoreCase = true) || parts[0].equals("transport", ignoreCase = true)) {
                         transport = if (parts[1].equals("TCP", ignoreCase = true)) "TCP" else "UDP"
+                    } else if (parts[0].equals("k", ignoreCase = true) || parts[0].equals("key", ignoreCase = true)) {
+                        streamKeyHex = AudioProtocol.normalizeStreamKeyHex(parts[1])
                     }
                 }
             }
-            return ScannedReceiverConfig(host, port, transport)
+            return ScannedReceiverConfig(host, port, transport, streamKeyHex)
         }
 
         // Alternative formats: 192.168.1.50:5001

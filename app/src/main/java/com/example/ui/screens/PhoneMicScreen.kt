@@ -495,7 +495,8 @@ fun PhoneMicScreen(
                                 onVoiceChatToggleDeafen = remember(viewModel) { { viewModel.toggleVoiceChatDeafen() } },
                                 onVoiceChatLeaveRoom = remember(viewModel) { { viewModel.leaveVoiceChatRoom() } },
                                 onVoiceChatPttToggleChange = remember(viewModel) { { viewModel.setVoiceChatPttEnabled(it) } },
-                                onVoiceChatPttPressChange = remember(viewModel) { { viewModel.setVoiceChatPttPressed(it) } }
+                                onVoiceChatPttPressChange = remember(viewModel) { { viewModel.setVoiceChatPttPressed(it) } },
+                                onClearStreamKey = remember(viewModel) { { viewModel.clearStreamKey() } }
                             )
 
                             MainTab.SETTINGS -> SettingsScreen(

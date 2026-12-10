@@ -1,13 +1,15 @@
 """Persistent settings: typed defaults, forward/backward-compatible loading, debounced atomic saving."""
-import os
-import json
 import copy
-import time
+import json
+import os
+import secrets
 import threading
+import time
 
 from .const import VERSION, DEFAULT_PORT, DEFAULT_VC_PORT
 from .dsp import FX_BASE, migrate_fx_keys, sanitize_fx, sanitize_voice
 from .system import config_path
+from .wire import normalize_stream_key_hex
 
 DEFAULTS = {
     "version": VERSION,
@@ -32,6 +34,8 @@ DEFAULTS = {
         "accept_raw": True,          # accept header-less PCM datagrams
         "raw_tcp_rate": 48000,       # sample rate for unframed raw TCP PCM (48000 | 24000 | 16000)
         "stream_timeout_s": 1.5,     # silence for this long = "connection lost"
+        "require_auth": False,       # opt-in HMAC-SHA256 PM05 stream & control authentication
+        "stream_key": "",            # 32-char lowercase hex (16-byte) secret key
     },
     "audio": {
         "api": "auto",               # auto | WASAPI | DirectSound | MME | PipeWire | PulseAudio | ALSA
@@ -193,6 +197,11 @@ class ConfigManager:
             self.data["app"]["accent"] = "blue"
         if self.data["network"].get("raw_tcp_rate") not in (48000, 24000, 16000):
             self.data["network"]["raw_tcp_rate"] = 48000
+        net = self.data["network"]
+        net["require_auth"] = bool(net.get("require_auth", False))
+        net["stream_key"] = normalize_stream_key_hex(net.get("stream_key", ""))
+        if net["require_auth"] and not net["stream_key"]:
+            net["stream_key"] = secrets.token_hex(16)
         vc = self.data.get("voicechat")
         if isinstance(vc, dict):
             port = int(vc.get("port", DEFAULT_VC_PORT) or DEFAULT_VC_PORT)
@@ -279,3 +288,12 @@ class ConfigManager:
             self.data = copy.deepcopy(DEFAULTS)
             self.data.update(keep)
         self.save_soon()
+
+
+def ensure_network_stream_key(net_cfg: dict, force_new: bool = False) -> str:
+    """Normalize or generate a 32-char lowercase hex stream key inside `net_cfg`."""
+    norm = "" if force_new else normalize_stream_key_hex(net_cfg.get("stream_key", ""))
+    if not norm:
+        norm = secrets.token_hex(16)
+    net_cfg["stream_key"] = norm
+    return norm

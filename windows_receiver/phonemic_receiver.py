@@ -133,6 +133,8 @@ def parse_args(argv):
         raise argparse.ArgumentTypeError(f"Invalid port: '{val}'. Must be between 1 and 65535.")
 
     p.add_argument("--port", type=valid_port, help="listen on this port (1-65535, saved to settings)")
+    p.add_argument("--require-auth", action="store_true", help="require HMAC-SHA256 PM05 authenticated streams (saved to settings)")
+    p.add_argument("--key", type=str, default="", help="32-char hex stream authentication key (implies --require-auth)")
     p.add_argument("--minimized", action="store_true", help="start minimized")
     p.add_argument("--reset-config", action="store_true", help="reset settings to defaults (keeps your presets)")
     p.add_argument("--create-virtual-mic", action="store_true", help="create Linux PipeWire/PulseAudio PhoneMic virtual mic and exit")
@@ -223,8 +225,9 @@ def main(argv=None):
             message_box("PhoneMic Receiver is already running.\n\nCheck your taskbar or the tray - a second copy cannot listen on the same port.")
         return 0
 
-    from phonemic.config import ConfigManager
+    from phonemic.config import ConfigManager, ensure_network_stream_key
     from phonemic.engine import Receiver
+    from phonemic.wire import normalize_stream_key_hex
 
     holder = {}
     write_crash = install_crash_handlers(lambda: holder.get("rx"))
@@ -233,6 +236,19 @@ def main(argv=None):
         cfg.reset(keep_presets=True)
     if args.port:
         cfg.data["network"]["port"] = args.port
+        cfg.save_soon()
+    if args.key:
+        norm_key = normalize_stream_key_hex(args.key)
+        if not norm_key:
+            print("Error: --key must be a 32-character hexadecimal string.", file=sys.stderr)
+            cfg.close()
+            return 2
+        cfg.data["network"]["stream_key"] = norm_key
+        cfg.data["network"]["require_auth"] = True
+        cfg.save_soon()
+    elif args.require_auth:
+        cfg.data["network"]["require_auth"] = True
+        ensure_network_stream_key(cfg.data["network"])
         cfg.save_soon()
 
     system.set_timer_resolution(1, True)

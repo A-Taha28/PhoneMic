@@ -46,6 +46,12 @@ from .const import (
 
 AUDIO_HEADER_STRUCT = struct.Struct("!4s8sIIHBB")
 AUDIO_FLAG_WALKIE = 0x01
+AUDIO_FLAG_AUTH_MAC = 0x02
+VC_PROTO_VERSION = 2
+VC_KDF_ITERATIONS = 10000
+VC_MAC_BYTES = 16
+NONCE_TTL_S = 600.0
+NONCE_GRACE_S = 5.0
 ACTIVE_SPEAKER_HOLD_S = 0.55
 VOICE_ACTIVE_THRESHOLD_DB = -52.0
 ACTIVE_SPEAKER_HYSTERESIS_DB = 3.0
@@ -128,6 +134,25 @@ def default_nickname() -> str:
 # Wire Helpers & HMAC Room Authentication
 # ---------------------------------------------------------------------------
 
+def _safe_int(val, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(val, default: float = -60.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def make_password_proof(room_name: str, password: str, nonce: str) -> str:
     key = (password or "").encode("utf-8")
     msg = f"phonemic-vc:{room_name}:{nonce}".encode("utf-8")
@@ -142,6 +167,65 @@ def verify_password_proof(room_name: str, expected_password: str, nonce: str, pr
 def derive_room_token(room_id: str, room_name: str, password: str) -> bytes:
     raw = f"{room_id}\x00{room_name}\x00{password or ''}".encode("utf-8")
     return hashlib.sha256(raw).digest()[:8]
+
+
+def derive_vc_master_key(room_name: str, password: str, kdf_salt: str, iterations: int = VC_KDF_ITERATIONS) -> bytes:
+    iters = max(1000, min(100000, int(iterations or VC_KDF_ITERATIONS)))
+    pw_bytes = (password or "").encode("utf-8")
+    salt_bytes = f"phonemic-vc-salt:{kdf_salt}:{room_name}".encode("utf-8")
+    return hashlib.pbkdf2_hmac("sha256", pw_bytes, salt_bytes, iters, dklen=32)
+
+
+def make_password_proof_v2(master_key: bytes, room_name: str, nonce: str) -> str:
+    msg = f"phonemic-vc-v2:{room_name}:{nonce}".encode("utf-8")
+    return hmac.new(master_key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_password_proof_v2(master_key: bytes, room_name: str, nonce: str, proof: str) -> bool:
+    expected = make_password_proof_v2(master_key, room_name, nonce)
+    return hmac.compare_digest(expected, str(proof or ""))
+
+
+def derive_vc_session_key(master_key: bytes, room_token: bytes) -> bytes:
+    tok = (room_token or b"")[:8].ljust(8, b"\x00")
+    return hmac.new(master_key, b"phonemic-vc-session:" + tok, hashlib.sha256).digest()
+
+
+def _hmac_tag16(key: bytes, data: bytes) -> bytes:
+    return hmac.new(key, data, hashlib.sha256).digest()[:VC_MAC_BYTES]
+
+
+def sign_ctrl_payload(magic: bytes, payload: dict, session_key: bytes, canonical_msg: bytes) -> bytes:
+    out = dict(payload)
+    out["auth"] = _hmac_tag16(session_key, canonical_msg).hex()
+    return encode_ctrl_packet(magic, out)
+
+
+def verify_ctrl_mac(payload: dict, session_key: bytes, canonical_msg: bytes) -> bool:
+    tag_hex = str(payload.get("auth") or "")
+    if len(tag_hex) != VC_MAC_BYTES * 2:
+        return False
+    expected = _hmac_tag16(session_key, canonical_msg).hex()
+    return hmac.compare_digest(expected, tag_hex.lower())
+
+
+def canonical_pmvp_client(room_token_hex: str, peer_id: int, cseq: int, muted: bool, nickname: str) -> bytes:
+    nick_bytes = (nickname or "").encode("utf-8")
+    return f"PMVP|C|{room_token_hex}|{int(peer_id)}|{int(cseq)}|{1 if muted else 0}|{len(nick_bytes)}:".encode("utf-8") + nick_bytes
+
+
+def canonical_pmvp_host(room_id: str, cseq: int, is_visible: bool, roster: list[dict], active_speaker_id: int) -> bytes:
+    ids_csv = ",".join(str(_safe_int(p.get("peer_id"), 0)) for p in roster if isinstance(p, dict))
+    return f"PMVP|H|{room_id}|{int(cseq)}|{1 if is_visible else 0}|{len(roster)}|{ids_csv}|{int(active_speaker_id)}".encode("utf-8")
+
+
+def canonical_pmvl_client(room_token_hex: str, peer_id: int, cseq: int) -> bytes:
+    return f"PMVL|C|{room_token_hex}|{int(peer_id)}|{int(cseq)}".encode("utf-8")
+
+
+def canonical_pmvl_host(room_id: str, cseq: int, peer_id: int, kicked: bool, reason: str) -> bytes:
+    reason_bytes = (reason or "").encode("utf-8")
+    return f"PMVL|H|{room_id}|{int(cseq)}|{int(peer_id)}|{1 if kicked else 0}|{len(reason_bytes)}:".encode("utf-8") + reason_bytes
 
 
 def encode_ctrl_packet(magic: bytes, payload: dict) -> bytes:
@@ -178,9 +262,12 @@ def pack_vc_audio(
     sample_rate: int = VC_SAMPLE_RATE,
     channels: int = VC_CHANNELS,
     is_walkie: bool = False,
+    session_key: bytes | None = None,
 ) -> bytes:
     tok = (room_token or b"")[:8].ljust(8, b"\x00")
     flags = AUDIO_FLAG_WALKIE if is_walkie else 0
+    if session_key:
+        flags |= AUDIO_FLAG_AUTH_MAC
     hdr = AUDIO_HEADER_STRUCT.pack(
         VC_MAGIC_AUDIO,
         tok,
@@ -190,7 +277,45 @@ def pack_vc_audio(
         int(channels) & 0xFF,
         flags & 0xFF,
     )
-    return hdr + pcm16
+    body = hdr + pcm16
+    if session_key:
+        return body + _hmac_tag16(session_key, body)
+    return body
+
+
+def sign_vc_audio(data: bytes, session_key: bytes) -> bytes:
+    if len(data) < AUDIO_HEADER_STRUCT.size:
+        return data
+    magic, tok, sender_id, seq, rate, ch, flags = AUDIO_HEADER_STRUCT.unpack_from(data, 0)
+    if magic != VC_MAGIC_AUDIO:
+        return data
+    pcm = data[AUDIO_HEADER_STRUCT.size:-VC_MAC_BYTES] if (flags & AUDIO_FLAG_AUTH_MAC) and len(data) >= AUDIO_HEADER_STRUCT.size + VC_MAC_BYTES else data[AUDIO_HEADER_STRUCT.size:]
+    hdr = AUDIO_HEADER_STRUCT.pack(magic, tok, sender_id, seq, rate, ch, flags | AUDIO_FLAG_AUTH_MAC)
+    body = hdr + pcm
+    return body + _hmac_tag16(session_key, body)
+
+
+def strip_vc_audio_mac(data: bytes) -> bytes:
+    if len(data) < AUDIO_HEADER_STRUCT.size:
+        return data
+    magic, tok, sender_id, seq, rate, ch, flags = AUDIO_HEADER_STRUCT.unpack_from(data, 0)
+    if magic != VC_MAGIC_AUDIO or not (flags & AUDIO_FLAG_AUTH_MAC):
+        return data
+    if len(data) < AUDIO_HEADER_STRUCT.size + VC_MAC_BYTES:
+        return data
+    hdr = AUDIO_HEADER_STRUCT.pack(magic, tok, sender_id, seq, rate, ch, flags & ~AUDIO_FLAG_AUTH_MAC)
+    return hdr + data[AUDIO_HEADER_STRUCT.size:-VC_MAC_BYTES]
+
+
+def verify_vc_audio_mac(data: bytes, session_key: bytes) -> bool:
+    if not session_key or len(data) < AUDIO_HEADER_STRUCT.size + VC_MAC_BYTES:
+        return False
+    magic, _tok, _sid, _seq, _rate, _ch, flags = AUDIO_HEADER_STRUCT.unpack_from(data, 0)
+    if magic != VC_MAGIC_AUDIO or not (flags & AUDIO_FLAG_AUTH_MAC):
+        return False
+    signed_part = data[:-VC_MAC_BYTES]
+    tag = data[-VC_MAC_BYTES:]
+    return hmac.compare_digest(_hmac_tag16(session_key, signed_part), tag)
 
 
 def unpack_vc_audio(data: bytes) -> tuple[bytes, int, int, int, int, int, bytes] | None:
@@ -199,7 +324,13 @@ def unpack_vc_audio(data: bytes) -> tuple[bytes, int, int, int, int, int, bytes]
     magic, tok, sender_id, seq, rate, ch, flags = AUDIO_HEADER_STRUCT.unpack_from(data, 0)
     if magic != VC_MAGIC_AUDIO:
         return None
-    return tok, sender_id, seq, rate, ch, flags, data[AUDIO_HEADER_STRUCT.size:]
+    if flags & AUDIO_FLAG_AUTH_MAC:
+        if len(data) < AUDIO_HEADER_STRUCT.size + VC_MAC_BYTES:
+            return None
+        pcm = data[AUDIO_HEADER_STRUCT.size:-VC_MAC_BYTES]
+    else:
+        pcm = data[AUDIO_HEADER_STRUCT.size:]
+    return tok, sender_id, seq, rate, ch, flags, pcm
 
 
 def compute_pcm16_rms_db(pcm16: bytes) -> float:
@@ -468,6 +599,9 @@ class DiscoveredRoom:
     port: int
     peer_count: int = 1
     rtt_ms: int = 0
+    proto_version: int = 1
+    kdf_salt: str = ""
+    kdf_iter: int = VC_KDF_ITERATIONS
 
 
 @dataclass
@@ -636,8 +770,11 @@ def discover_rooms(
                 host_platform=host_plat,
                 host_ip=addr[0],
                 port=addr[1],
-                peer_count=max(1, int(payload.get("peer_count", 1) or 1)),
+                peer_count=max(1, _safe_int(payload.get("peer_count", 1), 1)),
                 rtt_ms=max(1, int(round((time.monotonic() - started) * 1000.0))),
+                proto_version=max(1, _safe_int(payload.get("v", 1), 1)),
+                kdf_salt=str(payload.get("kdf_salt") or ""),
+                kdf_iter=max(1000, min(100000, _safe_int(payload.get("kdf_iter", VC_KDF_ITERATIONS), VC_KDF_ITERATIONS))),
             )
     finally:
         sock.close()
@@ -976,6 +1113,8 @@ class _PeerRecord:
     last_seen: float = field(default_factory=time.monotonic)
     last_audio_at: float = 0.0
     level_db: float = -60.0
+    proto_version: int = 1
+    last_ctrl_seq: int = 0
 
 
 class VoiceChatManager:
@@ -1014,8 +1153,15 @@ class VoiceChatManager:
         self._port = int(vc_cfg.get("port", DEFAULT_VC_PORT) or DEFAULT_VC_PORT)
         self._self_peer_id = 0
         self._room_token = b""
+        self._kdf_salt = ""
+        self._master_key = b""
+        self._session_key = b""
+        self._client_proto_version = 1
+        self._tx_ctrl_seq = 0
+        self._rx_host_ctrl_seq = 0
         self._host_nonce = secrets.token_hex(8)
-        self._client_nonces: dict[str, str] = {}
+        self._client_nonces: dict[str, tuple[str, float]] = {}
+        self._client_nonce_meta: dict[str, tuple[str, bool, float, int, int]] = {}
 
         self._muted = False
         self._deafened = False
@@ -1158,11 +1304,23 @@ class VoiceChatManager:
                 return False
             addr = removed.addr
             sock = self._sock
+            room_id = self._room_id
+            skey = self._session_key
+            target_v2 = removed.proto_version >= 2 and bool(skey)
+            self._tx_ctrl_seq += 1
+            cseq = self._tx_ctrl_seq
         if sock is not None and addr is not None:
-            pkt = encode_ctrl_packet(
-                VC_MAGIC_LEAVE,
-                {"reason": reason, "kicked": True, "peer_id": peer_id},
-            )
+            payload = {"reason": reason, "kicked": True, "peer_id": peer_id, "room_id": room_id}
+            if target_v2:
+                payload["cseq"] = cseq
+                pkt = sign_ctrl_payload(
+                    VC_MAGIC_LEAVE,
+                    payload,
+                    skey,
+                    canonical_pmvl_host(room_id, cseq, peer_id, True, reason),
+                )
+            else:
+                pkt = encode_ctrl_packet(VC_MAGIC_LEAVE, payload)
             for _ in range(2):
                 try:
                     sock.sendto(pkt, addr)
@@ -1233,7 +1391,10 @@ class VoiceChatManager:
 
         local_ip = self._pick_local_ip()
         room_id = f"vc-{secrets.token_hex(4)}"
-        token = derive_room_token(room_id, clean_name, clean_pw)
+        token = secrets.token_bytes(8)
+        kdf_salt = secrets.token_hex(8)
+        master_key = derive_vc_master_key(clean_name, clean_pw, kdf_salt, VC_KDF_ITERATIONS)
+        session_key = derive_vc_session_key(master_key, token)
 
         with self._lock:
             self._stop_event.clear()
@@ -1249,8 +1410,15 @@ class VoiceChatManager:
             self._port = p
             self._self_peer_id = 1
             self._room_token = token
+            self._kdf_salt = kdf_salt
+            self._master_key = master_key
+            self._session_key = session_key
+            self._client_proto_version = VC_PROTO_VERSION
+            self._tx_ctrl_seq = 0
+            self._rx_host_ctrl_seq = 0
             self._host_nonce = secrets.token_hex(8)
             self._client_nonces.clear()
+            self._client_nonce_meta.clear()
             self._peers.clear()
             self._remote_peers.clear()
             self._remote_active_name = ""
@@ -1379,19 +1547,46 @@ class VoiceChatManager:
         self_pid = secrets.randbits(31) or 2
         if self_pid <= 1:
             self_pid = 2
-        proof = make_password_proof(resolved.room_name, password, resolved.nonce)
-        join_pkt = encode_ctrl_packet(
-            VC_MAGIC_JOIN,
-            {
-                "room_name": resolved.room_name,
-                "proof": proof,
-                "peer_id": self_pid,
-                "nickname": self._nickname,
-                "device_model": self._device_model,
-                "platform": self._platform_id,
-                "mode": "voicechat",
-            },
-        )
+
+        def _build_join_packet(nonce_val: str, salt_val: str, iters_val: int, proto_ver: int) -> tuple[bytes, bytes]:
+            if proto_ver >= 2 and salt_val:
+                mk = derive_vc_master_key(resolved.room_name, password, salt_val, iters_val)
+                p2 = make_password_proof_v2(mk, resolved.room_name, nonce_val)
+                pkt = encode_ctrl_packet(
+                    VC_MAGIC_JOIN,
+                    {
+                        "v": VC_PROTO_VERSION,
+                        "room_name": resolved.room_name,
+                        "nonce": nonce_val,
+                        "proof_v2": p2,
+                        "peer_id": self_pid,
+                        "nickname": self._nickname,
+                        "device_model": self._device_model,
+                        "platform": self._platform_id,
+                        "mode": "voicechat",
+                    },
+                )
+                return pkt, mk
+            p1 = make_password_proof(resolved.room_name, password, nonce_val)
+            pkt = encode_ctrl_packet(
+                VC_MAGIC_JOIN,
+                {
+                    "room_name": resolved.room_name,
+                    "proof": p1,
+                    "peer_id": self_pid,
+                    "nickname": self._nickname,
+                    "device_model": self._device_model,
+                    "platform": self._platform_id,
+                    "mode": "voicechat",
+                },
+            )
+            return pkt, b""
+
+        use_v2 = resolved.proto_version >= 2 and bool(resolved.kdf_salt)
+        cur_salt = resolved.kdf_salt
+        cur_iter = resolved.kdf_iter
+        join_pkt, master_key = _build_join_packet(resolved.nonce, cur_salt, cur_iter, 2 if use_v2 else 1)
+
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("0.0.0.0", 0))
         sock.settimeout(0.35)
@@ -1399,6 +1594,7 @@ class VoiceChatManager:
 
         ack = None
         last_send = 0.0
+        retried_challenge = False
         deadline = time.monotonic() + 2.4
         try:
             while time.monotonic() < deadline:
@@ -1412,7 +1608,21 @@ class VoiceChatManager:
                     continue
                 parsed = decode_ctrl_packet(data)
                 if parsed and parsed[0] == VC_MAGIC_JOIN_ACK:
-                    ack = parsed[1]
+                    cand = parsed[1]
+                    if (
+                        not cand.get("ok", False)
+                        and bool(cand.get("retry_auth", False))
+                        and not retried_challenge
+                        and str(cand.get("nonce") or "")
+                    ):
+                        retried_challenge = True
+                        cur_salt = str(cand.get("kdf_salt") or cur_salt)
+                        cur_iter = max(1000, min(100000, _safe_int(cand.get("kdf_iter", cur_iter), cur_iter)))
+                        join_pkt, master_key = _build_join_packet(str(cand["nonce"]), cur_salt, cur_iter, 2 if cur_salt else 1)
+                        sock.sendto(join_pkt, host_addr)
+                        last_send = time.monotonic()
+                        continue
+                    ack = cand
                     break
         except OSError as exc:
             sock.close()
@@ -1451,6 +1661,13 @@ class VoiceChatManager:
                 self._error_text = msg
             return False, msg
 
+        assigned_pid = _safe_int(ack.get("peer_id"), 0)
+        if assigned_pid > 1:
+            self_pid = assigned_pid
+
+        ack_proto = max(1, _safe_int(ack.get("v", 1), 1))
+        session_key = derive_vc_session_key(master_key, tok_bytes) if (ack_proto >= 2 and master_key) else b""
+
         with self._lock:
             self._stop_event.clear()
             self._sync_wake.clear()
@@ -1465,6 +1682,12 @@ class VoiceChatManager:
             self._port = int(resolved.port)
             self._self_peer_id = self_pid
             self._room_token = tok_bytes
+            self._kdf_salt = cur_salt
+            self._master_key = master_key
+            self._session_key = session_key
+            self._client_proto_version = VC_PROTO_VERSION if session_key else 1
+            self._tx_ctrl_seq = 0
+            self._rx_host_ctrl_seq = 0
             self._peers.clear()
             self._remote_active_name = ""
             self._last_active_peer_id = 0
@@ -1507,19 +1730,44 @@ class VoiceChatManager:
             host_addr = self._host_addr
             tok_hex = self._room_token.hex() if self._room_token else ""
             self_pid = self._self_peer_id
-            peer_addrs = [p.addr for p in self._peers.values() if p.addr is not None]
+            room_id = self._room_id
+            skey = self._session_key
+            cli_v2 = self._client_proto_version >= 2 and bool(skey)
+            self._tx_ctrl_seq += 1
+            cseq = self._tx_ctrl_seq
+            peer_records = [(p.addr, p.proto_version) for p in self._peers.values() if p.addr is not None]
 
         if sock is not None:
             try:
-                if was_host and peer_addrs:
-                    pkt = encode_ctrl_packet(VC_MAGIC_LEAVE, {"reason": "Host closed the room."})
-                    for dst in peer_addrs:
+                if was_host and peer_records:
+                    close_reason = "Host closed the room."
+                    base_payload = {"reason": close_reason, "room_id": room_id}
+                    pkt_v1 = encode_ctrl_packet(VC_MAGIC_LEAVE, base_payload)
+                    pkt_v2 = (
+                        sign_ctrl_payload(
+                            VC_MAGIC_LEAVE,
+                            {**base_payload, "peer_id": 0, "kicked": False, "cseq": cseq},
+                            skey,
+                            canonical_pmvl_host(room_id, cseq, 0, False, close_reason),
+                        )
+                        if skey
+                        else pkt_v1
+                    )
+                    for dst, p_ver in peer_records:
                         try:
-                            sock.sendto(pkt, dst)
+                            sock.sendto(pkt_v2 if (p_ver >= 2 and skey) else pkt_v1, dst)
                         except OSError:
                             pass
                 elif host_addr is not None and tok_hex:
-                    pkt = encode_ctrl_packet(VC_MAGIC_LEAVE, {"peer_id": self_pid, "room_token": tok_hex})
+                    if cli_v2:
+                        pkt = sign_ctrl_payload(
+                            VC_MAGIC_LEAVE,
+                            {"peer_id": self_pid, "room_token": tok_hex, "cseq": cseq},
+                            skey,
+                            canonical_pmvl_client(tok_hex, self_pid, cseq),
+                        )
+                    else:
+                        pkt = encode_ctrl_packet(VC_MAGIC_LEAVE, {"peer_id": self_pid, "room_token": tok_hex})
                     try:
                         sock.sendto(pkt, host_addr)
                     except OSError:
@@ -1543,6 +1791,14 @@ class VoiceChatManager:
             self._in_room = False
             self._connecting = False
             self._room_token = b""
+            self._kdf_salt = ""
+            self._master_key = b""
+            self._session_key = b""
+            self._client_proto_version = 1
+            self._tx_ctrl_seq = 0
+            self._rx_host_ctrl_seq = 0
+            self._client_nonces.clear()
+            self._client_nonce_meta.clear()
             self._peers.clear()
             self._remote_peers.clear()
             self._remote_active_name = ""
@@ -1588,21 +1844,43 @@ class VoiceChatManager:
             self._tx_seq = (self._tx_seq + 1) & 0xFFFFFFFF
             seq = self._tx_seq
             sock = self._sock
+            skey = self._session_key
             if self._role == "host":
                 me = self._peers.get(pid)
                 if me is not None:
                     me.level_db = db
                     if db > VOICE_ACTIVE_THRESHOLD_DB:
                         me.last_audio_at = now
-                targets = [p.addr for p in self._peers.values() if p.peer_id != pid and p.addr is not None]
+                targets = [(p.addr, p.proto_version) for p in self._peers.values() if p.peer_id != pid and p.addr is not None]
             else:
-                targets = [self._host_addr] if self._host_addr is not None else []
+                targets = [(self._host_addr, self._client_proto_version)] if self._host_addr is not None else []
         if not targets or sock is None or not tok:
             return
-        pkt = pack_vc_audio(tok, pid, seq, pcm16, sample_rate=VC_SAMPLE_RATE, channels=1)
-        for dst in targets:
+        if self._role == "host":
+            has_v1 = any(pv < 2 for _d, pv in targets)
+            has_v2 = any(pv >= 2 for _d, pv in targets) and bool(skey)
+            pkt_v1 = pack_vc_audio(tok, pid, seq, pcm16, sample_rate=VC_SAMPLE_RATE, channels=1) if has_v1 else b""
+            pkt_v2 = pack_vc_audio(tok, pid, seq, pcm16, sample_rate=VC_SAMPLE_RATE, channels=1, session_key=skey) if has_v2 else b""
+            for dst, pv in targets:
+                pkt = pkt_v2 if (pv >= 2 and pkt_v2) else pkt_v1
+                if not pkt:
+                    continue
+                try:
+                    sock.sendto(pkt, dst)
+                except OSError:
+                    pass
+        else:
+            pkt = pack_vc_audio(
+                tok,
+                pid,
+                seq,
+                pcm16,
+                sample_rate=VC_SAMPLE_RATE,
+                channels=1,
+                session_key=(skey if (self._client_proto_version >= 2 and skey) else None),
+            )
             try:
-                sock.sendto(pkt, dst)
+                sock.sendto(pkt, targets[0][0])
             except OSError:
                 pass
 
@@ -1622,62 +1900,123 @@ class VoiceChatManager:
             except OSError:
                 break
 
-            now = time.monotonic()
-            audio = unpack_vc_audio(data)
-            if audio is not None:
-                tok, sender_id, _seq, rate, ch, _flags, pcm = audio
-                if not tok or tok != self._room_token or sender_id == self._self_peer_id or not pcm:
-                    continue
-                norm_pcm = decode_vc_audio_to_16k_mono(pcm, sample_rate=rate or VC_SAMPLE_RATE, channels=ch or 1)
-                if not norm_pcm:
-                    continue
-                db = compute_pcm16_rms_db(norm_pcm)
-                if self._role == "host":
-                    with self._lock:
-                        peer = self._peers.get(sender_id)
-                        if peer is None:
+            try:
+                now = time.monotonic()
+                audio = unpack_vc_audio(data)
+                if audio is not None:
+                    tok, sender_id, _seq, rate, ch, flags, pcm = audio
+                    if not tok or tok != self._room_token or sender_id == self._self_peer_id or not pcm:
+                        continue
+                    if self._role == "host":
+                        with self._lock:
+                            peer = self._peers.get(sender_id)
+                            if peer is None or peer.ip != addr[0]:
+                                continue
+                            if peer.proto_version >= 2:
+                                if not verify_vc_audio_mac(data, self._session_key):
+                                    continue
+                        norm_pcm = decode_vc_audio_to_16k_mono(pcm, sample_rate=rate or VC_SAMPLE_RATE, channels=ch or 1)
+                        if not norm_pcm:
                             continue
-                        peer.last_seen = now
-                        if db > VOICE_ACTIVE_THRESHOLD_DB:
-                            peer.last_audio_at = now
-                        peer.level_db = db
-                        peer.addr = addr
-                        peer.ip = addr[0]
-                        jb = self._rx_buffers.setdefault(sender_id, PeerJitterBuffer())
-                        jb.push(norm_pcm, now=now)
-                        fwd_targets = [p.addr for pid, p in self._peers.items() if pid != sender_id and p.addr is not None]
-                    for dst in fwd_targets:
-                        try:
-                            sock.sendto(data, dst)
-                        except OSError:
-                            pass
-                else:
-                    last_host_contact = now
-                    with self._lock:
-                        jb = self._rx_buffers.setdefault(sender_id, PeerJitterBuffer())
-                        jb.push(norm_pcm, now=now)
-                continue
+                        db = compute_pcm16_rms_db(norm_pcm)
+                        with self._lock:
+                            peer = self._peers.get(sender_id)
+                            if peer is None or peer.ip != addr[0]:
+                                continue
+                            peer.last_seen = now
+                            if db > VOICE_ACTIVE_THRESHOLD_DB:
+                                peer.last_audio_at = now
+                            peer.level_db = db
+                            peer.addr = addr
+                            jb = self._rx_buffers.setdefault(sender_id, PeerJitterBuffer())
+                            jb.push(norm_pcm, now=now)
+                            fwd_targets = [(p.addr, p.proto_version) for pid, p in self._peers.items() if pid != sender_id and p.addr is not None]
+                            skey = self._session_key
+                        if fwd_targets:
+                            has_v2 = any(pv >= 2 for _d, pv in fwd_targets) and bool(skey)
+                            has_v1 = any(pv < 2 for _d, pv in fwd_targets)
+                            pkt_v2 = (data if (flags & AUDIO_FLAG_AUTH_MAC) else sign_vc_audio(data, skey)) if has_v2 else b""
+                            pkt_v1 = (strip_vc_audio_mac(data) if (flags & AUDIO_FLAG_AUTH_MAC) else data) if has_v1 else b""
+                            for dst, pv in fwd_targets:
+                                out_pkt = pkt_v2 if (pv >= 2 and pkt_v2) else pkt_v1
+                                if not out_pkt:
+                                    continue
+                                try:
+                                    sock.sendto(out_pkt, dst)
+                                except OSError:
+                                    pass
+                    else:
+                        if self._client_proto_version >= 2 and self._session_key:
+                            if not verify_vc_audio_mac(data, self._session_key):
+                                continue
+                        norm_pcm = decode_vc_audio_to_16k_mono(pcm, sample_rate=rate or VC_SAMPLE_RATE, channels=ch or 1)
+                        if not norm_pcm:
+                            continue
+                        last_host_contact = now
+                        with self._lock:
+                            jb = self._rx_buffers.setdefault(sender_id, PeerJitterBuffer())
+                            jb.push(norm_pcm, now=now)
+                    continue
 
-            ctrl = decode_ctrl_packet(data)
-            if not ctrl:
+                ctrl = decode_ctrl_packet(data)
+                if not ctrl:
+                    continue
+                magic, payload = ctrl
+                if self._role == "host":
+                    self._handle_host_ctrl(magic, payload, addr, now)
+                else:
+                    if magic == VC_MAGIC_PEER_SYNC and str(payload.get("room_id") or "") == self._room_id:
+                        peers_raw = payload.get("peers")
+                        peers_list = peers_raw if isinstance(peers_raw, list) else []
+                        if self._client_proto_version >= 2 and self._session_key:
+                            cseq = _safe_int(payload.get("cseq"), 0)
+                            if cseq <= self._rx_host_ctrl_seq:
+                                continue
+                            is_vis = bool(payload.get("is_visible", self._visible))
+                            act_id = _safe_int(payload.get("active_speaker_id"), 0)
+                            if not verify_ctrl_mac(payload, self._session_key, canonical_pmvp_host(self._room_id, cseq, is_vis, peers_list, act_id)):
+                                continue
+                            self._rx_host_ctrl_seq = cseq
+                        last_host_contact = now
+                        with self._lock:
+                            if "is_visible" in payload:
+                                self._visible = bool(payload.get("is_visible", self._visible))
+                            self._apply_remote_peers_locked(
+                                peers_list,
+                                str(payload.get("active_speaker_name") or ""),
+                            )
+                    elif magic == VC_MAGIC_LEAVE:
+                        with self._lock:
+                            expected_host = self._host_addr
+                            expected_room_id = self._room_id
+                            expected_tok_hex = self._room_token.hex() if self._room_token else ""
+                            cli_v2 = self._client_proto_version >= 2 and bool(self._session_key)
+                            skey = self._session_key
+                        if expected_host is None or addr != expected_host:
+                            continue
+                        if "room_id" in payload and str(payload.get("room_id") or "") != expected_room_id:
+                            continue
+                        if "room_token" in payload and (not expected_tok_hex or str(payload.get("room_token") or "") != expected_tok_hex):
+                            continue
+                        reason = str(payload.get("reason") or "Host closed the room.")
+                        if cli_v2:
+                            cseq = _safe_int(payload.get("cseq"), 0)
+                            l_pid = _safe_int(payload.get("peer_id"), 0)
+                            l_kicked = bool(payload.get("kicked", False))
+                            if cseq <= self._rx_host_ctrl_seq:
+                                continue
+                            if not verify_ctrl_mac(payload, skey, canonical_pmvl_host(expected_room_id, cseq, l_pid, l_kicked, reason)):
+                                continue
+                            self._rx_host_ctrl_seq = cseq
+                        self._handle_disconnect_async(reason)
+                        break
+            except Exception as exc:
+                if self.log is not None:
+                    try:
+                        self.log.warn(f"VoiceChat packet error from {addr}: {exc}")
+                    except Exception:
+                        pass
                 continue
-            magic, payload = ctrl
-            if self._role == "host":
-                self._handle_host_ctrl(magic, payload, addr, now)
-            else:
-                if magic == VC_MAGIC_PEER_SYNC and str(payload.get("room_id") or "") == self._room_id:
-                    last_host_contact = now
-                    with self._lock:
-                        if "is_visible" in payload:
-                            self._visible = bool(payload.get("is_visible", self._visible))
-                        self._apply_remote_peers_locked(
-                            payload.get("peers") or [],
-                            str(payload.get("active_speaker_name") or ""),
-                        )
-                elif magic == VC_MAGIC_LEAVE:
-                    reason = str(payload.get("reason") or "Host closed the room.")
-                    self._handle_disconnect_async(reason)
-                    break
 
     def _handle_disconnect_async(self, reason: str):
         # Leave cleanup to a short daemon thread if called from _rx_loop so threads don't deadlock joining self
@@ -1696,18 +2035,27 @@ class VoiceChatManager:
                 return
             nonce = secrets.token_hex(8)
             with self._lock:
-                if len(self._client_nonces) > 256:
-                    self._client_nonces.clear()
-                self._client_nonces[addr[0]] = nonce
+                expired = [ip for ip, (_n, exp) in self._client_nonces.items() if exp < now]
+                for ip in expired:
+                    self._client_nonces.pop(ip, None)
+                    self._client_nonce_meta.pop(ip, None)
+                if len(self._client_nonces) >= 256 and addr[0] not in self._client_nonces:
+                    oldest_ip = min(self._client_nonces, key=lambda ip: self._client_nonces[ip][1])
+                    self._client_nonces.pop(oldest_ip, None)
+                    self._client_nonce_meta.pop(oldest_ip, None)
+                self._client_nonces[addr[0]] = (nonce, now + NONCE_TTL_S)
+                self._client_nonce_meta[addr[0]] = (nonce, False, 0.0, 0, 0)
                 count = len(self._peers)
             reply = encode_ctrl_packet(
                 VC_MAGIC_ROOM_INFO,
                 {
-                    "v": 1,
+                    "v": VC_PROTO_VERSION,
                     "room_id": self._room_id,
                     "room_name": self._room_name,
                     "has_password": bool(self._password),
                     "is_visible": bool(self._visible),
+                    "kdf_salt": self._kdf_salt,
+                    "kdf_iter": VC_KDF_ITERATIONS,
                     "nonce": nonce,
                     "host_name": self._nickname,
                     "host_device": self._device_model,
@@ -1735,21 +2083,123 @@ class VoiceChatManager:
                     pass
                 return
 
-            with self._lock:
-                nonce = self._client_nonces.get(addr[0], self._host_nonce)
-            proof = str(payload.get("proof") or "")
-            if not verify_password_proof(self._room_name, self._password, nonce, proof):
-                ack = encode_ctrl_packet(
-                    VC_MAGIC_JOIN_ACK,
-                    {"ok": False, "error": "Incorrect room password." if self._password else "Room verification failed."},
-                )
-                try:
-                    sock.sendto(ack, addr)
-                except OSError:
-                    pass
-                return
+            proof_v2 = str(payload.get("proof_v2") or "")
+            raw_pid = _safe_int(payload.get("peer_id"), 0)
+            peer_proto = 1
+            if proof_v2:
+                req_nonce = str(payload.get("nonce") or "")
+                with self._lock:
+                    nonce_entry = self._client_nonces.get(addr[0])
+                    meta = self._client_nonce_meta.get(addr[0])
+                    nonce_valid = (
+                        nonce_entry is not None
+                        and nonce_entry[1] >= now
+                        and req_nonce != ""
+                        and nonce_entry[0] == req_nonce
+                    )
+                    in_grace = (
+                        nonce_valid
+                        and meta is not None
+                        and meta[0] == req_nonce
+                        and meta[1] is True
+                        and now <= meta[2]
+                        and addr[1] == meta[3]
+                        and raw_pid == meta[4]
+                    )
+                    already_used = (
+                        nonce_valid
+                        and meta is not None
+                        and meta[0] == req_nonce
+                        and meta[1] is True
+                        and not in_grace
+                    )
+                    if not nonce_valid or already_used:
+                        fresh_nonce = secrets.token_hex(8)
+                        self._client_nonces[addr[0]] = (fresh_nonce, now + NONCE_TTL_S)
+                        self._client_nonce_meta[addr[0]] = (fresh_nonce, False, 0.0, 0, 0)
+                    else:
+                        fresh_nonce = ""
 
-            pid = int(payload.get("peer_id") or 0)
+                if fresh_nonce:
+                    ack = encode_ctrl_packet(
+                        VC_MAGIC_JOIN_ACK,
+                        {
+                            "ok": False,
+                            "retry_auth": True,
+                            "v": VC_PROTO_VERSION,
+                            "nonce": fresh_nonce,
+                            "kdf_salt": self._kdf_salt,
+                            "kdf_iter": VC_KDF_ITERATIONS,
+                            "error": "Challenge expired; retrying...",
+                        },
+                    )
+                    try:
+                        sock.sendto(ack, addr)
+                    except OSError:
+                        pass
+                    return
+
+                if not verify_password_proof_v2(self._master_key, self._room_name, req_nonce, proof_v2):
+                    with self._lock:
+                        self._client_nonces.pop(addr[0], None)
+                        self._client_nonce_meta.pop(addr[0], None)
+                    ack = encode_ctrl_packet(
+                        VC_MAGIC_JOIN_ACK,
+                        {
+                            "ok": False,
+                            "retry_auth": False,
+                            "error": "Incorrect room password." if self._password else "Room verification failed.",
+                        },
+                    )
+                    try:
+                        sock.sendto(ack, addr)
+                    except OSError:
+                        pass
+                    return
+
+                with self._lock:
+                    self._client_nonce_meta[addr[0]] = (req_nonce, True, now + NONCE_GRACE_S, addr[1], raw_pid)
+                peer_proto = VC_PROTO_VERSION
+            else:
+                with self._lock:
+                    nonce_entry = self._client_nonces.get(addr[0])
+                    meta = self._client_nonce_meta.get(addr[0])
+                    if nonce_entry is not None and nonce_entry[1] >= now:
+                        if meta is not None and meta[0] == nonce_entry[0] and meta[1] is True:
+                            # Do not allow v1 proof to downgrade/replay a nonce already consumed by v2
+                            fresh_nonce = secrets.token_hex(8)
+                            self._client_nonces[addr[0]] = (fresh_nonce, now + NONCE_TTL_S)
+                            self._client_nonce_meta[addr[0]] = (fresh_nonce, False, 0.0, 0, 0)
+                            ack = encode_ctrl_packet(
+                                VC_MAGIC_JOIN_ACK,
+                                {
+                                    "ok": False,
+                                    "retry_auth": True,
+                                    "nonce": fresh_nonce,
+                                    "error": "Challenge expired; please retry.",
+                                },
+                            )
+                            try:
+                                sock.sendto(ack, addr)
+                            except OSError:
+                                pass
+                            return
+                        nonce = nonce_entry[0]
+                    else:
+                        nonce = self._host_nonce
+                proof = str(payload.get("proof") or "")
+                if not verify_password_proof(self._room_name, self._password, nonce, proof):
+                    ack = encode_ctrl_packet(
+                        VC_MAGIC_JOIN_ACK,
+                        {"ok": False, "error": "Incorrect room password." if self._password else "Room verification failed."},
+                    )
+                    try:
+                        sock.sendto(ack, addr)
+                    except OSError:
+                        pass
+                    return
+
+            pid = raw_pid
             if pid <= 1:
                 pid = secrets.randbits(31) or 2
                 if pid <= 1:
@@ -1758,6 +2208,12 @@ class VoiceChatManager:
             dev = str(payload.get("device_model") or "").strip()[:28]
             plat = normalize_platform_id(str(payload.get("platform") or ""), dev)
             with self._lock:
+                existing = self._peers.get(pid)
+                if existing is not None and existing.ip != addr[0]:
+                    while pid <= 1 or pid in self._peers:
+                        pid = secrets.randbits(31) or 2
+                        if pid <= 1:
+                            pid = 2
                 for old_pid in [opid for opid, orec in self._peers.items() if opid != pid and orec.ip == addr[0] and orec.addr == addr]:
                     self._peers.pop(old_pid, None)
                     self._rx_buffers.pop(old_pid, None)
@@ -1772,17 +2228,21 @@ class VoiceChatManager:
                     talking=True,
                     muted=False,
                     last_seen=now,
+                    proto_version=peer_proto,
+                    last_ctrl_seq=0,
                 )
                 roster, active_id, active_name = self._build_host_roster_locked(now)
             ack = encode_ctrl_packet(
                 VC_MAGIC_JOIN_ACK,
                 {
                     "ok": True,
+                    "v": peer_proto,
                     "room_id": self._room_id,
                     "room_name": self._room_name,
                     "has_password": bool(self._password),
                     "is_visible": bool(self._visible),
                     "room_token": self._room_token.hex(),
+                    "peer_id": pid,
                     "sample_rate": VC_SAMPLE_RATE,
                     "peers": roster,
                     "active_speaker_id": active_id,
@@ -1797,17 +2257,26 @@ class VoiceChatManager:
             return
 
         if magic == VC_MAGIC_PEER_SYNC:
-            if str(payload.get("room_token") or "") != self._room_token.hex():
+            tok_hex = str(payload.get("room_token") or "")
+            if tok_hex != self._room_token.hex():
                 return
-            pid = int(payload.get("peer_id") or 0)
+            pid = _safe_int(payload.get("peer_id"), 0)
             if pid <= 1:
                 return
             with self._lock:
                 rec = self._peers.get(pid)
-                if rec is None:
+                if rec is None or rec.ip != addr[0]:
                     return
+                if rec.proto_version >= 2 and self._session_key:
+                    cseq = _safe_int(payload.get("cseq"), 0)
+                    if cseq <= rec.last_ctrl_seq:
+                        return
+                    p_muted = bool(payload.get("muted", rec.muted))
+                    p_nick = str(payload.get("nickname") or "")
+                    if not verify_ctrl_mac(payload, self._session_key, canonical_pmvp_client(tok_hex, pid, cseq, p_muted, p_nick)):
+                        return
+                    rec.last_ctrl_seq = cseq
                 rec.last_seen = now
-                rec.ip = addr[0]
                 rec.addr = addr
                 rec.muted = bool(payload.get("muted", rec.muted))
                 if rec.muted:
@@ -1823,10 +2292,23 @@ class VoiceChatManager:
             return
 
         if magic == VC_MAGIC_LEAVE:
-            if str(payload.get("room_token") or "") != self._room_token.hex():
+            tok_hex = str(payload.get("room_token") or "")
+            if tok_hex != self._room_token.hex():
                 return
-            pid = int(payload.get("peer_id") or 0)
+            pid = _safe_int(payload.get("peer_id"), 0)
+            if pid <= 1:
+                return
             with self._lock:
+                rec = self._peers.get(pid)
+                if rec is None or rec.ip != addr[0]:
+                    return
+                if rec.proto_version >= 2 and self._session_key:
+                    cseq = _safe_int(payload.get("cseq"), 0)
+                    if cseq <= rec.last_ctrl_seq:
+                        return
+                    if not verify_ctrl_mac(payload, self._session_key, canonical_pmvl_client(tok_hex, pid, cseq)):
+                        return
+                    rec.last_ctrl_seq = cseq
                 removed = self._peers.pop(pid, None)
                 self._rx_buffers.pop(pid, None)
             if removed is not None:
@@ -1878,19 +2360,33 @@ class VoiceChatManager:
                         self._peers.pop(pid, None)
                         self._rx_buffers.pop(pid, None)
                     roster, active_id, active_name = self._build_host_roster_locked(now)
-                    addrs = [p.addr for p in self._peers.values() if p.addr is not None]
-                    pkt = encode_ctrl_packet(
-                        VC_MAGIC_PEER_SYNC,
-                        {
-                            "room_id": self._room_id,
-                            "room_name": self._room_name,
-                            "is_visible": bool(self._visible),
-                            "peers": roster,
-                            "active_speaker_id": active_id,
-                            "active_speaker_name": active_name,
-                        },
-                    )
-                for dst in addrs:
+                    targets = [(p.addr, p.proto_version) for p in self._peers.values() if p.addr is not None]
+                    sync_payload = {
+                        "room_id": self._room_id,
+                        "room_name": self._room_name,
+                        "is_visible": bool(self._visible),
+                        "peers": roster,
+                        "active_speaker_id": active_id,
+                        "active_speaker_name": active_name,
+                    }
+                    has_v1 = any(pv < 2 for _d, pv in targets)
+                    has_v2 = any(pv >= 2 for _d, pv in targets) and bool(self._session_key)
+                    pkt_v1 = encode_ctrl_packet(VC_MAGIC_PEER_SYNC, sync_payload) if has_v1 else b""
+                    if has_v2:
+                        self._tx_ctrl_seq += 1
+                        cseq = self._tx_ctrl_seq
+                        pkt_v2 = sign_ctrl_payload(
+                            VC_MAGIC_PEER_SYNC,
+                            {**sync_payload, "cseq": cseq},
+                            self._session_key,
+                            canonical_pmvp_host(self._room_id, cseq, bool(self._visible), roster, active_id),
+                        )
+                    else:
+                        pkt_v2 = b""
+                for dst, pv in targets:
+                    pkt = pkt_v2 if (pv >= 2 and pkt_v2) else pkt_v1
+                    if not pkt:
+                        continue
                     try:
                         sock.sendto(pkt, dst)
                     except OSError:
@@ -1898,19 +2394,29 @@ class VoiceChatManager:
             else:
                 with self._lock:
                     addr = self._host_addr
-                    pkt = encode_ctrl_packet(
-                        VC_MAGIC_PEER_SYNC,
-                        {
-                            "room_token": self._room_token.hex(),
-                            "peer_id": self._self_peer_id,
-                            "nickname": self._nickname,
-                            "device_model": self._device_model,
-                            "platform": self._platform_id,
-                            "mode": "voicechat",
-                            "talking": not self._muted,
-                            "muted": self._muted,
-                        },
-                    )
+                    tok_hex = self._room_token.hex()
+                    cli_v2 = self._client_proto_version >= 2 and bool(self._session_key)
+                    base_payload = {
+                        "room_token": tok_hex,
+                        "peer_id": self._self_peer_id,
+                        "nickname": self._nickname,
+                        "device_model": self._device_model,
+                        "platform": self._platform_id,
+                        "mode": "voicechat",
+                        "talking": not self._muted,
+                        "muted": self._muted,
+                    }
+                    if cli_v2:
+                        self._tx_ctrl_seq += 1
+                        cseq = self._tx_ctrl_seq
+                        pkt = sign_ctrl_payload(
+                            VC_MAGIC_PEER_SYNC,
+                            {**base_payload, "cseq": cseq},
+                            self._session_key,
+                            canonical_pmvp_client(tok_hex, self._self_peer_id, cseq, self._muted, self._nickname),
+                        )
+                    else:
+                        pkt = encode_ctrl_packet(VC_MAGIC_PEER_SYNC, base_payload)
                 if addr is not None:
                     try:
                         sock.sendto(pkt, addr)
@@ -1956,7 +2462,9 @@ class VoiceChatManager:
     def _apply_remote_peers_locked(self, peers_raw: list[dict], active_speaker_name: str):
         parsed: list[VoiceChatPeer] = []
         for item in peers_raw:
-            pid = int(item.get("peer_id") or 0)
+            if not isinstance(item, dict):
+                continue
+            pid = _safe_int(item.get("peer_id"), 0)
             if pid == 0:
                 continue
             is_self = pid == self._self_peer_id
@@ -1975,7 +2483,7 @@ class VoiceChatManager:
                     talking=(not self._muted) if is_self else bool(item.get("talking", False)),
                     muted=self._muted if is_self else bool(item.get("muted", False)),
                     active_speaker=bool(item.get("active_speaker", False)),
-                    level_db=self._mic_db if is_self else float(item.get("level_db") or -60.0),
+                    level_db=self._mic_db if is_self else _safe_float(item.get("level_db"), -60.0),
                     locally_muted=l_muted,
                     local_volume=l_vol,
                 )

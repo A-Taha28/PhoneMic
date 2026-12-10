@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -15,7 +14,7 @@ import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.Collections
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * High-speed PC receiver auto-discovery engine.
@@ -38,11 +37,85 @@ object ReceiverDiscovery {
         fun onFailed(reason: String)
     }
 
+    internal data class DiscoveryCandidate(
+        val chosenIp: String,
+        val senderIp: String,
+        val embeddedIp: String?,
+        val usbMatch: Boolean,
+        val arrivalOrder: Int
+    )
+
+    internal fun parseReplyCandidate(
+        text: String,
+        senderIp: String,
+        preferUsb: Boolean,
+        arrivalOrder: Int = 0
+    ): DiscoveryCandidate? {
+        if (!text.startsWith(REPLY_PREFIX)) return null
+        val parts = text.split(" ")
+        val candidateIp = if (parts.size >= 3 && parts[2].matches(Regex("^(\\d{1,3}\\.){3}\\d{1,3}$"))) {
+            parts[2]
+        } else {
+            null
+        }
+        val embeddedIp = if (candidateIp != null &&
+            !candidateIp.startsWith("127.") &&
+            candidateIp != "0.0.0.0" &&
+            candidateIp != "255.255.255.255"
+        ) {
+            candidateIp
+        } else {
+            null
+        }
+
+        val chosenIp: String = if (preferUsb) {
+            if (senderIp.startsWith("192.168.42.") || senderIp.startsWith("192.168.137.")) {
+                senderIp
+            } else if (embeddedIp != null && (embeddedIp.startsWith("192.168.42.") || embeddedIp.startsWith("192.168.137."))) {
+                embeddedIp
+            } else {
+                senderIp.ifEmpty { embeddedIp ?: "" }
+            }
+        } else {
+            if (senderIp.isNotBlank() && !senderIp.startsWith("127.") && !senderIp.startsWith("192.168.42.")) {
+                senderIp
+            } else if (embeddedIp != null && !embeddedIp.startsWith("192.168.42.")) {
+                embeddedIp
+            } else {
+                senderIp.ifEmpty { embeddedIp ?: "" }
+            }
+        }
+        if (chosenIp.isBlank()) return null
+        val isUsb = chosenIp.startsWith("192.168.42.") || chosenIp.startsWith("192.168.137.") || chosenIp.startsWith("127.")
+        return DiscoveryCandidate(
+            chosenIp = chosenIp,
+            senderIp = senderIp,
+            embeddedIp = embeddedIp,
+            usbMatch = (isUsb == preferUsb),
+            arrivalOrder = arrivalOrder
+        )
+    }
+
+    internal fun selectBestCandidate(candidates: List<DiscoveryCandidate>, lastKnownIp: String?): String? {
+        if (candidates.isEmpty()) return null
+        val cleanLast = lastKnownIp?.trim()?.takeIf { it.isNotEmpty() }
+        return candidates.minWithOrNull(
+            compareBy<DiscoveryCandidate>(
+                { if (it.usbMatch) 0 else 1 },
+                { if (it.embeddedIp != null && it.embeddedIp == it.senderIp) 0 else 1 },
+                { if (cleanLast != null && it.chosenIp == cleanLast) 0 else 1 },
+                { it.arrivalOrder }
+            )
+        )?.chosenIp
+    }
+
+    @JvmOverloads
     fun find(
         context: Context,
         port: Int,
         preferUsb: Boolean,
-        callback: Callback
+        callback: Callback,
+        lastKnownIp: String? = null
     ) {
         val mainHandler = Handler(Looper.getMainLooper())
 
@@ -56,7 +129,7 @@ object ReceiverDiscovery {
             } catch (_: Exception) {}
 
             try {
-                val foundIp = executeDiscovery(port, preferUsb)
+                val foundIp = executeDiscovery(port, preferUsb, lastKnownIp)
                 mainHandler.post {
                     if (foundIp != null) {
                         callback.onFound(foundIp)
@@ -75,15 +148,26 @@ object ReceiverDiscovery {
         worker.start()
     }
 
-    private fun executeDiscovery(port: Int, preferUsb: Boolean): String? {
+    internal fun executeDiscovery(
+        port: Int,
+        preferUsb: Boolean,
+        lastKnownIp: String? = null,
+        extraTargets: List<String> = emptyList()
+    ): String? {
         var socket: DatagramSocket? = null
-        val found = AtomicBoolean(false)
-        var discoveredIp: String? = null
+        val firstHitAtMs = AtomicLong(0L)
+        val candidates = Collections.synchronizedList(mutableListOf<DiscoveryCandidate>())
+        val cleanLastIp = lastKnownIp?.trim()?.takeIf {
+            it.matches(Regex("^(\\d{1,3}\\.){3}\\d{1,3}$")) &&
+                !it.startsWith("127.") &&
+                it != "0.0.0.0" &&
+                it != "255.255.255.255"
+        }
 
         try {
             socket = DatagramSocket()
             socket.broadcast = true
-            socket.soTimeout = 350
+            socket.soTimeout = 150
 
             val query = QUERY.toByteArray(StandardCharsets.US_ASCII)
             val buffer = ByteArray(PACKET_BUFFER)
@@ -91,6 +175,10 @@ object ReceiverDiscovery {
             // Gather local subnets and interfaces
             val localNics = getActiveSubnets()
             val targetIps = LinkedHashSet<String>()
+            targetIps.addAll(extraTargets)
+            if (cleanLastIp != null) {
+                targetIps.add(cleanLastIp)
+            }
 
             // 1. Direct gateway & USB tethering host addresses
             // Note: On Windows RNDIS tethering, the PC is typically assigned 192.168.42.129, 192.168.42.1, or 192.168.42.2
@@ -131,8 +219,14 @@ object ReceiverDiscovery {
             // Dedicated Listener Thread
             val listenerThread = Thread({
                 val responsePacket = DatagramPacket(buffer, buffer.size)
-                while (!found.get() && !Thread.currentThread().isInterrupted) {
+                var arrivalOrder = 0
+                while (!Thread.currentThread().isInterrupted && !socket.isClosed) {
+                    val hitAt = firstHitAtMs.get()
+                    if (hitAt != 0L && (nowMs() - hitAt) >= 350L) {
+                        break
+                    }
                     try {
+                        responsePacket.length = buffer.size
                         socket.receive(responsePacket)
                         val text = String(
                             responsePacket.data,
@@ -143,57 +237,17 @@ object ReceiverDiscovery {
 
                         Log.i(TAG, "Discovery reply from ${responsePacket.address}: '$text' (preferUsb=$preferUsb)")
 
-                        if (text.startsWith(REPLY_PREFIX)) {
-                            val sender = responsePacket.address
-                            if (sender is Inet4Address) {
-                                val host = sender.hostAddress ?: ""
-                                // Extract embedded IP in reply if provided: "PMA1 1.3.0 192.168.42.129"
-                                val parts = text.split(" ")
-                                val candidateIp = if (parts.size >= 3 && parts[2].matches(Regex("^(\\d{1,3}\\.){3}\\d{1,3}$"))) {
-                                    parts[2]
-                                } else {
-                                    null
-                                }
-                                // Ignore loopback, broadcast, or zero IP candidates
-                                val embeddedIp = if (candidateIp != null &&
-                                    !candidateIp.startsWith("127.") &&
-                                    candidateIp != "0.0.0.0" &&
-                                    candidateIp != "255.255.255.255"
-                                ) {
-                                    candidateIp
-                                } else {
-                                    null
-                                }
-
-                                val chosenIp: String = if (preferUsb) {
-                                    // In USB mode: Prioritize the USB network interface (192.168.42.x or 192.168.137.x).
-                                    if (host.startsWith("192.168.42.") || host.startsWith("192.168.137.")) {
-                                        host
-                                    } else if (embeddedIp != null && (embeddedIp.startsWith("192.168.42.") || embeddedIp.startsWith("192.168.137."))) {
-                                        embeddedIp
-                                    } else {
-                                        host.ifEmpty { embeddedIp ?: "" }
-                                    }
-                                } else {
-                                    // In Wi-Fi mode: Prefer real packet sender IP, or valid non-USB embedded IP
-                                    if (host.isNotBlank() && !host.startsWith("127.") && !host.startsWith("192.168.42.")) {
-                                        host
-                                    } else if (embeddedIp != null && !embeddedIp.startsWith("192.168.42.")) {
-                                        embeddedIp
-                                    } else {
-                                        host.ifEmpty { embeddedIp ?: "" }
-                                    }
-                                }
-
-                                if (chosenIp.isNotBlank()) {
-                                    discoveredIp = chosenIp
-                                    found.set(true)
-                                    break
-                                }
+                        val sender = responsePacket.address
+                        if (sender is Inet4Address) {
+                            val host = sender.hostAddress ?: ""
+                            val cand = parseReplyCandidate(text, host, preferUsb, arrivalOrder++)
+                            if (cand != null) {
+                                candidates.add(cand)
+                                firstHitAtMs.compareAndSet(0L, nowMs())
                             }
                         }
                     } catch (_: SocketTimeoutException) {
-                        // Continue listening
+                        // Continue listening / check grace window
                     } catch (_: Exception) {
                         break
                     }
@@ -202,18 +256,17 @@ object ReceiverDiscovery {
             listenerThread.isDaemon = true
             listenerThread.start()
 
-            val deadline = SystemClock.elapsedRealtime() + 3500L
+            val deadline = nowMs() + 3500L
 
             // Stage 1: Send to primary targets and broadcasts
             for (ip in targetIps) {
-                if (found.get()) break
                 sendQuery(socket, query, ip, port)
             }
 
             // Stage 2: Sweep USB subnet (192.168.42.x) if in USB mode to guarantee hit on Samsung/Xiaomi
             if (preferUsb) {
                 for (hostNum in 1..254) {
-                    if (found.get()) break
+                    if (firstHitAtMs.get() != 0L) break
                     sendQuery(socket, query, "192.168.42.$hostNum", port)
                     if (hostNum % 32 == 0) {
                         Thread.sleep(3)
@@ -223,7 +276,7 @@ object ReceiverDiscovery {
 
             // Stage 3: Fast Unicast Subnet Sweep across local /24 subnets
             for (nic in localNics) {
-                if (found.get()) break
+                if (firstHitAtMs.get() != 0L) break
                 val base = nic.subnetPrefix ?: continue
                 val myHostNum = nic.myHostNum
 
@@ -234,7 +287,7 @@ object ReceiverDiscovery {
 
                 // Sweep 1..254 (skip phone's own IP)
                 for (hostNum in 1..254) {
-                    if (found.get()) break
+                    if (firstHitAtMs.get() != 0L) break
                     if (hostNum == myHostNum) continue
                     val target = "$base.$hostNum"
                     sendQuery(socket, query, target, port)
@@ -246,18 +299,32 @@ object ReceiverDiscovery {
                 }
             }
 
-            // Stage 4: Wait for listener to receive response or timeout
-            while (!found.get() && SystemClock.elapsedRealtime() < deadline) {
+            // Stage 4: Wait for listener to receive response (+ short grace window for multiple replies) or timeout
+            while (nowMs() < deadline) {
+                val hitAt = firstHitAtMs.get()
+                if (hitAt != 0L) {
+                    val graceEnd = minOf(deadline, hitAt + 350L)
+                    val remaining = graceEnd - nowMs()
+                    if (remaining > 0L) {
+                        Thread.sleep(minOf(remaining, 50L))
+                        continue
+                    }
+                    break
+                }
                 // Re-send to primary targets periodically
                 for (ip in targetIps) {
-                    if (found.get()) break
+                    if (firstHitAtMs.get() != 0L) break
                     sendQuery(socket, query, ip, port)
                 }
                 Thread.sleep(200)
             }
 
             listenerThread.interrupt()
-            return discoveredIp
+            try {
+                listenerThread.join(250)
+            } catch (_: Exception) {}
+            val snapshot = synchronized(candidates) { candidates.toList() }
+            return selectBestCandidate(snapshot, cleanLastIp)
 
         } catch (e: Exception) {
             Log.e(TAG, "Discovery error", e)
@@ -268,6 +335,8 @@ object ReceiverDiscovery {
             } catch (_: Exception) {}
         }
     }
+
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
 
     private fun sendQuery(socket: DatagramSocket, query: ByteArray, target: String, port: Int) {
         try {

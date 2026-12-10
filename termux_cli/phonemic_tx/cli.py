@@ -21,6 +21,7 @@ from .discovery import discover_receivers, get_local_interfaces
 from .protocol import (
     SUPPORTED_SAMPLE_RATES,
     normalize_format_name,
+    normalize_stream_key_hex,
     parse_target_uri,
     resolve_sample_rate,
 )
@@ -73,6 +74,7 @@ def _build_send_parser(parser: argparse.ArgumentParser):
     parser.add_argument("--host", "-H", help="Receiver IP or hostname")
     parser.add_argument("--port", "-p", type=int, help=f"Receiver port (default: {DEFAULT_PORT})")
     parser.add_argument("--uri", help="Pairing URI (e.g. phonemic://192.168.1.42:5001?t=UDP)")
+    parser.add_argument("--key", "-k", help="32-char hex stream authentication key (enables PM05)")
     parser.add_argument("--transport", "-t", choices=("udp", "tcp"), help="Transport protocol (udp or tcp)")
     parser.add_argument("--usb", action="store_true", help="Prioritize USB tethering / adb reverse targets")
     parser.add_argument("--scan", "--discover", action="store_true", help="Auto-discover receiver on network before connecting")
@@ -558,6 +560,7 @@ def _cmd_send(args) -> int:
     port = args.port or cfg["port"]
     transport = args.transport or cfg["transport"]
     connection = "usb" if args.usb else cfg["connection"]
+    stream_key = str(cfg.get("stream_key") or "")
     receiver_ver = ""
 
     raw_target = args.uri or args.target
@@ -572,6 +575,19 @@ def _cmd_send(args) -> int:
             port = parsed.port
         if parsed.transport is not None and not args.transport:
             transport = parsed.transport
+        if parsed.stream_key:
+            stream_key = parsed.stream_key
+
+    if args.key is not None:
+        raw_k = str(args.key).strip()
+        if raw_k == "":
+            stream_key = ""
+        else:
+            norm_k = normalize_stream_key_hex(raw_k)
+            if not norm_k:
+                print("Configuration error: --key must be empty or a 32-character hexadecimal string", file=sys.stderr)
+                return 2
+            stream_key = norm_k
 
     prefer_usb = connection == "usb" or bool(args.usb)
     if args.scan or not host:
@@ -621,6 +637,7 @@ def _cmd_send(args) -> int:
                 "input_device": input_device,
                 "auto_reconnect": auto_reconnect,
                 "wakelock": wakelock,
+                "stream_key": stream_key,
             }
         )
         store.save()
@@ -639,6 +656,7 @@ def _cmd_send(args) -> int:
         auto_reconnect=auto_reconnect,
         wakelock=wakelock,
         receiver_version=receiver_ver,
+        stream_key=stream_key,
     )
     extra_info = {
         "device_model": env_rep.device_model,

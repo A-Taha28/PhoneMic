@@ -40,9 +40,11 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.security.SecureRandom
 import java.util.Arrays
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import javax.crypto.Mac
 import kotlin.math.max
 
 class PhoneMicService : Service() {
@@ -81,6 +83,7 @@ class PhoneMicService : Service() {
         const val EXTRA_PTT_MODE = "ptt_mode"
         const val EXTRA_PTT_PRESSED = "ptt_pressed"
         const val EXTRA_VISUALIZER_ENABLED = "visualizer_enabled"
+        const val EXTRA_STREAM_KEY = "stream_key"
 
         const val QUALITY_STUDIO_48K = "48K"
         const val QUALITY_BALANCED_24K = "24K"
@@ -121,9 +124,52 @@ class PhoneMicService : Service() {
         private const val CONNECT_TIMEOUT_MS = 5000
         private const val TAG = "PhoneMic"
 
-        private const val CMD_PAUSE = "PMP1"
-        private const val CMD_RESUME = "PMR1"
+        private const val CMD_PAUSE = AudioProtocol.CMD_PAUSE
+        private const val CMD_RESUME = AudioProtocol.CMD_RESUME
         internal const val MUTE_KEEPALIVE_INTERVAL_MS = 800L
+
+        internal data class ControlAction(
+            val pause: Boolean,
+            val nextSeq: Long
+        )
+
+        internal fun generateNonZeroEpoch(rng: SecureRandom = SecureRandom()): Int {
+            var epoch = 0
+            while (epoch == 0) {
+                epoch = rng.nextInt()
+            }
+            return epoch
+        }
+
+        internal fun parseControlPacket(
+            buf: ByteArray,
+            length: Int,
+            keyBytes: ByteArray?,
+            lastRxSeq: Long
+        ): ControlAction? {
+            if (keyBytes != null) {
+                val verified = AudioProtocol.verifyAuthControlCommand(
+                    packet = buf,
+                    offset = 0,
+                    length = length,
+                    keyBytes = keyBytes,
+                    lastSeq = lastRxSeq
+                ) ?: return null
+                return ControlAction(
+                    pause = verified.first == AudioProtocol.CMD_PAUSE_AUTH,
+                    nextSeq = verified.second
+                )
+            }
+            if (length >= 4 && buf.size >= 4) {
+                val cmdStr = String(buf, 0, 4, Charsets.US_ASCII)
+                if (cmdStr == CMD_PAUSE) {
+                    return ControlAction(pause = true, nextSeq = lastRxSeq)
+                } else if (cmdStr == CMD_RESUME) {
+                    return ControlAction(pause = false, nextSeq = lastRxSeq)
+                }
+            }
+            return null
+        }
 
         internal fun shouldSendMuteKeepalive(
             wasMuted: Boolean,
@@ -189,6 +235,7 @@ class PhoneMicService : Service() {
     private var actualFormat = AudioFormatOption.PCM_16BIT
     private var useExtendedPm04 = false
     private var needsResampling44k = false
+    @Volatile private var streamKeyBytes: ByteArray? = null
 
     inner class LocalBinder : Binder() {
         val service: PhoneMicService
@@ -379,6 +426,7 @@ class PhoneMicService : Service() {
             pttPressed = intent.getBooleanExtra(EXTRA_PTT_PRESSED, false)
             visualizerEnabled = intent.getBooleanExtra(EXTRA_VISUALIZER_ENABLED, true)
             gain = intent.getFloatExtra(EXTRA_GAIN, 1.0f).coerceIn(0.5f, 4.0f)
+            val streamKeyHex = intent.getStringExtra(EXTRA_STREAM_KEY) ?: ""
 
             startStreaming(
                 ip = ip,
@@ -390,7 +438,8 @@ class PhoneMicService : Service() {
                 requestedRate = requestedRate,
                 requestedFormat = requestedFmt,
                 requestedChannels = requestedCh,
-                preferredMicId = preferredMicId
+                preferredMicId = preferredMicId,
+                streamKeyHex = streamKeyHex
             )
         }
 
@@ -576,7 +625,8 @@ class PhoneMicService : Service() {
         requestedRate: Int = quality.sampleRate,
         requestedFormat: AudioFormatOption = AudioFormatOption.PCM_16BIT,
         requestedChannels: AudioChannelOption = AudioChannelOption.MONO,
-        preferredMicId: Int = -1
+        preferredMicId: Int = -1,
+        streamKeyHex: String = ""
     ) {
         if (running) return
 
@@ -590,6 +640,7 @@ class PhoneMicService : Service() {
         }
 
         stopRequested = false
+        streamKeyBytes = AudioProtocol.decodeStreamKeyHex(streamKeyHex)
 
         val micSource = AudioProtocol.resolveAudioSource(micMode)
         recorder = createAudioRecorder(micSource, preferredMicId, requestedRate, requestedChannels, requestedFormat)
@@ -720,6 +771,7 @@ class PhoneMicService : Service() {
 
             t = audioThread
             audioThread = null
+            streamKeyBytes = null
         }
 
         if (t != null) {
@@ -743,6 +795,7 @@ class PhoneMicService : Service() {
             connected = false
             paused = false
             streamingStartedAt = 0L
+            streamKeyBytes = null
             reportAudioLevel(0f, -60f, VisualizerSnapshot())
             reportTelemetry(totalPacketsSent, totalBytesSent, 0f)
 
@@ -854,22 +907,33 @@ class PhoneMicService : Service() {
             connectedLabel = connLabel
             setState(true, if (paused) "Paused" else connLabel)
 
+            val keyBytes = streamKeyBytes?.copyOf()
+            val useAuthPm05 = keyBytes != null
+            val authEpoch = if (useAuthPm05) generateNonZeroEpoch() else 0
+            val hmacMac: Mac? = if (keyBytes != null) AudioProtocol.newHmacSha256(keyBytes) else null
+            val digestScratch = if (keyBytes != null) ByteArray(32) else ByteArray(0)
+
             val ctrlThread = Thread({
-                val cmdBuf = ByteArray(4)
+                val expectedLen = if (keyBytes != null) AudioProtocol.CTRL_AUTH_SIZE else 4
+                val cmdBuf = ByteArray(expectedLen)
+                var lastRxSeq = 0L
                 while (running && !stopRequested && !socket.isClosed && myGeneration == generation) {
                     try {
                         var totalRead = 0
-                        while (totalRead < 4) {
-                            val count = input.read(cmdBuf, totalRead, 4 - totalRead)
+                        while (totalRead < expectedLen) {
+                            val count = input.read(cmdBuf, totalRead, expectedLen - totalRead)
                             if (count < 0) break
                             totalRead += count
                         }
-                        if (totalRead == 4) {
-                            val cmdStr = String(cmdBuf, Charsets.US_ASCII)
-                            if (cmdStr == CMD_PAUSE) {
-                                mainHandler.post { pauseStreaming() }
-                            } else if (cmdStr == CMD_RESUME) {
-                                mainHandler.post { resumeStreaming() }
+                        if (totalRead == expectedLen) {
+                            val action = parseControlPacket(cmdBuf, expectedLen, keyBytes, lastRxSeq)
+                            if (action != null) {
+                                lastRxSeq = action.nextSeq
+                                if (action.pause) {
+                                    mainHandler.post { pauseStreaming() }
+                                } else {
+                                    mainHandler.post { resumeStreaming() }
+                                }
                             }
                         } else {
                             break
@@ -884,10 +948,15 @@ class PhoneMicService : Service() {
 
             val streamRate = effectiveStreamRate()
             val payloadSize = effectivePayloadSize()
-            val headerSize = if (useExtendedPm04) AudioProtocol.PM04_HEADER_SIZE else 0
+            val headerSize = when {
+                useAuthPm05 -> AudioProtocol.PM05_HEADER_SIZE
+                useExtendedPm04 -> AudioProtocol.PM04_HEADER_SIZE
+                else -> 0
+            }
+            val trailerSize = if (useAuthPm05) AudioProtocol.PM05_MAC_SIZE else 0
             val raw44k = if (needsResampling44k) ByteArray(882) else ByteArray(0)
             val data = ByteArray(payloadSize)
-            val packet = if (headerSize > 0) ByteArray(headerSize + payloadSize) else ByteArray(0)
+            val packet = if (headerSize > 0) ByteArray(headerSize + payloadSize + trailerSize) else ByteArray(0)
             val silence = ByteArray(payloadSize)
             AudioProtocol.fillSilence(silence, actualFormat)
 
@@ -907,7 +976,15 @@ class PhoneMicService : Service() {
                     if (socket.isClosed || stopRequested || !running || myGeneration != generation) break
                     val now = SystemClock.uptimeMillis()
                     if (shouldSendMuteKeepalive(wasMuted, now, lastKeepaliveMs)) {
-                        val writeLen = if (useExtendedPm04) {
+                        val writeLen = if (useAuthPm05 && keyBytes != null) {
+                            AudioProtocol.writePm05Header(
+                                packet, authEpoch, sequence++, streamRate, actualChannels.count, actualFormat.code
+                            )
+                            System.arraycopy(silence, 0, packet, AudioProtocol.PM05_HEADER_SIZE, silence.size)
+                            AudioProtocol.signPm05Packet(packet, silence.size, keyBytes, hmacMac, digestScratch)
+                            out.write(packet, 0, packet.size)
+                            packet.size
+                        } else if (useExtendedPm04) {
                             AudioProtocol.writePm04Header(
                                 packet, sequence++, streamRate, actualChannels.count, actualFormat.code
                             )
@@ -972,7 +1049,23 @@ class PhoneMicService : Service() {
                     }
 
                     if (socket.isClosed || stopRequested || !running) break
-                    val sentLen = if (useExtendedPm04) {
+                    val sentLen = if (useAuthPm05 && keyBytes != null) {
+                        AudioProtocol.writePm05Header(
+                            packet, authEpoch, sequence++, streamRate, actualChannels.count, actualFormat.code
+                        )
+                        System.arraycopy(data, 0, packet, AudioProtocol.PM05_HEADER_SIZE, read)
+                        if (read < payloadSize) {
+                            Arrays.fill(
+                                packet,
+                                AudioProtocol.PM05_HEADER_SIZE + read,
+                                AudioProtocol.PM05_HEADER_SIZE + payloadSize,
+                                0.toByte()
+                            )
+                        }
+                        AudioProtocol.signPm05Packet(packet, payloadSize, keyBytes, hmacMac, digestScratch)
+                        out.write(packet, 0, packet.size)
+                        packet.size
+                    } else if (useExtendedPm04) {
                         AudioProtocol.writePm04Header(
                             packet, sequence++, streamRate, actualChannels.count, actualFormat.code
                         )
@@ -1044,23 +1137,32 @@ class PhoneMicService : Service() {
                 Log.w(TAG, "UDP startRecording retry: ${e.message}")
             }
 
+            val keyBytes = streamKeyBytes?.copyOf()
+            val useAuthPm05 = keyBytes != null
+            val authEpoch = if (useAuthPm05) generateNonZeroEpoch() else 0
+            val hmacMac: Mac? = if (keyBytes != null) AudioProtocol.newHmacSha256(keyBytes) else null
+            val digestScratch = if (keyBytes != null) ByteArray(32) else ByteArray(0)
+
             val connLabel = if (pttMode && !pttPressed) "PTT Ready (Hold to Talk)" else "Sending (UDP)"
             connectedLabel = connLabel
             setState(true, if (paused) "Paused" else connLabel)
-            Log.i(TAG, "Starting UDP stream to $address:$port (pm04=$useExtendedPm04, rate=${effectiveStreamRate()}, ch=${actualChannels.count}, fmt=${actualFormat.id})")
+            Log.i(TAG, "Starting UDP stream to $address:$port (pm05=$useAuthPm05, pm04=$useExtendedPm04, rate=${effectiveStreamRate()}, ch=${actualChannels.count}, fmt=${actualFormat.id})")
 
             val ctrlThread = Thread({
                 val cmdBuf = ByteArray(64)
                 val cmdPacket = DatagramPacket(cmdBuf, cmdBuf.size)
+                var lastRxSeq = 0L
                 while (running && !stopRequested && !socket.isClosed && myGeneration == generation) {
                     try {
+                        cmdPacket.length = cmdBuf.size
                         socket.receive(cmdPacket)
-                        if (cmdPacket.address != address) continue
-                        if (cmdPacket.length >= 4) {
-                            val cmdStr = String(cmdBuf, 0, 4, Charsets.US_ASCII)
-                            if (cmdStr == CMD_PAUSE) {
+                        if (cmdPacket.address != address || cmdPacket.port != port) continue
+                        val action = parseControlPacket(cmdBuf, cmdPacket.length, keyBytes, lastRxSeq)
+                        if (action != null) {
+                            lastRxSeq = action.nextSeq
+                            if (action.pause) {
                                 mainHandler.post { pauseStreaming() }
-                            } else if (cmdStr == CMD_RESUME) {
+                            } else {
                                 mainHandler.post { resumeStreaming() }
                             }
                         }
@@ -1077,10 +1179,15 @@ class PhoneMicService : Service() {
 
             val streamRate = effectiveStreamRate()
             val payloadSize = effectivePayloadSize()
-            val headerSize = if (useExtendedPm04) AudioProtocol.PM04_HEADER_SIZE else AudioProtocol.LEGACY_HEADER_SIZE
+            val headerSize = when {
+                useAuthPm05 -> AudioProtocol.PM05_HEADER_SIZE
+                useExtendedPm04 -> AudioProtocol.PM04_HEADER_SIZE
+                else -> AudioProtocol.LEGACY_HEADER_SIZE
+            }
+            val trailerSize = if (useAuthPm05) AudioProtocol.PM05_MAC_SIZE else 0
             val raw44k = if (needsResampling44k) ByteArray(882) else ByteArray(0)
             val audio = ByteArray(payloadSize)
-            val packet = ByteArray(headerSize + payloadSize)
+            val packet = ByteArray(headerSize + payloadSize + trailerSize)
             val silence = ByteArray(payloadSize)
             AudioProtocol.fillSilence(silence, actualFormat)
             val legacyTag = AudioProtocol.legacyMagicTagForRate(streamRate)
@@ -1102,8 +1209,11 @@ class PhoneMicService : Service() {
                     if (socket.isClosed || stopRequested || !running || myGeneration != generation) break
                     val now = SystemClock.uptimeMillis()
                     if (shouldSendMuteKeepalive(wasMuted, now, lastKeepaliveMs)) {
-                        writeUdpHeader(packet, sequence++, streamRate, legacyTag)
+                        writeUdpHeader(packet, sequence++, streamRate, legacyTag, useAuthPm05, authEpoch)
                         System.arraycopy(silence, 0, packet, headerSize, silence.size)
+                        if (useAuthPm05 && keyBytes != null) {
+                            AudioProtocol.signPm05Packet(packet, silence.size, keyBytes, hmacMac, digestScratch)
+                        }
                         try {
                             socket.send(udpPacket)
                         } catch (se: SocketException) {
@@ -1172,10 +1282,13 @@ class PhoneMicService : Service() {
                     consecutiveSilence = 0
                 }
 
-                writeUdpHeader(packet, sequence++, streamRate, legacyTag)
+                writeUdpHeader(packet, sequence++, streamRate, legacyTag, useAuthPm05, authEpoch)
                 System.arraycopy(audio, 0, packet, headerSize, read)
                 if (read < payloadSize) {
-                    Arrays.fill(packet, headerSize + read, packet.size, 0.toByte())
+                    Arrays.fill(packet, headerSize + read, headerSize + payloadSize, 0.toByte())
+                }
+                if (useAuthPm05 && keyBytes != null) {
+                    AudioProtocol.signPm05Packet(packet, payloadSize, keyBytes, hmacMac, digestScratch)
                 }
                 if (socket.isClosed || stopRequested || !running) break
                 try {
@@ -1206,8 +1319,17 @@ class PhoneMicService : Service() {
         }
     }
 
-    private fun writeUdpHeader(packet: ByteArray, seq: Int, streamRate: Int, legacyTag: Byte) {
-        if (useExtendedPm04) {
+    private fun writeUdpHeader(
+        packet: ByteArray,
+        seq: Int,
+        streamRate: Int,
+        legacyTag: Byte,
+        useAuthPm05: Boolean = false,
+        authEpoch: Int = 0
+    ) {
+        if (useAuthPm05) {
+            AudioProtocol.writePm05Header(packet, authEpoch, seq, streamRate, actualChannels.count, actualFormat.code)
+        } else if (useExtendedPm04) {
             AudioProtocol.writePm04Header(packet, seq, streamRate, actualChannels.count, actualFormat.code)
         } else {
             AudioProtocol.writeLegacyHeader(packet, seq, legacyTag)

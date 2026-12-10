@@ -15,6 +15,7 @@ import subprocess
 import tarfile
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,30 @@ _SEMVER_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-
 _GITHUB_SLUG_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
 _MANAGED_FILES = ("phonemic", "phonemic_termux.py", "setup_termux.sh", "README.md")
 _EXECUTABLE_FILES = ("phonemic", "phonemic_termux.py", "setup_termux.sh")
+_ALLOWED_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def _validate_download_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https" or host not in _ALLOWED_DOWNLOAD_HOSTS:
+        raise UpdateError(
+            f"Refusing update download from untrusted host/scheme: {host or url!r}"
+        )
+    return url
+
+
+class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_download_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class UpdateError(RuntimeError):
@@ -276,7 +301,14 @@ def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path):
                 raise UpdateError(f"Archive entry escapes target directory: {member.name!r}")
             if member.issym() or member.islnk():
                 raise UpdateError(f"Unexpected link entry blocked in release archive: {member.name!r}")
-        tf.extractall(dest_resolved, members=members)
+        filter_err = getattr(tarfile, "FilterError", tarfile.TarError)
+        try:
+            try:
+                tf.extractall(dest_resolved, members=members, filter="data")
+            except TypeError:
+                tf.extractall(dest_resolved, members=members)
+        except filter_err as exc:
+            raise UpdateError(f"Archive entry blocked by tar extraction filter: {exc}") from exc
 
 
 def _find_extracted_bundle_root(extract_dir: Path) -> Path:
@@ -323,8 +355,10 @@ def apply_tarball_update(
     download_url: str,
     timeout: float = 45.0,
     prefix_dir: Path | None = None,
+    max_bytes: int = _MAX_DOWNLOAD_BYTES,
 ) -> str:
     """Download release tarball and update `phonemic` + `phonemic_tx/` in place."""
+    _validate_download_url(download_url)
     install_dir = Path(install_dir).resolve()
     with tempfile.TemporaryDirectory(prefix="phonemic_update_") as tmp:
         tmp_path = Path(tmp)
@@ -337,8 +371,34 @@ def apply_tarball_update(
             headers={"User-Agent": f"PhoneMic-Termux-CLI/{VERSION}"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp, open(archive_path, "wb") as out:
-                shutil.copyfileobj(resp, out)
+            if urllib.request.urlopen is not _STDLIB_URLOPEN:
+                cm = urllib.request.urlopen(req, timeout=timeout)
+            else:
+                opener = urllib.request.build_opener(_ValidatedRedirectHandler())
+                cm = opener.open(req, timeout=timeout)
+            with cm as resp, open(archive_path, "wb") as out:
+                if hasattr(resp, "geturl") and resp.geturl():
+                    _validate_download_url(resp.geturl())
+                hdrs = getattr(resp, "headers", None)
+                if hdrs is not None:
+                    cl_raw = hdrs.get("Content-Length") if hasattr(hdrs, "get") else None
+                    if cl_raw is not None:
+                        try:
+                            if int(cl_raw) > max_bytes:
+                                raise UpdateError(f"Update archive exceeds maximum allowed size ({max_bytes} bytes).")
+                        except ValueError:
+                            pass
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise UpdateError(f"Update archive exceeds maximum allowed size ({max_bytes} bytes).")
+                    out.write(chunk)
+        except UpdateError:
+            raise
         except urllib.error.HTTPError as exc:
             raise UpdateError(f"Failed to download update archive (HTTP {exc.code}: {exc.reason}).") from exc
         except urllib.error.URLError as exc:

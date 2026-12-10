@@ -116,6 +116,7 @@ fun HomeScreen(
     onVoiceChatLeaveRoom: () -> Unit = {},
     onVoiceChatPttToggleChange: (Boolean) -> Unit = {},
     onVoiceChatPttPressChange: (Boolean) -> Unit = {},
+    onClearStreamKey: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = PhoneMicTheme.colors
@@ -363,6 +364,7 @@ fun HomeScreen(
                             onVoiceChatLeaveRoom = onVoiceChatLeaveRoom,
                             onVoiceChatPttToggleChange = onVoiceChatPttToggleChange,
                             onVoiceChatPttPressChange = onVoiceChatPttPressChange,
+                            onClearStreamKey = onClearStreamKey,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
@@ -414,6 +416,7 @@ fun HomeScreen(
                             onVoiceChatLeaveRoom = onVoiceChatLeaveRoom,
                             onVoiceChatPttToggleChange = onVoiceChatPttToggleChange,
                             onVoiceChatPttPressChange = onVoiceChatPttPressChange,
+                            onClearStreamKey = onClearStreamKey,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .widthIn(max = 820.dp)
@@ -448,6 +451,7 @@ fun HomeScreen(
                     onVoiceChatLeaveRoom = onVoiceChatLeaveRoom,
                     onVoiceChatPttToggleChange = onVoiceChatPttToggleChange,
                     onVoiceChatPttPressChange = onVoiceChatPttPressChange,
+                    onClearStreamKey = onClearStreamKey,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(if (uiState.visualizerEnabled) 2f else 1f)
@@ -499,6 +503,7 @@ private fun HomeControlsCard(
     onVoiceChatLeaveRoom: () -> Unit,
     onVoiceChatPttToggleChange: (Boolean) -> Unit,
     onVoiceChatPttPressChange: (Boolean) -> Unit,
+    onClearStreamKey: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = PhoneMicTheme.colors
@@ -582,7 +587,8 @@ private fun HomeControlsCard(
                             compactHorizontal = true,
                             onIpChange = onIpChange,
                             onPortChange = onPortChange,
-                            onScanClick = onScanClick
+                            onScanClick = onScanClick,
+                            onClearStreamKey = onClearStreamKey
                         )
                     }
 
@@ -688,7 +694,8 @@ private fun HomeControlsCard(
                         compactHorizontal = compactHorizontal,
                         onIpChange = onIpChange,
                         onPortChange = onPortChange,
-                        onScanClick = onScanClick
+                        onScanClick = onScanClick,
+                        onClearStreamKey = onClearStreamKey
                     )
 
                     // 2C & 2D. Transport Protocol + Push-to-Talk
@@ -857,7 +864,8 @@ private fun IpPortScanSection(
     compactHorizontal: Boolean,
     onIpChange: (String) -> Unit,
     onPortChange: (String) -> Unit,
-    onScanClick: () -> Unit
+    onScanClick: () -> Unit,
+    onClearStreamKey: () -> Unit = {}
 ) {
     val colors = PhoneMicTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -973,6 +981,37 @@ private fun IpPortScanSection(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+
+        if (uiState.streamKeyHex.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("stream_key_active_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "PM05 Auth: ****${uiState.streamKeyHex.takeLast(4)}",
+                    color = colors.statusConnected,
+                    fontSize = 11.sp,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                androidx.compose.material3.TextButton(
+                    onClick = onClearStreamKey,
+                    enabled = controlsEditable,
+                    modifier = Modifier.testTag("clear_stream_key_button")
+                ) {
+                    Text(
+                        text = "Clear Key",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
         }
     }
 }

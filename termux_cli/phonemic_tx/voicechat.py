@@ -19,30 +19,49 @@ from .audio_backends import CaptureStream, WakeLockGuard, inspect_environment, o
 from .discovery import get_local_interfaces
 from .protocol import FrameProcessor, db_to_gain
 from .vc_protocol import (
+    AUDIO_FLAG_AUTH_MAC,
     CTRL_DISCOVER,
     CTRL_JOIN,
     CTRL_JOIN_ACK,
     CTRL_LEAVE,
     CTRL_PEER_SYNC,
     CTRL_ROOM_INFO,
+    NONCE_GRACE_S,
+    NONCE_TTL_S,
     PeerInfo,
     PeerJitterBuffer,
     RoomJoinError,
     VC_CHANNELS,
     VC_FRAME_BYTES,
+    VC_KDF_ITERATIONS,
+    VC_PROTO_VERSION,
     VC_SAMPLE_RATE,
     VoiceChatSnapshot,
+    _safe_int,
+    canonical_pmvl_client,
+    canonical_pmvl_host,
+    canonical_pmvp_client,
+    canonical_pmvp_host,
     decode_ctrl_packet,
     derive_room_token,
+    derive_vc_master_key,
+    derive_vc_session_key,
     discover_rooms,
     encode_ctrl_packet,
+    make_password_proof,
+    make_password_proof_v2,
     mix_pcm16_frames,
     normalize_platform_id,
     open_playback_stream,
     pack_vc_audio,
+    sign_ctrl_payload,
+    sign_vc_audio,
+    strip_vc_audio_mac,
     unpack_vc_audio,
+    verify_ctrl_mac,
     verify_password_proof,
-    make_password_proof,
+    verify_password_proof_v2,
+    verify_vc_audio_mac,
 )
 
 
@@ -93,6 +112,8 @@ class _PeerRecord:
     rx_packets: int = 0
     tx_packets: int = 0
     platform: str = "unknown"
+    proto_version: int = 1
+    last_ctrl_seq: int = 0
 
 
 class VoiceChatSession:
@@ -136,12 +157,27 @@ class VoiceChatSession:
         self._self_peer_id = secrets.randbits(31) or 1
         self._room_id = secrets.token_hex(4) if self.cfg.role == "host" else ""
         self._room_token = (
-            derive_room_token(self._room_id, self.cfg.room_name, self.cfg.password)
+            secrets.token_bytes(8)
             if self.cfg.role == "host"
             else b""
         )
+        self._kdf_salt = secrets.token_hex(8) if self.cfg.role == "host" else ""
+        self._master_key = (
+            derive_vc_master_key(self.cfg.room_name, self.cfg.password, self._kdf_salt, VC_KDF_ITERATIONS)
+            if self.cfg.role == "host"
+            else b""
+        )
+        self._session_key = (
+            derive_vc_session_key(self._master_key, self._room_token)
+            if (self.cfg.role == "host" and self._master_key and self._room_token)
+            else b""
+        )
+        self._client_proto_version = VC_PROTO_VERSION if self.cfg.role == "host" else 1
+        self._tx_ctrl_seq = 0
+        self._rx_host_ctrl_seq = 0
         self._host_nonce = secrets.token_hex(8)
-        self._client_nonces: dict[str, str] = {}
+        self._client_nonces: dict[str, tuple[str, float]] = {}
+        self._client_nonce_meta: dict[str, tuple[str, bool, float, int, int]] = {}
         self._host_addr: tuple[str, int] | None = None
         self._sock: socket.socket | None = None
         self._capture = None
@@ -253,23 +289,50 @@ class VoiceChatSession:
                     f"Check Wi-Fi/hotspot or pass --host <HOST_IP>."
                 )
 
-        proof = make_password_proof(room_target.room_name, self.cfg.password, room_target.nonce)
-        join_pkt = encode_ctrl_packet(
-            CTRL_JOIN,
-            {
-                "peer_id": self._self_peer_id,
-                "room_name": self.cfg.room_name,
-                "nickname": self.cfg.nickname,
-                "device_model": self.cfg.device_model,
-                "platform": self._platform_id,
-                "mode": self.cfg.mode,
-                "proof": proof,
-            },
-        )
+        def _build_join_packet(nonce_val: str, salt_val: str, iters_val: int, proto_ver: int) -> tuple[bytes, bytes]:
+            if proto_ver >= 2 and salt_val:
+                mk = derive_vc_master_key(room_target.room_name, self.cfg.password, salt_val, iters_val)
+                p2 = make_password_proof_v2(mk, room_target.room_name, nonce_val)
+                pkt = encode_ctrl_packet(
+                    CTRL_JOIN,
+                    {
+                        "v": VC_PROTO_VERSION,
+                        "peer_id": self._self_peer_id,
+                        "room_name": self.cfg.room_name,
+                        "nonce": nonce_val,
+                        "nickname": self.cfg.nickname,
+                        "device_model": self.cfg.device_model,
+                        "platform": self._platform_id,
+                        "mode": self.cfg.mode,
+                        "proof_v2": p2,
+                    },
+                )
+                return pkt, mk
+            p1 = make_password_proof(room_target.room_name, self.cfg.password, nonce_val)
+            pkt = encode_ctrl_packet(
+                CTRL_JOIN,
+                {
+                    "peer_id": self._self_peer_id,
+                    "room_name": self.cfg.room_name,
+                    "nickname": self.cfg.nickname,
+                    "device_model": self.cfg.device_model,
+                    "platform": self._platform_id,
+                    "mode": self.cfg.mode,
+                    "proof": p1,
+                },
+            )
+            return pkt, b""
+
+        use_v2 = room_target.proto_version >= 2 and bool(room_target.kdf_salt)
+        cur_salt = room_target.kdf_salt
+        cur_iter = room_target.kdf_iter
+        join_pkt, master_key = _build_join_packet(room_target.nonce, cur_salt, cur_iter, 2 if use_v2 else 1)
+
         host_addr = (room_target.host_ip, int(room_target.port))
         deadline = time.monotonic() + 2.6
         ack = None
         last_send = 0.0
+        retried_challenge = False
         while time.monotonic() < deadline:
             now = time.monotonic()
             if now - last_send >= 0.7:
@@ -281,7 +344,21 @@ class VoiceChatSession:
                 continue
             parsed = decode_ctrl_packet(data)
             if parsed and parsed[0] == CTRL_JOIN_ACK:
-                ack = parsed[1]
+                cand = parsed[1]
+                if (
+                    not cand.get("ok", False)
+                    and bool(cand.get("retry_auth", False))
+                    and not retried_challenge
+                    and str(cand.get("nonce") or "")
+                ):
+                    retried_challenge = True
+                    cur_salt = str(cand.get("kdf_salt") or cur_salt)
+                    cur_iter = max(1000, min(100000, _safe_int(cand.get("kdf_iter", cur_iter), cur_iter)))
+                    join_pkt, master_key = _build_join_packet(str(cand["nonce"]), cur_salt, cur_iter, 2 if cur_salt else 1)
+                    self._sock.sendto(join_pkt, host_addr)
+                    last_send = time.monotonic()
+                    continue
+                ack = cand
                 break
 
         if ack is None:
@@ -297,11 +374,22 @@ class VoiceChatSession:
         if len(self._room_token) != 8:
             raise RoomJoinError("Incomplete room session token received from host.")
 
+        assigned_pid = _safe_int(ack.get("peer_id"), 0)
+        if assigned_pid > 1:
+            self._self_peer_id = assigned_pid
+
+        ack_proto = max(1, _safe_int(ack.get("v", 1), 1))
+        self._kdf_salt = cur_salt
+        self._master_key = master_key
+        self._session_key = derive_vc_session_key(master_key, self._room_token) if (ack_proto >= 2 and master_key) else b""
+        self._client_proto_version = VC_PROTO_VERSION if self._session_key else 1
+        self._tx_ctrl_seq = 0
+        self._rx_host_ctrl_seq = 0
         self._room_id = str(ack.get("room_id") or room_target.room_id)
         self._host_addr = host_addr
         self._remote_has_password = bool(ack.get("has_password", room_target.has_password))
         peers_raw = ack.get("peers") or []
-        self._apply_remote_peers(peers_raw, int(ack.get("active_speaker_id") or 0), str(ack.get("active_speaker_name") or ""))
+        self._apply_remote_peers(peers_raw, _safe_int(ack.get("active_speaker_id"), 0), str(ack.get("active_speaker_name") or ""))
 
     def start(self):
         """Open socket, join/create room, start audio capture, playback, and network threads."""
@@ -382,19 +470,47 @@ class VoiceChatSession:
         if sock is not None:
             try:
                 if self.cfg.role == "host":
-                    pkt = encode_ctrl_packet(CTRL_LEAVE, {"reason": "Host closed the room."})
+                    close_reason = "Host closed the room."
                     with self._lock:
-                        addrs = [p.addr for p in self._peers.values() if p.addr is not None]
-                    for addr in addrs:
+                        targets = [(p.addr, p.proto_version) for p in self._peers.values() if p.addr is not None]
+                        room_id = self._room_id
+                        skey = self._session_key
+                        self._tx_ctrl_seq += 1
+                        cseq = self._tx_ctrl_seq
+                    base_payload = {"reason": close_reason, "room_id": room_id}
+                    pkt_v1 = encode_ctrl_packet(CTRL_LEAVE, base_payload)
+                    pkt_v2 = (
+                        sign_ctrl_payload(
+                            CTRL_LEAVE,
+                            {**base_payload, "peer_id": 0, "kicked": False, "cseq": cseq},
+                            skey,
+                            canonical_pmvl_host(room_id, cseq, 0, False, close_reason),
+                        )
+                        if skey
+                        else pkt_v1
+                    )
+                    for addr, pv in targets:
                         try:
-                            sock.sendto(pkt, addr)
+                            sock.sendto(pkt_v2 if (pv >= 2 and skey) else pkt_v1, addr)
                         except OSError:
                             pass
                 elif self._host_addr is not None and self._room_token:
-                    pkt = encode_ctrl_packet(
-                        CTRL_LEAVE,
-                        {"peer_id": self._self_peer_id, "room_token": self._room_token.hex()},
-                    )
+                    tok_hex = self._room_token.hex()
+                    if self._client_proto_version >= 2 and self._session_key:
+                        with self._lock:
+                            self._tx_ctrl_seq += 1
+                            cseq = self._tx_ctrl_seq
+                        pkt = sign_ctrl_payload(
+                            CTRL_LEAVE,
+                            {"peer_id": self._self_peer_id, "room_token": tok_hex, "cseq": cseq},
+                            self._session_key,
+                            canonical_pmvl_client(tok_hex, self._self_peer_id, cseq),
+                        )
+                    else:
+                        pkt = encode_ctrl_packet(
+                            CTRL_LEAVE,
+                            {"peer_id": self._self_peer_id, "room_token": tok_hex},
+                        )
                     try:
                         sock.sendto(pkt, self._host_addr)
                     except OSError:
@@ -638,31 +754,51 @@ class VoiceChatSession:
                 tok, sender_id, _seq, _rate, _ch, flags, pcm = audio
                 if not tok or tok != self._room_token or sender_id == self._self_peer_id or not pcm:
                     continue
-                _, db = mix_pcm16_frames([pcm], 1.0)
                 if self.cfg.role == "host":
                     with self._lock:
                         peer = self._peers.get(sender_id)
-                        if peer is None:
+                        if peer is None or peer.ip != addr[0]:
+                            continue
+                        if peer.proto_version >= 2 and not verify_vc_audio_mac(data, self._session_key):
+                            continue
+                    _, db = mix_pcm16_frames([pcm], 1.0)
+                    with self._lock:
+                        peer = self._peers.get(sender_id)
+                        if peer is None or peer.ip != addr[0]:
                             continue
                         peer.last_seen = now
+                        peer.addr = addr
                         peer.last_audio_at = now
                         peer.level_db = db
                         peer.rx_packets += 1
                         if flags & 0x01:
                             peer.talking = True
-                        targets = [p.addr for pid, p in self._peers.items() if pid != sender_id and p.addr is not None]
+                        targets = [(p.addr, p.proto_version) for pid, p in self._peers.items() if pid != sender_id and p.addr is not None]
+                        skey = self._session_key
                         self._packets_rx += 1
                         jb = self._rx_queues.get(sender_id)
                         if jb is None:
                             jb = PeerJitterBuffer()
                             self._rx_queues[sender_id] = jb
                         jb.push(pcm, now=now)
-                    for dst in targets:
-                        try:
-                            sock.sendto(data, dst)
-                        except OSError:
-                            pass
+                    if targets:
+                        has_v2 = any(pv >= 2 for _d, pv in targets) and bool(skey)
+                        has_v1 = any(pv < 2 for _d, pv in targets)
+                        pkt_v2 = (data if (flags & AUDIO_FLAG_AUTH_MAC) else sign_vc_audio(data, skey)) if has_v2 else b""
+                        pkt_v1 = (strip_vc_audio_mac(data) if (flags & AUDIO_FLAG_AUTH_MAC) else data) if has_v1 else b""
+                        for dst, pv in targets:
+                            out_pkt = pkt_v2 if (pv >= 2 and pkt_v2) else pkt_v1
+                            if not out_pkt:
+                                continue
+                            try:
+                                sock.sendto(out_pkt, dst)
+                            except OSError:
+                                pass
                 else:
+                    if self._client_proto_version >= 2 and self._session_key:
+                        if not verify_vc_audio_mac(data, self._session_key):
+                            continue
+                    _, db = mix_pcm16_frames([pcm], 1.0)
                     with self._lock:
                         self._packets_rx += 1
                         rec = self._peers.get(sender_id)
@@ -687,7 +823,7 @@ class VoiceChatSession:
             if self.cfg.role == "host":
                 self._handle_host_ctrl(magic, payload, addr, now)
             else:
-                self._handle_client_ctrl(magic, payload)
+                self._handle_client_ctrl(magic, payload, addr)
 
     def _handle_host_ctrl(self, magic: bytes, payload: dict, addr: tuple[str, int], now: float):
         sock = self._sock
@@ -696,17 +832,28 @@ class VoiceChatSession:
         if magic == CTRL_DISCOVER:
             nonce = secrets.token_hex(8)
             with self._lock:
-                self._client_nonces[addr[0]] = nonce
+                expired = [ip for ip, (_n, exp) in self._client_nonces.items() if exp < now]
+                for ip in expired:
+                    self._client_nonces.pop(ip, None)
+                    self._client_nonce_meta.pop(ip, None)
+                if len(self._client_nonces) >= 256 and addr[0] not in self._client_nonces:
+                    oldest_ip = min(self._client_nonces, key=lambda ip: self._client_nonces[ip][1])
+                    self._client_nonces.pop(oldest_ip, None)
+                    self._client_nonce_meta.pop(oldest_ip, None)
+                self._client_nonces[addr[0]] = (nonce, now + NONCE_TTL_S)
+                self._client_nonce_meta[addr[0]] = (nonce, False, 0.0, 0, 0)
                 count = len(self._peers)
                 mode_hint = self.cfg.mode
             reply = encode_ctrl_packet(
                 CTRL_ROOM_INFO,
                 {
-                    "v": 1,
+                    "v": VC_PROTO_VERSION,
                     "room_id": self._room_id,
                     "room_name": self.cfg.room_name,
                     "has_password": bool(self.cfg.password),
                     "is_visible": True,
+                    "kdf_salt": self._kdf_salt,
+                    "kdf_iter": VC_KDF_ITERATIONS,
                     "nonce": nonce,
                     "host_name": self.cfg.nickname,
                     "host_device": self.cfg.device_model,
@@ -734,25 +881,136 @@ class VoiceChatSession:
                     pass
                 return
 
-            with self._lock:
-                nonce = self._client_nonces.get(addr[0], self._host_nonce)
-            proof = str(payload.get("proof") or "")
-            if not verify_password_proof(self.cfg.room_name, self.cfg.password, nonce, proof):
-                ack = encode_ctrl_packet(
-                    CTRL_JOIN_ACK,
-                    {"ok": False, "error": "Incorrect room password." if self.cfg.password else "Room verification failed."},
-                )
-                try:
-                    sock.sendto(ack, addr)
-                except OSError:
-                    pass
-                return
+            proof_v2 = str(payload.get("proof_v2") or "")
+            raw_pid = _safe_int(payload.get("peer_id"), 0)
+            peer_proto = 1
+            if proof_v2:
+                req_nonce = str(payload.get("nonce") or "")
+                with self._lock:
+                    nonce_entry = self._client_nonces.get(addr[0])
+                    meta = self._client_nonce_meta.get(addr[0])
+                    nonce_valid = (
+                        nonce_entry is not None
+                        and nonce_entry[1] >= now
+                        and req_nonce != ""
+                        and nonce_entry[0] == req_nonce
+                    )
+                    in_grace = (
+                        nonce_valid
+                        and meta is not None
+                        and meta[0] == req_nonce
+                        and meta[1] is True
+                        and now <= meta[2]
+                        and addr[1] == meta[3]
+                        and raw_pid == meta[4]
+                    )
+                    already_used = (
+                        nonce_valid
+                        and meta is not None
+                        and meta[0] == req_nonce
+                        and meta[1] is True
+                        and not in_grace
+                    )
+                    if not nonce_valid or already_used:
+                        fresh_nonce = secrets.token_hex(8)
+                        self._client_nonces[addr[0]] = (fresh_nonce, now + NONCE_TTL_S)
+                        self._client_nonce_meta[addr[0]] = (fresh_nonce, False, 0.0, 0, 0)
+                    else:
+                        fresh_nonce = ""
 
-            pid = int(payload.get("peer_id") or 0) or (secrets.randbits(31) or 2)
+                if fresh_nonce:
+                    ack = encode_ctrl_packet(
+                        CTRL_JOIN_ACK,
+                        {
+                            "ok": False,
+                            "retry_auth": True,
+                            "v": VC_PROTO_VERSION,
+                            "nonce": fresh_nonce,
+                            "kdf_salt": self._kdf_salt,
+                            "kdf_iter": VC_KDF_ITERATIONS,
+                            "error": "Challenge expired; retrying...",
+                        },
+                    )
+                    try:
+                        sock.sendto(ack, addr)
+                    except OSError:
+                        pass
+                    return
+
+                if not verify_password_proof_v2(self._master_key, self.cfg.room_name, req_nonce, proof_v2):
+                    with self._lock:
+                        self._client_nonces.pop(addr[0], None)
+                        self._client_nonce_meta.pop(addr[0], None)
+                    ack = encode_ctrl_packet(
+                        CTRL_JOIN_ACK,
+                        {
+                            "ok": False,
+                            "retry_auth": False,
+                            "error": "Incorrect room password." if self.cfg.password else "Room verification failed.",
+                        },
+                    )
+                    try:
+                        sock.sendto(ack, addr)
+                    except OSError:
+                        pass
+                    return
+
+                with self._lock:
+                    self._client_nonce_meta[addr[0]] = (req_nonce, True, now + NONCE_GRACE_S, addr[1], raw_pid)
+                peer_proto = VC_PROTO_VERSION
+            else:
+                with self._lock:
+                    nonce_entry = self._client_nonces.get(addr[0])
+                    meta = self._client_nonce_meta.get(addr[0])
+                    if nonce_entry is not None and nonce_entry[1] >= now:
+                        if meta is not None and meta[0] == nonce_entry[0] and meta[1] is True:
+                            fresh_nonce = secrets.token_hex(8)
+                            self._client_nonces[addr[0]] = (fresh_nonce, now + NONCE_TTL_S)
+                            self._client_nonce_meta[addr[0]] = (fresh_nonce, False, 0.0, 0, 0)
+                            ack = encode_ctrl_packet(
+                                CTRL_JOIN_ACK,
+                                {
+                                    "ok": False,
+                                    "retry_auth": True,
+                                    "nonce": fresh_nonce,
+                                    "error": "Challenge expired; please retry.",
+                                },
+                            )
+                            try:
+                                sock.sendto(ack, addr)
+                            except OSError:
+                                pass
+                            return
+                        nonce = nonce_entry[0]
+                    else:
+                        nonce = self._host_nonce
+                proof = str(payload.get("proof") or "")
+                if not verify_password_proof(self.cfg.room_name, self.cfg.password, nonce, proof):
+                    ack = encode_ctrl_packet(
+                        CTRL_JOIN_ACK,
+                        {"ok": False, "error": "Incorrect room password." if self.cfg.password else "Room verification failed."},
+                    )
+                    try:
+                        sock.sendto(ack, addr)
+                    except OSError:
+                        pass
+                    return
+
+            pid = raw_pid
+            if pid <= 1:
+                pid = secrets.randbits(31) or 2
+                if pid <= 1:
+                    pid = 2
             nick = str(payload.get("nickname") or addr[0]).strip()[:28]
             dev = str(payload.get("device_model") or "").strip()[:28]
             plat = normalize_platform_id(str(payload.get("platform") or ""), dev)
             with self._lock:
+                existing = self._peers.get(pid)
+                if existing is not None and existing.ip != addr[0]:
+                    while pid <= 1 or pid in self._peers:
+                        pid = secrets.randbits(31) or 2
+                        if pid <= 1:
+                            pid = 2
                 self._peers[pid] = _PeerRecord(
                     peer_id=pid,
                     nickname=nick,
@@ -765,6 +1023,8 @@ class VoiceChatSession:
                     muted=False,
                     last_seen=now,
                     platform=plat,
+                    proto_version=peer_proto,
+                    last_ctrl_seq=0,
                 )
                 self._add_event_locked(f"{nick} joined ({addr[0]})")
                 roster, active_id, active_name = self._compute_host_roster_locked(now)
@@ -773,10 +1033,12 @@ class VoiceChatSession:
                 CTRL_JOIN_ACK,
                 {
                     "ok": True,
+                    "v": peer_proto,
                     "room_id": self._room_id,
                     "room_name": self.cfg.room_name,
                     "has_password": bool(self.cfg.password),
                     "room_token": self._room_token.hex(),
+                    "peer_id": pid,
                     "sample_rate": VC_SAMPLE_RATE,
                     "peers": roster,
                     "active_speaker_id": active_id,
@@ -791,51 +1053,54 @@ class VoiceChatSession:
             return
 
         if magic == CTRL_PEER_SYNC:
-            if str(payload.get("room_token") or "") != self._room_token.hex():
+            tok_hex = str(payload.get("room_token") or "")
+            if tok_hex != self._room_token.hex():
                 return
-            pid = int(payload.get("peer_id") or 0)
-            if pid <= 0:
+            pid = _safe_int(payload.get("peer_id"), 0)
+            if pid <= 1:
                 return
             with self._lock:
                 rec = self._peers.get(pid)
-                if rec is None:
-                    nick = str(payload.get("nickname") or addr[0]).strip()[:28]
-                    dev = str(payload.get("device_model") or "").strip()[:28]
-                    plat = normalize_platform_id(str(payload.get("platform") or ""), dev)
-                    muted = bool(payload.get("muted", False))
-                    self._peers[pid] = _PeerRecord(
-                        peer_id=pid,
-                        nickname=nick,
-                        device_model=dev,
-                        ip=addr[0],
-                        addr=addr,
-                        mode="voicechat",
-                        is_host=False,
-                        talking=not muted,
-                        muted=muted,
-                        last_seen=now,
-                        platform=plat,
-                    )
-                    self._add_event_locked(f"{nick} re-synced ({addr[0]})")
-                    self._sync_dirty = True
-                else:
-                    rec.addr = addr
-                    rec.ip = addr[0]
-                    rec.last_seen = now
-                    rec.muted = bool(payload.get("muted", rec.muted))
-                    rec.talking = not rec.muted
-                    rec.mode = "voicechat"
-                    if payload.get("nickname"):
-                        rec.nickname = str(payload["nickname"])[:28]
-                    if payload.get("platform"):
-                        rec.platform = normalize_platform_id(str(payload.get("platform") or ""), rec.device_model)
+                if rec is None or rec.ip != addr[0]:
+                    return
+                if rec.proto_version >= 2 and self._session_key:
+                    cseq = _safe_int(payload.get("cseq"), 0)
+                    if cseq <= rec.last_ctrl_seq:
+                        return
+                    p_muted = bool(payload.get("muted", rec.muted))
+                    p_nick = str(payload.get("nickname") or "")
+                    if not verify_ctrl_mac(payload, self._session_key, canonical_pmvp_client(tok_hex, pid, cseq, p_muted, p_nick)):
+                        return
+                    rec.last_ctrl_seq = cseq
+                rec.addr = addr
+                rec.last_seen = now
+                rec.muted = bool(payload.get("muted", rec.muted))
+                rec.talking = not rec.muted
+                rec.mode = "voicechat"
+                if payload.get("nickname"):
+                    rec.nickname = str(payload["nickname"])[:28]
+                if payload.get("platform"):
+                    rec.platform = normalize_platform_id(str(payload.get("platform") or ""), rec.device_model)
             return
 
         if magic == CTRL_LEAVE:
-            if str(payload.get("room_token") or "") != self._room_token.hex():
+            tok_hex = str(payload.get("room_token") or "")
+            if tok_hex != self._room_token.hex():
                 return
-            pid = int(payload.get("peer_id") or 0)
+            pid = _safe_int(payload.get("peer_id"), 0)
+            if pid <= 1:
+                return
             with self._lock:
+                rec = self._peers.get(pid)
+                if rec is None or rec.ip != addr[0]:
+                    return
+                if rec.proto_version >= 2 and self._session_key:
+                    cseq = _safe_int(payload.get("cseq"), 0)
+                    if cseq <= rec.last_ctrl_seq:
+                        return
+                    if not verify_ctrl_mac(payload, self._session_key, canonical_pmvl_client(tok_hex, pid, cseq)):
+                        return
+                    rec.last_ctrl_seq = cseq
                 removed = self._peers.pop(pid, None)
                 self._rx_queues.pop(pid, None)
                 if removed is not None:
@@ -843,17 +1108,43 @@ class VoiceChatSession:
                     self._sync_dirty = True
             self._sync_wake.set()
 
-    def _handle_client_ctrl(self, magic: bytes, payload: dict):
+    def _handle_client_ctrl(self, magic: bytes, payload: dict, addr: tuple[str, int] | None = None):
         if magic == CTRL_PEER_SYNC:
             if str(payload.get("room_id") or "") != self._room_id:
                 return
+            peers_raw = payload.get("peers")
+            peers_list = peers_raw if isinstance(peers_raw, list) else []
+            act_id = _safe_int(payload.get("active_speaker_id"), 0)
+            if self._client_proto_version >= 2 and self._session_key:
+                cseq = _safe_int(payload.get("cseq"), 0)
+                if cseq <= self._rx_host_ctrl_seq:
+                    return
+                is_vis = bool(payload.get("is_visible", True))
+                if not verify_ctrl_mac(payload, self._session_key, canonical_pmvp_host(self._room_id, cseq, is_vis, peers_list, act_id)):
+                    return
+                self._rx_host_ctrl_seq = cseq
             self._apply_remote_peers(
-                payload.get("peers") or [],
-                int(payload.get("active_speaker_id") or 0),
+                peers_list,
+                act_id,
                 str(payload.get("active_speaker_name") or ""),
             )
         elif magic == CTRL_LEAVE:
+            if self._host_addr is not None and addr is not None and addr != self._host_addr:
+                return
+            if "room_id" in payload and str(payload.get("room_id") or "") != self._room_id:
+                return
+            if "room_token" in payload and (not self._room_token or str(payload.get("room_token") or "") != self._room_token.hex()):
+                return
             reason = str(payload.get("reason") or "Host closed the room.")
+            if self._client_proto_version >= 2 and self._session_key:
+                cseq = _safe_int(payload.get("cseq"), 0)
+                l_pid = _safe_int(payload.get("peer_id"), 0)
+                l_kicked = bool(payload.get("kicked", False))
+                if cseq <= self._rx_host_ctrl_seq:
+                    return
+                if not verify_ctrl_mac(payload, self._session_key, canonical_pmvl_host(self._room_id, cseq, l_pid, l_kicked, reason)):
+                    return
+                self._rx_host_ctrl_seq = cseq
             with self._lock:
                 self._state = "closed"
                 self._status_msg = reason
@@ -892,19 +1183,34 @@ class VoiceChatSession:
                         me.tx_packets = self._packets_tx
                         me.last_seen = now
                     roster, active_id, active_name = self._compute_host_roster_locked(now)
-                    addrs = [p.addr for p in self._peers.values() if p.addr is not None]
+                    targets = [(p.addr, p.proto_version) for p in self._peers.values() if p.addr is not None]
                     self._sync_dirty = False
-                pkt = encode_ctrl_packet(
-                    CTRL_PEER_SYNC,
-                    {
+                    sync_payload = {
                         "room_id": self._room_id,
                         "room_name": self.cfg.room_name,
+                        "is_visible": True,
                         "peers": roster,
                         "active_speaker_id": active_id,
                         "active_speaker_name": active_name,
-                    },
-                )
-                for dst in addrs:
+                    }
+                    has_v1 = any(pv < 2 for _d, pv in targets)
+                    has_v2 = any(pv >= 2 for _d, pv in targets) and bool(self._session_key)
+                    pkt_v1 = encode_ctrl_packet(CTRL_PEER_SYNC, sync_payload) if has_v1 else b""
+                    if has_v2:
+                        self._tx_ctrl_seq += 1
+                        cseq = self._tx_ctrl_seq
+                        pkt_v2 = sign_ctrl_payload(
+                            CTRL_PEER_SYNC,
+                            {**sync_payload, "cseq": cseq},
+                            self._session_key,
+                            canonical_pmvp_host(self._room_id, cseq, True, roster, active_id),
+                        )
+                    else:
+                        pkt_v2 = b""
+                for dst, pv in targets:
+                    pkt = pkt_v2 if (pv >= 2 and pkt_v2) else pkt_v1
+                    if not pkt:
+                        continue
                     try:
                         sock.sendto(pkt, dst)
                     except OSError:
@@ -912,19 +1218,28 @@ class VoiceChatSession:
             else:
                 if self._host_addr is not None and self._room_token:
                     with self._lock:
-                        pkt = encode_ctrl_packet(
-                            CTRL_PEER_SYNC,
-                            {
-                                "room_token": self._room_token.hex(),
-                                "peer_id": self._self_peer_id,
-                                "nickname": self.cfg.nickname,
-                                "device_model": self.cfg.device_model,
-                                "platform": self._platform_id,
-                                "mode": self.cfg.mode,
-                                "talking": self._talking,
-                                "muted": self._muted,
-                            },
-                        )
+                        tok_hex = self._room_token.hex()
+                        base_payload = {
+                            "room_token": tok_hex,
+                            "peer_id": self._self_peer_id,
+                            "nickname": self.cfg.nickname,
+                            "device_model": self.cfg.device_model,
+                            "platform": self._platform_id,
+                            "mode": self.cfg.mode,
+                            "talking": self._talking,
+                            "muted": self._muted,
+                        }
+                        if self._client_proto_version >= 2 and self._session_key:
+                            self._tx_ctrl_seq += 1
+                            cseq = self._tx_ctrl_seq
+                            pkt = sign_ctrl_payload(
+                                CTRL_PEER_SYNC,
+                                {**base_payload, "cseq": cseq},
+                                self._session_key,
+                                canonical_pmvp_client(tok_hex, self._self_peer_id, cseq, self._muted, self.cfg.nickname),
+                            )
+                        else:
+                            pkt = encode_ctrl_packet(CTRL_PEER_SYNC, base_payload)
                     try:
                         sock.sendto(pkt, self._host_addr)
                     except OSError:
@@ -1073,7 +1388,7 @@ class VoiceChatSession:
                     self._mic_db = rms_db
                 continue
 
-            pkt = pack_vc_audio(
+            pkt_base = pack_vc_audio(
                 self._room_token,
                 self._self_peer_id,
                 self._tx_seq,
@@ -1086,20 +1401,29 @@ class VoiceChatSession:
 
             if self.cfg.role == "host":
                 with self._lock:
-                    targets = [p.addr for p in self._peers.values() if p.addr is not None]
+                    targets = [(p.addr, p.proto_version) for p in self._peers.values() if p.addr is not None]
+                    skey = self._session_key
                     me = self._peers.get(self._self_peer_id)
                     if me is not None:
                         me.last_audio_at = now
                         me.level_db = rms_db
                         me.tx_packets = self._packets_tx + 1
-                for dst in targets:
+                has_v2 = any(pv >= 2 for _d, pv in targets) and bool(skey)
+                pkt_v2 = sign_vc_audio(pkt_base, skey) if has_v2 else b""
+                for dst, pv in targets:
+                    out_pkt = pkt_v2 if (pv >= 2 and pkt_v2) else pkt_base
                     try:
-                        sock.sendto(pkt, dst)
+                        sock.sendto(out_pkt, dst)
                     except OSError:
                         pass
             elif self._host_addr is not None:
+                out_pkt = (
+                    sign_vc_audio(pkt_base, self._session_key)
+                    if (self._client_proto_version >= 2 and self._session_key)
+                    else pkt_base
+                )
                 try:
-                    sock.sendto(pkt, self._host_addr)
+                    sock.sendto(out_pkt, self._host_addr)
                 except OSError:
                     pass
 

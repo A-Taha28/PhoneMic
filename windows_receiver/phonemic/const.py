@@ -22,6 +22,7 @@ PACKET_MAGIC_48K = b"PM01"
 PACKET_MAGIC_24K = b"PM02"        # 24 kHz Balanced (240 samples = 480 bytes)
 PACKET_MAGIC_16K = b"PM03"        # 16 kHz Low-Bandwidth (160 samples = 320 bytes)
 PACKET_MAGIC_EXT = b"PM04"        # Extended self-describing 16-byte header (rate, channels, format)
+PACKET_MAGIC_AUTH = b"PM05"       # Authenticated 20-byte header + PCM + 16-byte HMAC-SHA256 tag
 FMT_PCM_16 = 0
 FMT_PCM_8 = 1
 FMT_PCM_24 = 2
@@ -36,6 +37,9 @@ DISCOVERY_PROBE = b"PM_DISCOVER"
 DISCOVERY_REPLY = b"PMA1"         # reply / beacon: b"PMA1 <version> <ip>"
 CMD_PAUSE = b"PMP1"
 CMD_RESUME = b"PMR1"
+CMD_PAUSE_AUTH = b"PMP2"
+CMD_RESUME_AUTH = b"PMR2"
+STREAM_AUTH_MAC_BYTES = 16
 SIO_UDP_CONNRESET = 0x9800000C    # stop Windows turning ICMP port-unreachable into recv errors
 
 # --- Audio ---------------------------------------------------------------------

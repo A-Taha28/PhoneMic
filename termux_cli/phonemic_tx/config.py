@@ -7,7 +7,7 @@ import json
 import os
 
 from . import DEFAULT_PORT
-from .protocol import normalize_format_name, resolve_sample_rate
+from .protocol import normalize_format_name, normalize_stream_key_hex, resolve_sample_rate
 
 DEFAULT_CONFIG = {
     "first_run_done": False,
@@ -27,6 +27,7 @@ DEFAULT_CONFIG = {
     "meter_style": "spectrum",
     "color": True,
     "nickname": "",
+    "stream_key": "",
 }
 
 KEY_ALIASES = {
@@ -49,6 +50,8 @@ KEY_ALIASES = {
     "nick": "nickname",
     "name": "nickname",
     "display-name": "nickname",
+    "key": "stream_key",
+    "stream-key": "stream_key",
 }
 
 
@@ -146,6 +149,7 @@ class ConfigStore:
         self.data["meter_style"] = ms if ms in ("spectrum", "wave", "bar") else "spectrum"
         self.data["color"] = bool(self.data.get("color", True))
         self.data["nickname"] = str(self.data.get("nickname") or "").strip()[:28]
+        self.data["stream_key"] = normalize_stream_key_hex(self.data.get("stream_key", ""))
 
     def resolve_key(self, key: str) -> str:
         norm = (key or "").strip().lower()
@@ -204,6 +208,14 @@ class ConfigStore:
                 raise ValueError("Meter style must be one of: spectrum, wave, bar")
         elif k == "nickname":
             val = str(raw_value or "").strip()[:28]
+        elif k == "stream_key":
+            raw_txt = str(raw_value or "").strip()
+            if not raw_txt:
+                val = ""
+            else:
+                val = normalize_stream_key_hex(raw_txt)
+                if not val:
+                    raise ValueError("Stream key must be empty or a 32-character hexadecimal string")
         else:
             val = _parse_bool(raw_value)
 

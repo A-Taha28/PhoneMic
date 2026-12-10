@@ -1,10 +1,14 @@
 package com.example.ui.voicechat
 
+import java.security.MessageDigest
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.log10
 import kotlin.math.sqrt
 
 /**
- * Binary wire codec for Voice Chat audio (`PMVA` 24-byte header + s16le mono PCM).
+ * Binary wire codec for Voice Chat audio (`PMVA` 24-byte header + s16le mono PCM,
+ * optionally authenticated with a 16-byte trailing HMAC-SHA256 when `AUDIO_FLAG_AUTH_MAC` is set).
  * Matches Termux `vc_protocol.py` (`AUDIO_HEADER_STRUCT = "!4s8sIIHBB"`).
  */
 object VoiceChatAudioCodec {
@@ -14,6 +18,8 @@ object VoiceChatAudioCodec {
     const val VC_FRAME_BYTES = VC_FRAME_SAMPLES * 2 // 320 bytes s16le
     const val PMVA_HEADER_BYTES = 24
     const val AUDIO_FLAG_WALKIE = 0x01
+    const val AUDIO_FLAG_AUTH_MAC = 0x02
+    const val VC_MAC_BYTES = 16
 
     private val MAGIC_BYTES = byteArrayOf(
         'P'.code.toByte(),
@@ -107,9 +113,77 @@ object VoiceChatAudioCodec {
         return out
     }
 
+    fun hmacSha256Tag16(
+        keyBytes: ByteArray,
+        data: ByteArray,
+        offset: Int = 0,
+        length: Int = data.size - offset
+    ): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        val safeKey = if (keyBytes.isEmpty()) ByteArray(64) else keyBytes
+        mac.init(SecretKeySpec(safeKey, "HmacSHA256"))
+        val safeLen = length.coerceIn(0, (data.size - offset).coerceAtLeast(0))
+        if (safeLen > 0) {
+            mac.update(data, offset, safeLen)
+        }
+        return mac.doFinal().copyOf(VC_MAC_BYTES)
+    }
+
+    fun signAudioPacket(packet: ByteArray, sessionKey: ByteArray, length: Int = packet.size): ByteArray {
+        val safeLen = minOf(length, packet.size)
+        if (!isAudioPacket(packet, safeLen) || sessionKey.isEmpty()) {
+            return if (safeLen == packet.size) packet else packet.copyOf(safeLen)
+        }
+        val flags = packet[23].toInt() and 0xFF
+        val bodyLen = if ((flags and AUDIO_FLAG_AUTH_MAC) != 0 && safeLen >= PMVA_HEADER_BYTES + VC_MAC_BYTES) {
+            safeLen - VC_MAC_BYTES
+        } else {
+            safeLen
+        }
+        val out = ByteArray(bodyLen + VC_MAC_BYTES)
+        System.arraycopy(packet, 0, out, 0, bodyLen)
+        out[23] = (flags or AUDIO_FLAG_AUTH_MAC).toByte()
+        val tag = hmacSha256Tag16(sessionKey, out, 0, bodyLen)
+        System.arraycopy(tag, 0, out, bodyLen, VC_MAC_BYTES)
+        return out
+    }
+
+    fun stripAudioMac(packet: ByteArray, length: Int = packet.size): ByteArray {
+        val safeLen = minOf(length, packet.size)
+        if (!isAudioPacket(packet, safeLen)) {
+            return if (safeLen == packet.size) packet else packet.copyOf(safeLen)
+        }
+        val flags = packet[23].toInt() and 0xFF
+        if ((flags and AUDIO_FLAG_AUTH_MAC) == 0 || safeLen < PMVA_HEADER_BYTES + VC_MAC_BYTES) {
+            return if (safeLen == packet.size) packet else packet.copyOf(safeLen)
+        }
+        val bodyLen = safeLen - VC_MAC_BYTES
+        val out = packet.copyOf(bodyLen)
+        out[23] = (flags and AUDIO_FLAG_AUTH_MAC.inv()).toByte()
+        return out
+    }
+
+    fun verifyAudioMac(packet: ByteArray, length: Int = packet.size, sessionKey: ByteArray): Boolean {
+        val safeLen = minOf(length, packet.size)
+        if (sessionKey.isEmpty() || !isAudioPacket(packet, safeLen)) return false
+        val flags = packet[23].toInt() and 0xFF
+        if ((flags and AUDIO_FLAG_AUTH_MAC) == 0 || safeLen < PMVA_HEADER_BYTES + VC_MAC_BYTES) return false
+        val bodyLen = safeLen - VC_MAC_BYTES
+        val expected = hmacSha256Tag16(sessionKey, packet, 0, bodyLen)
+        val actual = packet.copyOfRange(bodyLen, safeLen)
+        return MessageDigest.isEqual(expected, actual)
+    }
+
     fun unpackAudioPacket(data: ByteArray, length: Int = data.size): DecodedAudioPacket? {
         if (!isAudioPacket(data, length)) return null
         val safeLen = minOf(length, data.size)
+        val flags = data[23].toInt() and 0xFF
+        val payloadLen = if ((flags and AUDIO_FLAG_AUTH_MAC) != 0) {
+            if (safeLen < PMVA_HEADER_BYTES + VC_MAC_BYTES) return null
+            safeLen - PMVA_HEADER_BYTES - VC_MAC_BYTES
+        } else {
+            safeLen - PMVA_HEADER_BYTES
+        }
         val token = ByteArray(8)
         System.arraycopy(data, 4, token, 0, 8)
 
@@ -125,8 +199,6 @@ object VoiceChatAudioCodec {
 
         val rate = ((data[20].toInt() and 0xFF) shl 8) or (data[21].toInt() and 0xFF)
         val channels = data[22].toInt() and 0xFF
-        val flags = data[23].toInt() and 0xFF
-        val payloadLen = safeLen - PMVA_HEADER_BYTES
         val pcm = ByteArray(payloadLen)
         if (payloadLen > 0) {
             System.arraycopy(data, PMVA_HEADER_BYTES, pcm, 0, payloadLen)

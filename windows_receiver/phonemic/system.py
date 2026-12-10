@@ -371,23 +371,45 @@ def firewall_rules_ok(port):
     return True
 
 
-def _firewall_commands(port):
+_LOCAL_FIREWALL_REMOTE_IPS = "LocalSubnet,192.168.42.0/24,192.168.137.0/24"
+
+
+def _firewall_commands(port, local_only=True):
+    port = max(1, min(65535, int(port)))
     cmds = []
     for proto in ("UDP", "TCP"):
         name = f"PhoneMic Receiver ({proto} {port})"
+        pub_name = f"{name} Public"
         cmds.append(f'netsh advfirewall firewall delete rule name="{name}" >nul 2>&1')
-        cmds.append(f'netsh advfirewall firewall add rule name="{name}" dir=in action=allow '
-                    f'protocol={proto} localport={port} profile=any enable=yes')
+        cmds.append(f'netsh advfirewall firewall delete rule name="{pub_name}" >nul 2>&1')
+        if local_only:
+            cmds.append(f'netsh advfirewall firewall add rule name="{name}" dir=in action=allow '
+                        f'protocol={proto} localport={port} profile=private,domain enable=yes')
+            cmds.append(f'netsh advfirewall firewall add rule name="{pub_name}" dir=in action=allow '
+                        f'protocol={proto} localport={port} profile=public '
+                        f'remoteip={_LOCAL_FIREWALL_REMOTE_IPS} enable=yes')
+        else:
+            cmds.append(f'netsh advfirewall firewall add rule name="{name}" dir=in action=allow '
+                        f'protocol={proto} localport={port} profile=any enable=yes')
     if FROZEN:
         cmds.append('netsh advfirewall firewall delete rule name="PhoneMic Receiver App" >nul 2>&1')
-        cmds.append(f'netsh advfirewall firewall add rule name="PhoneMic Receiver App" dir=in action=allow '
-                    f'program="{sys.executable}" profile=any enable=yes')
+        cmds.append('netsh advfirewall firewall delete rule name="PhoneMic Receiver App Public" >nul 2>&1')
+        if local_only:
+            cmds.append(f'netsh advfirewall firewall add rule name="PhoneMic Receiver App" dir=in action=allow '
+                        f'program="{sys.executable}" profile=private,domain enable=yes')
+            cmds.append(f'netsh advfirewall firewall add rule name="PhoneMic Receiver App Public" dir=in action=allow '
+                        f'program="{sys.executable}" profile=public '
+                        f'remoteip={_LOCAL_FIREWALL_REMOTE_IPS} enable=yes')
+        else:
+            cmds.append(f'netsh advfirewall firewall add rule name="PhoneMic Receiver App" dir=in action=allow '
+                        f'program="{sys.executable}" profile=any enable=yes')
     return cmds
 
 
-def configure_firewall(port):
+def configure_firewall(port, local_only=True):
     """Create the inbound rules. Asks for UAC/pkexec elevation when needed.
     Returns (launched: bool, message). Caller should re-check with firewall_rules_ok() afterwards."""
+    port = max(1, min(65535, int(port)))
     if IS_LINUX:
         ok, _short, detail = firewall_summary(port)
         if ok is True:
@@ -415,13 +437,13 @@ def configure_firewall(port):
     bat = os.path.join(tempfile.gettempdir(), "phonemic_firewall.bat")
     try:
         with open(bat, "w", encoding=_oem_encoding(), errors="replace") as f:
-            f.write("@echo off\r\n" + "\r\n".join(_firewall_commands(port)) + "\r\n")
+            f.write("@echo off\r\n" + "\r\n".join(_firewall_commands(port, local_only=local_only)) + "\r\n")
     except Exception as e:
         return False, f"Could not write helper script: {e}"
     try:
         import ctypes
         if is_admin():
-            for line in _firewall_commands(port):
+            for line in _firewall_commands(port, local_only=local_only):
                 subprocess.run(line, shell=True, capture_output=True,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
             return True, "Firewall rules applied."

@@ -37,6 +37,12 @@ AUDIO_MAGIC = b"PMVA"
 # magic(4s) + room_token(8s) + sender_id(I) + seq(I) + sample_rate(H) + channels(B) + flags(B)
 AUDIO_HEADER_STRUCT = struct.Struct("!4s8sIIHBB")
 AUDIO_FLAG_WALKIE = 0x01
+AUDIO_FLAG_AUTH_MAC = 0x02
+VC_PROTO_VERSION = 2
+VC_KDF_ITERATIONS = 10000
+VC_MAC_BYTES = 16
+NONCE_TTL_S = 600.0
+NONCE_GRACE_S = 5.0
 
 
 class RoomJoinError(RuntimeError):
@@ -73,6 +79,9 @@ class DiscoveredRoom:
     mode_hint: str = "voicechat"
     rtt_ms: float = 0.0
     host_platform: str = "unknown"
+    proto_version: int = 1
+    kdf_salt: str = ""
+    kdf_iter: int = VC_KDF_ITERATIONS
 
 
 @dataclass
@@ -148,6 +157,74 @@ def derive_room_token(room_id: str, room_name: str, password: str) -> bytes:
     return hashlib.sha256(raw).digest()[:8]
 
 
+def _safe_int(val, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def derive_vc_master_key(room_name: str, password: str, kdf_salt: str, iterations: int = VC_KDF_ITERATIONS) -> bytes:
+    iters = max(1000, min(100000, int(iterations or VC_KDF_ITERATIONS)))
+    pw_bytes = (password or "").encode("utf-8")
+    salt_bytes = f"phonemic-vc-salt:{kdf_salt}:{room_name}".encode("utf-8")
+    return hashlib.pbkdf2_hmac("sha256", pw_bytes, salt_bytes, iters, dklen=32)
+
+
+def make_password_proof_v2(master_key: bytes, room_name: str, nonce: str) -> str:
+    msg = f"phonemic-vc-v2:{room_name}:{nonce}".encode("utf-8")
+    return hmac.new(master_key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_password_proof_v2(master_key: bytes, room_name: str, nonce: str, proof: str) -> bool:
+    expected = make_password_proof_v2(master_key, room_name, nonce)
+    return hmac.compare_digest(expected, str(proof or ""))
+
+
+def derive_vc_session_key(master_key: bytes, room_token: bytes) -> bytes:
+    tok = (room_token or b"")[:8].ljust(8, b"\x00")
+    return hmac.new(master_key, b"phonemic-vc-session:" + tok, hashlib.sha256).digest()
+
+
+def _hmac_tag16(key: bytes, data: bytes) -> bytes:
+    return hmac.new(key, data, hashlib.sha256).digest()[:VC_MAC_BYTES]
+
+
+def sign_ctrl_payload(magic: bytes, payload: dict, session_key: bytes, canonical_msg: bytes) -> bytes:
+    out = dict(payload)
+    out["auth"] = _hmac_tag16(session_key, canonical_msg).hex()
+    return encode_ctrl_packet(magic, out)
+
+
+def verify_ctrl_mac(payload: dict, session_key: bytes, canonical_msg: bytes) -> bool:
+    tag_hex = str(payload.get("auth") or "")
+    if len(tag_hex) != VC_MAC_BYTES * 2:
+        return False
+    expected = _hmac_tag16(session_key, canonical_msg).hex()
+    return hmac.compare_digest(expected, tag_hex.lower())
+
+
+def canonical_pmvp_client(room_token_hex: str, peer_id: int, cseq: int, muted: bool, nickname: str) -> bytes:
+    nick_bytes = (nickname or "").encode("utf-8")
+    return f"PMVP|C|{room_token_hex}|{int(peer_id)}|{int(cseq)}|{1 if muted else 0}|{len(nick_bytes)}:".encode("utf-8") + nick_bytes
+
+
+def canonical_pmvp_host(room_id: str, cseq: int, is_visible: bool, roster: list[dict], active_speaker_id: int) -> bytes:
+    ids_csv = ",".join(str(_safe_int(p.get("peer_id"), 0)) for p in roster if isinstance(p, dict))
+    return f"PMVP|H|{room_id}|{int(cseq)}|{1 if is_visible else 0}|{len(roster)}|{ids_csv}|{int(active_speaker_id)}".encode("utf-8")
+
+
+def canonical_pmvl_client(room_token_hex: str, peer_id: int, cseq: int) -> bytes:
+    return f"PMVL|C|{room_token_hex}|{int(peer_id)}|{int(cseq)}".encode("utf-8")
+
+
+def canonical_pmvl_host(room_id: str, cseq: int, peer_id: int, kicked: bool, reason: str) -> bytes:
+    reason_bytes = (reason or "").encode("utf-8")
+    return f"PMVL|H|{room_id}|{int(cseq)}|{int(peer_id)}|{1 if kicked else 0}|{len(reason_bytes)}:".encode("utf-8") + reason_bytes
+
+
 def encode_ctrl_packet(magic: bytes, payload: dict) -> bytes:
     return magic + json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
@@ -175,9 +252,12 @@ def pack_vc_audio(
     sample_rate: int = VC_SAMPLE_RATE,
     channels: int = VC_CHANNELS,
     is_walkie: bool = False,
+    session_key: bytes | None = None,
 ) -> bytes:
     tok = (room_token or b"")[:8].ljust(8, b"\x00")
     flags = AUDIO_FLAG_WALKIE if is_walkie else 0
+    if session_key:
+        flags |= AUDIO_FLAG_AUTH_MAC
     hdr = AUDIO_HEADER_STRUCT.pack(
         AUDIO_MAGIC,
         tok,
@@ -187,7 +267,49 @@ def pack_vc_audio(
         int(channels) & 0xFF,
         flags & 0xFF,
     )
-    return hdr + pcm16
+    body = hdr + pcm16
+    if session_key:
+        return body + _hmac_tag16(session_key, body)
+    return body
+
+
+def sign_vc_audio(data: bytes, session_key: bytes) -> bytes:
+    if len(data) < AUDIO_HEADER_STRUCT.size:
+        return data
+    magic, tok, sender_id, seq, rate, ch, flags = AUDIO_HEADER_STRUCT.unpack_from(data, 0)
+    if magic != AUDIO_MAGIC:
+        return data
+    pcm = (
+        data[AUDIO_HEADER_STRUCT.size:-VC_MAC_BYTES]
+        if (flags & AUDIO_FLAG_AUTH_MAC) and len(data) >= AUDIO_HEADER_STRUCT.size + VC_MAC_BYTES
+        else data[AUDIO_HEADER_STRUCT.size:]
+    )
+    hdr = AUDIO_HEADER_STRUCT.pack(magic, tok, sender_id, seq, rate, ch, flags | AUDIO_FLAG_AUTH_MAC)
+    body = hdr + pcm
+    return body + _hmac_tag16(session_key, body)
+
+
+def strip_vc_audio_mac(data: bytes) -> bytes:
+    if len(data) < AUDIO_HEADER_STRUCT.size:
+        return data
+    magic, tok, sender_id, seq, rate, ch, flags = AUDIO_HEADER_STRUCT.unpack_from(data, 0)
+    if magic != AUDIO_MAGIC or not (flags & AUDIO_FLAG_AUTH_MAC):
+        return data
+    if len(data) < AUDIO_HEADER_STRUCT.size + VC_MAC_BYTES:
+        return data
+    hdr = AUDIO_HEADER_STRUCT.pack(magic, tok, sender_id, seq, rate, ch, flags & ~AUDIO_FLAG_AUTH_MAC)
+    return hdr + data[AUDIO_HEADER_STRUCT.size:-VC_MAC_BYTES]
+
+
+def verify_vc_audio_mac(data: bytes, session_key: bytes) -> bool:
+    if not session_key or len(data) < AUDIO_HEADER_STRUCT.size + VC_MAC_BYTES:
+        return False
+    magic, _tok, _sid, _seq, _rate, _ch, flags = AUDIO_HEADER_STRUCT.unpack_from(data, 0)
+    if magic != AUDIO_MAGIC or not (flags & AUDIO_FLAG_AUTH_MAC):
+        return False
+    signed_part = data[:-VC_MAC_BYTES]
+    tag = data[-VC_MAC_BYTES:]
+    return hmac.compare_digest(_hmac_tag16(session_key, signed_part), tag)
 
 
 def unpack_vc_audio(data: bytes) -> tuple[bytes, int, int, int, int, int, bytes] | None:
@@ -196,7 +318,13 @@ def unpack_vc_audio(data: bytes) -> tuple[bytes, int, int, int, int, int, bytes]
     magic, tok, sender_id, seq, rate, ch, flags = AUDIO_HEADER_STRUCT.unpack_from(data, 0)
     if magic != AUDIO_MAGIC:
         return None
-    return tok, sender_id, seq, rate, ch, flags, data[AUDIO_HEADER_STRUCT.size :]
+    if flags & AUDIO_FLAG_AUTH_MAC:
+        if len(data) < AUDIO_HEADER_STRUCT.size + VC_MAC_BYTES:
+            return None
+        pcm = data[AUDIO_HEADER_STRUCT.size:-VC_MAC_BYTES]
+    else:
+        pcm = data[AUDIO_HEADER_STRUCT.size:]
+    return tok, sender_id, seq, rate, ch, flags, pcm
 
 
 def apply_pcm16_ramp(
@@ -499,6 +627,9 @@ def discover_rooms(
                 mode_hint=str(payload.get("mode_hint") or "voicechat"),
                 rtt_ms=round((time.monotonic() - started) * 1000.0, 1),
                 host_platform=host_plat,
+                proto_version=max(1, _safe_int(payload.get("v", 1), 1)),
+                kdf_salt=str(payload.get("kdf_salt") or ""),
+                kdf_iter=max(1000, min(100000, _safe_int(payload.get("kdf_iter", VC_KDF_ITERATIONS), VC_KDF_ITERATIONS))),
             )
     finally:
         sock.close()

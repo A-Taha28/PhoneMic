@@ -445,6 +445,111 @@ def test_cli_output_stereo_and_latency_fallback():
         phonemic_cli.sd = orig_sd
 
 
+def test_cli_c2_pm05_auth_and_asset_sync():
+    out_help = subprocess.check_output([sys.executable, CLI_PATH, "--help"], text=True, timeout=5)
+    assert "--require-auth" in out_help and "--key" in out_help, out_help
+
+    asset_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "app", "src", "main", "assets", "phonemic_cli.py"
+    )
+    with open(CLI_PATH, "rb") as f1, open(asset_path, "rb") as f2:
+        assert f1.read() == f2.read(), "windows_receiver/phonemic_cli.py and app/src/main/assets/phonemic_cli.py must stay identical"
+
+    from phonemic.wire import pack_pm05_packet, verify_auth_cmd
+
+    key_hex = "00112233445566778899aabbccddeeff"
+    key = phonemic_cli._decode_stream_key(key_hex)
+    pcm = b"\x05\x06" * 480
+    pkt0 = pack_pm05_packet(0x11223344, 0, 48000, 1, phonemic_cli.FMT_PCM_16, pcm, key)
+    pkt1 = pack_pm05_packet(0x11223344, 1, 48000, 1, phonemic_cli.FMT_PCM_16, pcm, key)
+
+    # _CliTcpStreamParser PM05 split + reject legacy when require_auth=True
+    p_auth = phonemic_cli._CliTcpStreamParser(default_rate=48000, stream_key=key, require_auth=True)
+    got = []
+    epochs = []
+    stream = pkt0 + pkt1
+    for off in range(0, len(stream), 111):
+        got.extend(p_auth.feed_ex(stream[off:off + 111]))
+        epochs.extend(p_auth.last_epochs)
+    assert p_auth.mode == "framed_auth"
+    assert [(g[0], len(g[1]), g[2]) for g in got] == [
+        (0, 960, 48000),
+        (1, 960, 48000),
+    ]
+    assert epochs == [0x11223344, 0x11223344]
+
+    p_bad = phonemic_cli._CliTcpStreamParser(default_rate=48000, stream_key=key, require_auth=True)
+    bad_raised = False
+    try:
+        p_bad.feed_ex(b"PM01" + struct.pack(">I", 0) + pcm)
+    except ValueError:
+        bad_raised = True
+    assert bad_raised
+
+    # CliReceiver real _udp_loop: PM01 rejected, valid PM05 accepted, replay dropped, signed PMP2 sent
+    import threading
+    import time
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    uport = probe.getsockname()[1]
+    probe.close()
+
+    rx_u = phonemic_cli.CliReceiver(port=uport, use_tcp=False, require_auth=True, stream_key=key_hex)
+    accepted_pkts = []
+
+    def _rec_pkt(addr, pcm_bytes, sr, seq, channels=1, fmt_code=phonemic_cli.FMT_PCM_16, authenticated=False):
+        accepted_pkts.append((addr, sr, seq, channels, fmt_code, authenticated))
+        cs = phonemic_cli.ClientStream(addr)
+        cs.authenticated = bool(authenticated)
+        cs.packet_count = 1
+        rx_u.clients[addr] = cs
+
+    rx_u._on_client_packet = _rec_pkt
+    rx_u.running = True
+    u_thread = threading.Thread(target=rx_u._udp_loop, daemon=True)
+    u_thread.start()
+    usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    usock.settimeout(1.5)
+    try:
+        deadline = time.monotonic() + 1.5
+        while rx_u._udp_sock is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert rx_u._udp_sock is not None
+
+        # Unauthenticated PM01 rejected
+        usock.sendto(b"PM01" + struct.pack(">I", 0) + pcm, ("127.0.0.1", uport))
+        time.sleep(0.06)
+        assert len(accepted_pkts) == 0
+
+        # Valid PM05 accepted
+        usock.sendto(pkt0, ("127.0.0.1", uport))
+        deadline = time.monotonic() + 1.5
+        while len(accepted_pkts) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(accepted_pkts) == 1 and accepted_pkts[0][5] is True
+
+        # Replay of pkt0 in same epoch is dropped
+        usock.sendto(pkt0, ("127.0.0.1", uport))
+        time.sleep(0.06)
+        assert len(accepted_pkts) == 1
+
+        # toggle_mute sends signed 28-byte PMP2
+        assert rx_u.toggle_mute() is True
+        ctrl_pkt, _ = usock.recvfrom(64)
+        assert verify_auth_cmd(ctrl_pkt, key, 0) == (phonemic_cli.CMD_PAUSE_AUTH, 1)
+    finally:
+        rx_u.running = False
+        try:
+            if rx_u._udp_sock is not None:
+                rx_u._udp_sock.close()
+        except Exception:
+            pass
+        u_thread.join(timeout=1.5)
+        usock.close()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

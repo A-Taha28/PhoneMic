@@ -999,6 +999,65 @@ def test_self_updater_release_and_git_modes():
             )
             assert changed is True and ver == "1.4.5" and "Updating" in detail
 
+        # 6) A10: Host allowlist, redirect validation, size limit, and tarfile filter='data' fallback
+        for bad_url in (
+            "https://evil.example.com/PhoneMic.tar.gz",
+            "http://github.com/A-Taha28/PhoneMic/releases/download/v1.4.5/PhoneMic-Termux-CLI.tar.gz",
+        ):
+            try:
+                updater.apply_tarball_update(install_dir, bad_url, prefix_dir=prefix_dir)
+                raise AssertionError(f"Expected untrusted URL {bad_url!r} to be rejected")
+            except updater.UpdateError:
+                pass
+
+        for good_url in (
+            "https://github.com/A-Taha28/PhoneMic/releases/download/v1.4.5/PhoneMic-Termux-CLI.tar.gz",
+            "https://objects.githubusercontent.com/github-production-release-asset/1234",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1234",
+        ):
+            assert updater._validate_download_url(good_url) == good_url
+
+        redir = updater._ValidatedRedirectHandler()
+        orig_req = updater.urllib.request.Request("https://github.com/A-Taha28/PhoneMic/releases/download/v1.4.5/a.tar.gz")
+        try:
+            redir.redirect_request(orig_req, None, 302, "Found", {}, "https://evil.example.com/evil.tar.gz")
+            raise AssertionError("Expected disallowed redirect target to raise UpdateError")
+        except updater.UpdateError:
+            pass
+        assert redir.redirect_request(
+            orig_req, None, 302, "Found", {}, "https://release-assets.githubusercontent.com/asset.tar.gz"
+        ) is not None
+
+        # Download size cap enforced on streamed bytes
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(tar_bytes)):
+            try:
+                updater.apply_tarball_update(
+                    install_dir,
+                    "https://github.com/A-Taha28/PhoneMic/releases/download/v1.4.5/PhoneMic-Termux-CLI.tar.gz",
+                    prefix_dir=prefix_dir,
+                    max_bytes=16,
+                )
+                raise AssertionError("Expected oversized download to be rejected")
+            except updater.UpdateError as exc:
+                assert "maximum allowed size" in str(exc)
+
+        # Graceful fallback when extractall does not accept filter='data'
+        fallback_dir = tmp_p / "out_fallback"
+        fallback_dir.mkdir()
+        orig_extractall = tarfile.TarFile.extractall
+        calls = []
+
+        def compat_extractall(self, path=".", members=None, **kw):
+            calls.append(dict(kw))
+            if "filter" in kw:
+                raise TypeError("unexpected keyword argument 'filter'")
+            return orig_extractall(self, path, members=members)
+
+        with mock.patch.object(tarfile.TarFile, "extractall", compat_extractall):
+            updater._safe_extract_tar_gz(tar_path, fallback_dir)
+        assert len(calls) == 2 and calls[0].get("filter") == "data" and "filter" not in calls[1]
+        assert (fallback_dir / "PhoneMic-Termux-CLI" / "phonemic").is_file()
+
 
 def test_voicechat_rooms():
     # 1) Parser recognizes both `voicechat` and `vc` (real-time only, no --mode flag)
@@ -1434,6 +1493,251 @@ def test_voicechat_jitter_buffer_client_capture_recovery_and_flicker_free_tui():
     tty_bytes = fake_out.getvalue()
     assert tty_bytes.count("\033[2J") == 1, tty_bytes.count("\033[2J")
     assert "\033[H" in tty_bytes and "\033[K" in tty_bytes
+
+
+def test_discovery_prefers_genuine_and_last_ip_and_vc_csprng_token():
+    # B2: Prefer genuine embedded==source_ip and last_ip over faster spoofed embedded reply
+    replies = [
+        (b"PMA1 1.4.4 10.99.99.99", ("192.168.1.99", 5001)),
+        (b"PMA1 1.4.4 192.168.1.60", ("192.168.1.60", 5001)),
+        (b"PMA1 1.4.4 192.168.1.50", ("192.168.1.50", 5001)),
+    ]
+    idx = [0]
+
+    class _FakeSock:
+        def setsockopt(self, *a):
+            pass
+
+        def settimeout(self, t):
+            pass
+
+        def sendto(self, *a):
+            pass
+
+        def close(self):
+            pass
+
+        def recvfrom(self, n):  # noqa: ARG002
+            if idx[0] < len(replies):
+                time.sleep(0.01)
+                item = replies[idx[0]]
+                idx[0] += 1
+                return item
+            raise socket.timeout()
+
+    with mock.patch("socket.socket", return_value=_FakeSock()), \
+         mock.patch.object(discovery, "get_local_interfaces", return_value=[]):
+        hits = discovery.discover_receivers(
+            port=5001,
+            prefer_usb=False,
+            timeout=0.6,
+            sweep_subnets=False,
+            last_ip="192.168.1.50",
+        )
+    assert [h.ip for h in hits] == ["192.168.1.50", "192.168.1.60", "192.168.1.99"], [h.ip for h in hits]
+
+    # B1: Host room token is CSPRNG random (not derived from public room_id + room_name), and nonce cache is bounded
+    s = voicechat.VoiceChatSession(
+        voicechat.VoiceChatConfig(role="host", room_name="sec-b1", password="", nickname="Tmx", no_audio=True),
+        capture_factory=lambda **kw: _FakeCapture(kw["rate"], kw["channels"]),
+    )
+    assert len(s._room_token) == 8
+    assert s._room_token != vc_protocol.derive_room_token(s._room_id, "sec-b1", "")
+    # Exercise bounded _client_nonces eviction
+    t0 = time.monotonic()
+    s._sock = mock.Mock()
+    for i in range(250):
+        s._handle_host_ctrl(vc_protocol.CTRL_DISCOVER, {"room_name": "sec-b1"}, (f"10.1.0.{i + 1}", 50000), t0 + i * 0.001)
+    s._handle_host_ctrl(vc_protocol.CTRL_DISCOVER, {"room_name": "sec-b1"}, ("10.9.9.9", 50000), t0 + 1.0)
+    for i in range(20):
+        s._handle_host_ctrl(vc_protocol.CTRL_DISCOVER, {"room_name": "sec-b1"}, (f"10.2.0.{i + 1}", 50000), t0 + 2.0 + i * 0.001)
+    assert "10.9.9.9" in s._client_nonces and len(s._client_nonces) <= 256
+    s.stop()
+
+
+def test_voicechat_c1_v2_auth_mac_replay_and_mixed_v1_compat():
+    # KAT parity with Windows/Linux receiver and Android Kotlin
+    mk = vc_protocol.derive_vc_master_key("room-kat", "pw-kat-123", "0123456789abcdef", 10000)
+    assert mk.hex() == "88b40ac61edd6cde6455d147583cb5a1c78cd8676787226e9c7f050a0b567adb"
+    assert vc_protocol.make_password_proof_v2(mk, "room-kat", "fedcba9876543210") == "c158638929b217f5c40188c9ca5dea68a25d3bac695b5cf8d5da65ab4ebe3300"
+    tok = bytes.fromhex("a1b2c3d4e5f60708")
+    sk = vc_protocol.derive_vc_session_key(mk, tok)
+    assert sk.hex() == "e871476928a8cf7dc3a0fb63af8e9ef3c9aee193de2020f23e17dcc6a31600f6"
+    pkt = vc_protocol.pack_vc_audio(tok, 42, 7, b"\x01\x02\x03\x04", session_key=sk)
+    assert pkt[-16:].hex() == "afddab7c8894e1a71ea581eb71ca485b"
+    assert vc_protocol.verify_vc_audio_mac(pkt, sk) is True
+    assert vc_protocol.verify_vc_audio_mac(pkt[:-1] + bytes([pkt[-1] ^ 0xFF]), sk) is False
+    assert vc_protocol.unpack_vc_audio(pkt)[6] == b"\x01\x02\x03\x04"
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    vc_port = probe.getsockname()[1]
+    probe.close()
+
+    host_sess = voicechat.VoiceChatSession(
+        voicechat.VoiceChatConfig(role="host", room_name="tmx-c1", password="tmx-secret", nickname="TmxHost", host="127.0.0.1", port=vc_port, wakelock=False, no_audio=True),
+        capture_factory=lambda **kw: _FakeCapture(16000, 1, amplitude=0),
+    )
+    cli_sess = voicechat.VoiceChatSession(
+        voicechat.VoiceChatConfig(role="client", room_name="tmx-c1", password="tmx-secret", nickname="TmxCli", host="127.0.0.1", port=vc_port, wakelock=False, discover_timeout=0.8, no_audio=True),
+        capture_factory=lambda **kw: _FakeCapture(16000, 1, amplitude=6000),
+    )
+    host_sess.start()
+    try:
+        cli_sess.start()
+        try:
+            deadline = time.monotonic() + 2.0
+            while len(host_sess.snapshot().peers) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(host_sess.snapshot().peers) == 2
+            cli_pid = cli_sess._self_peer_id
+            assert cli_sess._client_proto_version == 2 and cli_sess._session_key
+            tok_hex = host_sess._room_token.hex()
+
+            # Signed PMVP updates nickname; tampered or stale cseq PMVP is dropped
+            good_pkt = vc_protocol.sign_ctrl_payload(
+                vc_protocol.CTRL_PEER_SYNC,
+                {"room_token": tok_hex, "peer_id": cli_pid, "cseq": 200, "muted": False, "nickname": "VerifiedTmx"},
+                cli_sess._session_key,
+                vc_protocol.canonical_pmvp_client(tok_hex, cli_pid, 200, False, "VerifiedTmx"),
+            )
+            cli_sess._sock.sendto(good_pkt, ("127.0.0.1", vc_port))
+            time.sleep(0.05)
+            assert host_sess._peers[cli_pid].nickname == "VerifiedTmx"
+
+            bad_pkt = vc_protocol.encode_ctrl_packet(
+                vc_protocol.CTRL_PEER_SYNC,
+                {"room_token": tok_hex, "peer_id": cli_pid, "cseq": 201, "muted": False, "nickname": "ForgedTmx", "auth": "ff" * 16},
+            )
+            replay_pkt = vc_protocol.sign_ctrl_payload(
+                vc_protocol.CTRL_PEER_SYNC,
+                {"room_token": tok_hex, "peer_id": cli_pid, "cseq": 199, "muted": False, "nickname": "ReplayedTmx"},
+                cli_sess._session_key,
+                vc_protocol.canonical_pmvp_client(tok_hex, cli_pid, 199, False, "ReplayedTmx"),
+            )
+            cli_sess._sock.sendto(bad_pkt, ("127.0.0.1", vc_port))
+            cli_sess._sock.sendto(replay_pkt, ("127.0.0.1", vc_port))
+            time.sleep(0.05)
+            assert host_sess._peers[cli_pid].nickname == "VerifiedTmx"
+
+            # Stale nonce consumed earlier cannot be reused (returns retry_auth=True, ok=False)
+            raw_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            raw_s.bind(("127.0.0.1", 0))
+            raw_s.settimeout(0.8)
+            try:
+                stale_mk = vc_protocol.derive_vc_master_key("tmx-c1", "tmx-secret", host_sess._kdf_salt, vc_protocol.VC_KDF_ITERATIONS)
+                stale_p2 = vc_protocol.make_password_proof_v2(stale_mk, "tmx-c1", "deadbeef00001111")
+                raw_s.sendto(
+                    vc_protocol.encode_ctrl_packet(vc_protocol.CTRL_JOIN, {
+                        "v": 2, "room_name": "tmx-c1", "nonce": "deadbeef00001111",
+                        "proof_v2": stale_p2, "peer_id": 8888, "nickname": "RetryTester",
+                    }),
+                    ("127.0.0.1", vc_port),
+                )
+                ack_raw, _ = raw_s.recvfrom(4096)
+                parsed = vc_protocol.decode_ctrl_packet(ack_raw)
+                assert parsed and parsed[0] == vc_protocol.CTRL_JOIN_ACK
+                assert parsed[1]["ok"] is False and parsed[1].get("retry_auth") is True and parsed[1].get("nonce")
+            finally:
+                raw_s.close()
+        finally:
+            cli_sess.stop()
+    finally:
+        host_sess.stop()
+
+
+def test_c2_pm05_stream_auth_and_signed_ctrl():
+    key_hex = "00112233445566778899aabbccddeeff"
+    key = protocol.decode_stream_key(key_hex)
+    assert len(key) == 16
+
+    # 1. KAT parity with Windows/Linux receiver and Android Kotlin
+    pkt = protocol.build_packet_pm05(0x12345678, 7, 48000, 1, "pcm16", b"\x01\x02\x03\x04", key)
+    assert pkt.hex() == "504d30351234567800000007010000000000bb80010203041751d4625e86897b8d0f0a8e649d9df4"
+    c1 = protocol.pack_auth_ctrl_cmd(protocol.CMD_PAUSE, 42, key)
+    c2 = protocol.pack_auth_ctrl_cmd(protocol.CMD_RESUME, 43, key)
+    assert c1.hex() == "504d5032000000000000002af900be91b86010cfa3c7be304e22d35c"
+    assert c2.hex() == "504d5232000000000000002b17ce5430aa4a5c5c4ff6895c29d0d433"
+    assert protocol.verify_auth_ctrl_cmd(c1, key, 0) == (protocol.CMD_PAUSE_AUTH, 42)
+    assert protocol.verify_auth_ctrl_cmd(c1, key, 42) is None
+    assert protocol.verify_auth_ctrl_cmd(c2, key, 42) == (protocol.CMD_RESUME_AUTH, 43)
+
+    # 2. Pairing URI parsing & wire_mode_label
+    parsed = protocol.parse_target_uri(f"phonemic://192.168.1.50:5001?t=TCP&k={key_hex.upper()}")
+    assert parsed.host == "192.168.1.50" and parsed.port == 5001 and parsed.transport == "tcp" and parsed.stream_key == key_hex
+    assert protocol.wire_mode_label("udp", 48000, 1, "pcm16", key_hex) == "PM05"
+
+    # 3. Config persistence for stream_key
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "cfg.json")
+        assert cli.main(["config", "set", "key", key_hex.upper(), "--config", cfg_path]) == 0
+        assert config.ConfigStore(cfg_path).load()["stream_key"] == key_hex
+
+    # 4. Live MicStreamer UDP PM05 + signed PMP2/PMR2 (unsigned PMP1 ignored when keyed)
+    rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx_sock.bind(("127.0.0.1", 0))
+    rx_sock.settimeout(1.0)
+    rx_port = rx_sock.getsockname()[1]
+    received = []
+
+    def rx_loop():
+        while len(received) < 3:
+            try:
+                data, peer = rx_sock.recvfrom(4096)
+                received.append((data, peer))
+            except OSError:
+                break
+
+    rx_t = threading.Thread(target=rx_loop, daemon=True)
+    rx_t.start()
+
+    st = streamer.MicStreamer(
+        streamer.StreamConfig(
+            host="127.0.0.1",
+            port=rx_port,
+            transport="udp",
+            sample_rate=48000,
+            channels=1,
+            wakelock=False,
+            stream_key=key_hex,
+        ),
+        capture_factory=lambda **kw: _FakeCapture(kw["rate"], kw["channels"]),
+    )
+    st.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not received and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert received, "Expected PM05 UDP packet"
+        pkt0, cli_addr = received[0]
+        assert pkt0[:4] == b"PM05" and len(pkt0) == 20 + 960 + 16
+        assert st.snapshot().wire_mode == "PM05"
+
+        # Unsigned PMP1 must be ignored when keyed
+        rx_sock.sendto(b"PMP1", cli_addr)
+        time.sleep(0.08)
+        assert st.snapshot().muted is False
+
+        # Signed PMP2 pauses; replay ignored; signed PMR2 resumes
+        rx_sock.sendto(protocol.pack_auth_ctrl_cmd(protocol.CMD_PAUSE, 1, key), cli_addr)
+        deadline = time.monotonic() + 1.0
+        while not st.snapshot().muted and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert st.snapshot().muted is True and st.snapshot().remote_muted is True
+
+        rx_sock.sendto(protocol.pack_auth_ctrl_cmd(protocol.CMD_RESUME, 1, key), cli_addr)
+        time.sleep(0.08)
+        assert st.snapshot().muted is True  # seq=1 replay rejected
+
+        rx_sock.sendto(protocol.pack_auth_ctrl_cmd(protocol.CMD_RESUME, 2, key), cli_addr)
+        deadline = time.monotonic() + 1.0
+        while st.snapshot().muted and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert st.snapshot().muted is False
+    finally:
+        st.stop()
+        rx_sock.close()
+        rx_t.join(timeout=1.0)
 
 
 if __name__ == "__main__":

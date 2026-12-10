@@ -49,18 +49,27 @@ Name: "{autodesktop}\PhoneMic Receiver"; Filename: "{app}\{#AppExe}"; Tasks: des
 [Run]
 ; Inbound firewall rules, same names the app itself checks for (so "Fix firewall" never has to be pressed).
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver (UDP {#AppPort})"""; Flags: runhidden; StatusMsg: "Configuring Windows Firewall..."
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver (UDP {#AppPort})"" dir=in action=allow protocol=UDP localport={#AppPort} profile=any enable=yes"; Flags: runhidden; StatusMsg: "Configuring Windows Firewall..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver (UDP {#AppPort}) Public"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver (UDP {#AppPort})"" dir=in action=allow protocol=UDP localport={#AppPort} profile=private,domain enable=yes"; Flags: runhidden; StatusMsg: "Configuring Windows Firewall..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver (UDP {#AppPort}) Public"" dir=in action=allow protocol=UDP localport={#AppPort} profile=public remoteip=LocalSubnet,192.168.42.0/24,192.168.137.0/24 enable=yes"; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver (TCP {#AppPort})"""; Flags: runhidden
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver (TCP {#AppPort})"" dir=in action=allow protocol=TCP localport={#AppPort} profile=any enable=yes"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver (TCP {#AppPort}) Public"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver (TCP {#AppPort})"" dir=in action=allow protocol=TCP localport={#AppPort} profile=private,domain enable=yes"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver (TCP {#AppPort}) Public"" dir=in action=allow protocol=TCP localport={#AppPort} profile=public remoteip=LocalSubnet,192.168.42.0/24,192.168.137.0/24 enable=yes"; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver App"""; Flags: runhidden
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver App"" dir=in action=allow program=""{app}\{#AppExe}"" profile=any enable=yes"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver App Public"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver App"" dir=in action=allow program=""{app}\{#AppExe}"" profile=private,domain enable=yes"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""PhoneMic Receiver App Public"" dir=in action=allow program=""{app}\{#AppExe}"" profile=public remoteip=LocalSubnet,192.168.42.0/24,192.168.137.0/24 enable=yes"; Flags: runhidden
 Filename: "{app}\{#AppExe}"; Description: "Start PhoneMic Receiver"; Flags: nowait postinstall skipifsilent
 Filename: "https://vb-audio.com/Cable/"; Description: "Open the VB-CABLE download page (free; lets Discord, OBS and others use your phone as a microphone)"; Flags: shellexec postinstall skipifsilent unchecked
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver (UDP {#AppPort})"""; Flags: runhidden; RunOnceId: "FirewallUdp"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver (UDP {#AppPort}) Public"""; Flags: runhidden; RunOnceId: "FirewallUdpPublic"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver (TCP {#AppPort})"""; Flags: runhidden; RunOnceId: "FirewallTcp"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver (TCP {#AppPort}) Public"""; Flags: runhidden; RunOnceId: "FirewallTcpPublic"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver App"""; Flags: runhidden; RunOnceId: "FirewallApp"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""PhoneMic Receiver App Public"""; Flags: runhidden; RunOnceId: "FirewallAppPublic"
 
 [Code]
 function InitializeUninstall(): Boolean;

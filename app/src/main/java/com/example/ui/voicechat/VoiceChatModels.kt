@@ -51,7 +51,10 @@ data class VoiceChatDiscoveredRoom(
     val port: Int,
     val peerCount: Int = 1,
     val rttMs: Int = 0,
-    val hostPlatform: VoiceChatPlatform = VoiceChatPlatform.ANDROID
+    val hostPlatform: VoiceChatPlatform = VoiceChatPlatform.ANDROID,
+    val protoVersion: Int = 1,
+    val kdfSalt: String = "",
+    val kdfIter: Int = 10_000
 )
 
 @Immutable

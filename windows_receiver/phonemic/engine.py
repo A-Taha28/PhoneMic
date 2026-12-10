@@ -26,7 +26,9 @@ from .const import (VERSION, FRAME, FRAME_MS, SAMPLE_RATE, PACKET_MAGIC, PACKET_
                     FMT_PCM_16, FMT_PCM_8, FMT_PCM_24, FMT_PCM_FLOAT32, FMT_BYTES_PER_SAMPLE,
                     DISCOVERY_PROBE, DISCOVERY_REPLY, CMD_PAUSE, CMD_RESUME, SIO_UDP_CONNRESET)
 from .dsp import AudioProcessor
-from .wire import MAGIC_U32_TO_RATE, MAGIC_EXT_U32, PM04_HEADER_BYTES, parse_pm04_header, TcpStreamParser
+from .wire import (MAGIC_U32_TO_RATE, MAGIC_EXT_U32, MAGIC_AUTH_U32, PM04_HEADER_BYTES, PM05_HEADER_BYTES,
+                   STREAM_KEY_BYTES, StreamReplayGuard, TcpStreamParser, decode_stream_key,
+                   pack_auth_cmd, parse_pm04_header, verify_pm05_packet)
 
 try:                                    # PortAudio missing raises OSError, not ImportError
     import sounddevice as _sd
@@ -123,13 +125,14 @@ def _is_digital_silence(pcm, fmt_code: int = FMT_PCM_16) -> bool:
 
 
 class ClientSession:
-    def __init__(self, addr, transport, sample_rate, jb, channels=1, fmt_code=FMT_PCM_16):
+    def __init__(self, addr, transport, sample_rate, jb, channels=1, fmt_code=FMT_PCM_16, authenticated=False):
         self.addr = addr
         self.ip = addr[0]
         self.transport = transport
         self.sample_rate = sample_rate
         self.channels = channels
         self.fmt_code = fmt_code
+        self.authenticated = bool(authenticated)
         self.jb = jb
         self.last_seen = time.monotonic()
         self.last_seq = None
@@ -738,6 +741,8 @@ class NetServer:
     """UDP + TCP listeners and the discovery beacon. Threads only parse and hand packets to the Receiver."""
 
     MAX_TCP_CLIENTS = 8
+    MAX_TCP_PER_IP = 3
+    TCP_FIRST_FRAME_TIMEOUT_S = 3.0
 
     def __init__(self, receiver):
         self.rx = receiver
@@ -747,8 +752,13 @@ class NetServer:
         self.tcp_server = None
         self._tcp_lock = threading.Lock()
         self._tcp_clients = {}
+        self._tcp_auth = {}
         self._tcp_threads = []
         self._reply_cache = {}
+        self._replay_guard = StreamReplayGuard()
+        self._ctrl_lock = threading.Lock()
+        self._tx_ctrl_seq = 0
+        self._auth_warn_t = 0.0
         self.udp_error = ""
         self.tcp_error = ""
         self.threads = []
@@ -802,11 +812,23 @@ class NetServer:
     def _cfg(self):
         return self.rx.config.data["network"]
 
+    def _auth_settings(self):
+        cfg = self._cfg()
+        req = bool(cfg.get("require_auth", False))
+        key_bytes = decode_stream_key(cfg.get("stream_key", ""))
+        return req, key_bytes
+
+    def _warn_unauthenticated(self, src_ip: str, reason: str):
+        now = time.monotonic()
+        if now - self._auth_warn_t >= 3.0:
+            self._auth_warn_t = now
+            self.rx.log.warn(f"Rejected unauthenticated audio from {src_ip}: {reason}")
+
     def _make_socket(self, kind):
         s = socket.socket(socket.AF_INET, kind)
         if system.IS_WIN and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)   # fail loudly if the port is taken
-        else:
+        elif kind == socket.SOCK_STREAM:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         return s
 
@@ -854,8 +876,53 @@ class NetServer:
     def _handle_datagram(self, sock, buf, n, addr):
         if n < 4:
             return
+        head_end = min(n, 32)
+        if (
+            buf.find(b"PMD", 0, 3) == 0
+            or buf.find(DISCOVERY_PROBE, 0, head_end) != -1
+            or buf.find(b"PMD0", 0, head_end) != -1
+        ):
+            ip = self.rx.netinfo.matching_ip(addr[0])
+            reply = self._reply_cache.get(ip)
+            if reply is None:
+                reply = DISCOVERY_REPLY + f" {VERSION} {ip}".encode("ascii")
+                self._reply_cache[ip] = reply
+            sock.sendto(reply, addr)
+            return
+
+        require_auth, key_bytes = self._auth_settings()
         if n >= 8:
             magic_u32, seq = struct.unpack_from(">II", buf, 0)
+            if magic_u32 == MAGIC_AUTH_U32:
+                if len(key_bytes) != STREAM_KEY_BYTES or n < PM05_HEADER_BYTES:
+                    return
+                mv = memoryview(buf)
+                try:
+                    verified = verify_pm05_packet(mv[:n], key_bytes)
+                finally:
+                    mv.release()
+                if verified is None:
+                    self._warn_unauthenticated(addr[0], "invalid PM05 signature")
+                    return
+                epoch, seq_v, sr, ch, fmt_code, pcm = verified
+                if not self._replay_guard.accept(epoch, seq_v):
+                    return
+                self.rx.on_packet(
+                    seq_v,
+                    pcm,
+                    addr,
+                    "UDP",
+                    sample_rate=sr,
+                    channels=ch,
+                    fmt_code=fmt_code,
+                    authenticated=True,
+                )
+                return
+
+            if require_auth:
+                self._warn_unauthenticated(addr[0], "authentication required")
+                return
+
             sr = MAGIC_U32_TO_RATE.get(magic_u32)
             if sr is not None:
                 pcm_end = n - ((n - 8) & 1)
@@ -885,18 +952,9 @@ class NetServer:
                         else:
                             self.rx.on_packet(seq, pcm, addr, "UDP", sample_rate=sr, channels=ch, fmt_code=fmt_code)
                     return
-        head_end = min(n, 32)
-        if (
-            buf.find(b"PMD", 0, 3) == 0
-            or buf.find(DISCOVERY_PROBE, 0, head_end) != -1
-            or buf.find(b"PMD0", 0, head_end) != -1
-        ):
-            ip = self.rx.netinfo.matching_ip(addr[0])
-            reply = self._reply_cache.get(ip)
-            if reply is None:
-                reply = DISCOVERY_REPLY + f" {VERSION} {ip}".encode("ascii")
-                self._reply_cache[ip] = reply
-            sock.sendto(reply, addr)
+
+        if require_auth:
+            self._warn_unauthenticated(addr[0], "authentication required")
             return
         if self._cfg()["accept_raw"] and n >= 480 and (n & 1) == 0:
             mv = memoryview(buf)
@@ -938,6 +996,14 @@ class NetServer:
                     except Exception:
                         pass
                     continue
+                same_ip_count = sum(1 for a in self._tcp_clients if a[0] == addr[0])
+                if same_ip_count >= self.MAX_TCP_PER_IP:
+                    rx.log.warn(f"Rejecting TCP connection from {addr[0]}: per-IP cap ({self.MAX_TCP_PER_IP}) reached")
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
                 self._tcp_clients[addr] = conn
                 worker = threading.Thread(
                     target=self._tcp_client_loop,
@@ -951,7 +1017,8 @@ class NetServer:
     def _tcp_client_loop(self, gen, conn, addr):
         rx = self.rx
         default_rate = self._cfg().get("raw_tcp_rate", 48000)
-        parser = TcpStreamParser(default_rate=default_rate)
+        require_auth, key_bytes = self._auth_settings()
+        parser = TcpStreamParser(default_rate=default_rate, stream_key=key_bytes, require_auth=require_auth)
         buf = bytearray(8192)
         mv = memoryview(buf)
         try:
@@ -959,11 +1026,16 @@ class NetServer:
             conn.settimeout(0.5)
             rx.log.info(f"TCP connection from {addr[0]}:{addr[1]}")
             idle = 0.0
+            got_valid_frame = False
+            first_frame_deadline = time.monotonic() + self.TCP_FIRST_FRAME_TIMEOUT_S
             while gen == self.gen:
                 try:
                     n = conn.recv_into(buf)
                 except socket.timeout:
                     idle += 0.5
+                    if not got_valid_frame and time.monotonic() >= first_frame_deadline:
+                        rx.log.warn(f"TCP client {addr[0]} sent no valid audio frame before deadline")
+                        break
                     if idle >= 2.0:
                         rx.log.warn(f"TCP client {addr[0]} timed out after {idle:.1f}s of silence")
                         break
@@ -976,11 +1048,31 @@ class NetServer:
                 except (BufferError, ValueError) as exc:
                     rx.log.warn(f"Closing invalid TCP stream from {addr[0]}: {exc}")
                     break
-                for seq, frame_pcm, sr, ch, fmt_code in frames:
-                    if ch == 1 and fmt_code == FMT_PCM_16:
-                        rx.on_packet(seq, frame_pcm, addr, "TCP", sample_rate=sr)
-                    else:
-                        rx.on_packet(seq, frame_pcm, addr, "TCP", sample_rate=sr, channels=ch, fmt_code=fmt_code)
+                if parser.authenticated:
+                    with self._tcp_lock:
+                        self._tcp_auth[addr] = True
+                if frames:
+                    got_valid_frame = True
+                elif not got_valid_frame and time.monotonic() >= first_frame_deadline:
+                    rx.log.warn(f"Closing TCP client {addr[0]}: no valid audio frame received in time")
+                    break
+                epochs = parser.last_epochs
+                for idx, (seq, frame_pcm, sr, ch, fmt_code) in enumerate(frames):
+                    ep = epochs[idx] if idx < len(epochs) else 0
+                    if ep != 0 and not self._replay_guard.accept(ep, seq):
+                        rx.log.warn(f"Closing replayed TCP PM05 stream from {addr[0]}")
+                        return
+                    is_auth = bool(parser.authenticated and ep != 0)
+                    rx.on_packet(
+                        seq,
+                        frame_pcm,
+                        addr,
+                        "TCP",
+                        sample_rate=sr,
+                        channels=ch,
+                        fmt_code=fmt_code,
+                        authenticated=is_auth,
+                    )
         except OSError:
             pass
         finally:
@@ -988,6 +1080,7 @@ class NetServer:
             with self._tcp_lock:
                 if self._tcp_clients.get(addr) is conn:
                     del self._tcp_clients[addr]
+                self._tcp_auth.pop(addr, None)
             try:
                 conn.close()
             except Exception:
@@ -1032,25 +1125,55 @@ class NetServer:
                 time.sleep(0.1)
         sock.close()
 
+    def _next_auth_cmd(self, cmd: bytes, key_bytes: bytes) -> bytes:
+        with self._ctrl_lock:
+            self._tx_ctrl_seq += 1
+            seq = self._tx_ctrl_seq
+        return pack_auth_cmd(cmd, seq, key_bytes)
+
     def send_control(self, cmd, addr, transport):
         sent = False
+        require_auth, key_bytes = self._auth_settings()
+        has_key = len(key_bytes) == STREAM_KEY_BYTES
+        addr_auth = False
+        if addr is not None:
+            with self.rx._clients_lock:
+                sess = self.rx.client_streams.get(addr)
+                if sess is not None:
+                    addr_auth = bool(sess.authenticated)
+        signed_pkt = None
+        if has_key and (require_auth or addr_auth):
+            signed_pkt = self._next_auth_cmd(cmd, key_bytes)
+
         if self.udp is not None and addr and "UDP" in transport:
-            try:
-                self.udp.sendto(cmd, addr)
-                sent = True
-            except Exception:
-                pass
+            if not require_auth or signed_pkt is not None:
+                pkt = signed_pkt if (signed_pkt is not None and (require_auth or addr_auth)) else cmd
+                try:
+                    self.udp.sendto(pkt, addr)
+                    sent = True
+                except Exception:
+                    pass
         with self._tcp_lock:
-            conns = list(self._tcp_clients.items())
+            conns = [(a, c, bool(self._tcp_auth.get(a, False))) for a, c in self._tcp_clients.items()]
         if conns:
             locked = bool(self._cfg().get("lock_client", False))
             if locked and addr is not None:
-                targets = [c for a, c in conns if a == addr] or [c for a, c in conns if a[0] == addr[0]]
+                targets = [item for item in conns if item[0] == addr] or [item for item in conns if item[0][0] == addr[0]]
             else:
-                targets = [c for _, c in conns]
-            for c in targets:
+                targets = conns
+            for _a, c, is_auth in targets:
+                if require_auth and not has_key:
+                    continue
+                if require_auth or is_auth:
+                    if not has_key:
+                        continue
+                    if signed_pkt is None:
+                        signed_pkt = self._next_auth_cmd(cmd, key_bytes)
+                    pkt = signed_pkt
+                else:
+                    pkt = cmd
                 try:
-                    c.sendall(cmd)
+                    c.sendall(pkt)
                     sent = True
                 except Exception:
                     pass
@@ -1586,7 +1709,7 @@ class Receiver:
             return x[:FRAME]
         return x
 
-    def on_packet(self, seq, pcm, addr, transport, sample_rate=48000, channels=1, fmt_code=FMT_PCM_16):
+    def on_packet(self, seq, pcm, addr, transport, sample_rate=48000, channels=1, fmt_code=FMT_PCM_16, authenticated=False):
         now = time.monotonic()
         st = self.stats
         ip = addr[0]
@@ -1603,9 +1726,7 @@ class Receiver:
                 self.log.warn(f"Ignoring audio from {ip}: already receiving from {self.client_ip}")
             return
 
-        self.client_sample_rate = sample_rate
-        self.client_channels = 2 if channels == 2 else 1
-        self.client_fmt_code = fmt_code
+        ch_norm = 2 if channels == 2 else 1
 
         with self._clients_lock:
             session = self.client_streams.get(addr)
@@ -1624,16 +1745,25 @@ class Receiver:
                 else:
                     jb = JitterBuffer(audio_cfg["jitter_ms"], audio_cfg["adaptive_jitter"])
                     jb.set_limits(audio_cfg["adaptive_max_ms"], audio_cfg["drift_correction"])
-                session = ClientSession(addr, transport, sample_rate, jb, channels=self.client_channels, fmt_code=fmt_code)
+                session = ClientSession(
+                    addr,
+                    transport,
+                    sample_rate,
+                    jb,
+                    channels=ch_norm,
+                    fmt_code=fmt_code,
+                    authenticated=authenticated,
+                )
                 self.client_streams[addr] = session
                 total = len(self.client_streams)
                 if total > 1:
                     self.log.info(f"Additional phone connected: {ip} ({sample_rate // 1000}kHz) [Total: {total} devices]")
             else:
                 session.sample_rate = sample_rate
-                session.channels = self.client_channels
+                session.channels = ch_norm
                 session.fmt_code = fmt_code
                 session.transport = transport
+                session.authenticated = bool(authenticated)
                 session.last_seen = now
 
             is_new_primary = not alive or not self.client_ip
@@ -1651,6 +1781,7 @@ class Receiver:
                     session.jb.reset()
                     self._transfer_jb_state(session.jb, self.jb)
                     session.jb = self.jb
+            is_primary_session = is_new_primary or (session.jb is self.jb)
 
             # Single push to this session's JitterBuffer (primary session owns self.jb directly).
             # Sparse digital-silence keepalives during mute/pause keep session alive without waking an idle buffer.
@@ -1667,6 +1798,9 @@ class Receiver:
         if is_new_primary:
             first = st.last_packet == 0 or ip != self.client_ip
             self.client_ip, self.client_addr, self.transport = ip, addr, transport
+            self.client_sample_rate = sample_rate
+            self.client_channels = ch_norm
+            self.client_fmt_code = fmt_code
             ignored = st.ignored
             st.reset_session()
             st.ignored = ignored
@@ -1675,6 +1809,10 @@ class Receiver:
             self.log.info(f"{'Phone connected' if first else 'Stream resumed'}: {ip} via {transport} ({sample_rate // 1000}kHz)")
         elif ip == self.client_ip:
             self.client_addr, self.transport = addr, transport
+            if is_primary_session:
+                self.client_sample_rate = sample_rate
+                self.client_channels = ch_norm
+                self.client_fmt_code = fmt_code
 
         st.packets += 1
         st.bytes += len(pcm)

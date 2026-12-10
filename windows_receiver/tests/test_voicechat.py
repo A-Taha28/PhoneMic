@@ -11,21 +11,41 @@ import types
 import _path  # noqa: F401
 import fake_tk; fake_tk.install()
 
-from phonemic.const import VC_FRAME_BYTES, VC_FRAME_SAMPLES, VC_MAGIC_JOIN
+from phonemic.const import (
+    VC_FRAME_BYTES,
+    VC_FRAME_SAMPLES,
+    VC_MAGIC_JOIN,
+    VC_MAGIC_LEAVE,
+    VC_MAGIC_PEER_SYNC,
+)
 from phonemic.voicechat import (
+    AUDIO_FLAG_AUTH_MAC,
     DiscoveredRoom,
     PeerJitterBuffer,
+    VC_KDF_ITERATIONS,
+    VC_PROTO_VERSION,
     VoiceChatManager,
+    _hmac_tag16,
+    canonical_pmvl_host,
+    canonical_pmvp_client,
+    canonical_pmvp_host,
     current_platform_id,
     decode_vc_audio_to_16k_mono,
+    derive_room_token,
+    derive_vc_master_key,
+    derive_vc_session_key,
     discover_rooms,
     encode_ctrl_packet,
     make_password_proof,
+    make_password_proof_v2,
     mix_pcm16_weighted,
     normalize_platform_id,
     pack_vc_audio,
     resample_mono_float,
+    sign_ctrl_payload,
+    strip_vc_audio_mac,
     unpack_vc_audio,
+    verify_vc_audio_mac,
 )
 
 try:
@@ -197,6 +217,8 @@ vc_port = _free_udp_port()
 try:
     ok, msg = host_vc.create_room("pc-lounge", password="pw42", visible=False, port=vc_port)
     assert ok, msg
+    assert len(host_vc._room_token) == 8
+    assert host_vc._room_token != derive_room_token(host_vc._room_id, "pc-lounge", "pw42")
 
     # Wildcard scan must NOT return hidden room
     hidden_hits = discover_rooms(port=vc_port, timeout=0.35, explicit_host="127.0.0.1")
@@ -283,10 +305,226 @@ try:
     assert all(p.peer_id != 777 for p in host_vc.snapshot().peers)
     ext_sock.close()
 
+    # A1: Malformed peer_id values ("x", [1], 1e999) in JOIN/PEER_SYNC/LEAVE must not crash _handle_host_ctrl or _rx_loop
+    for bad_pid in ("x", [1], float("inf")):
+        for bad_magic in (VC_MAGIC_JOIN, VC_MAGIC_PEER_SYNC, VC_MAGIC_LEAVE):
+            bad_payload = {
+                "room_name": "pc-lounge",
+                "room_token": host_vc._room_token.hex(),
+                "proof": make_password_proof("pc-lounge", "pw42", host_vc._host_nonce),
+                "peer_id": bad_pid,
+                "nickname": "BadPayload",
+            }
+            host_vc._handle_host_ctrl(bad_magic, bad_payload, ("127.0.0.1", 55432), time.monotonic())
+    bad_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # 1e999 is valid JSON representing Infinity -> OverflowError in naive int()
+        for raw_json in (
+            '{"room_name":"pc-lounge","room_token":"' + host_vc._room_token.hex() + '","peer_id":"x"}',
+            '{"room_name":"pc-lounge","room_token":"' + host_vc._room_token.hex() + '","peer_id":[1]}',
+            '{"room_name":"pc-lounge","room_token":"' + host_vc._room_token.hex() + '","peer_id":1e999}',
+        ):
+            bad_sock.sendto(VC_MAGIC_LEAVE + raw_json.encode("utf-8"), ("127.0.0.1", vc_port))
+        time.sleep(0.08)
+        rx_thread = next((t for t in host_vc._threads if t.name == "PM-VC-Rx"), None)
+        assert rx_thread is not None and rx_thread.is_alive(), "PM-VC-Rx died on malformed packet"
+    finally:
+        bad_sock.close()
+
     # Mute / deafen toggles
     assert cli_vc.toggle_mute() is True
     assert cli_vc.toggle_deafen() is True
     assert cli_vc.snapshot().muted is True and cli_vc.snapshot().deafened is True
+
+    # A4 & A5: Peer IP pinning, port-change preservation, and cross-IP peer_id collision protection
+    cli_pid_cur = cli_vc.snapshot().self_peer_id
+    cli_addr_cur = ("127.0.0.1", cli_vc._sock.getsockname()[1])
+    cli_tok_hex = host_vc._room_token.hex()
+    # Spoofed PEER_SYNC from a different IP must NOT overwrite cli_vc's stored IP/addr
+    host_vc._handle_host_ctrl(
+        VC_MAGIC_PEER_SYNC,
+        {"room_token": cli_tok_hex, "peer_id": cli_pid_cur, "nickname": "Spoofed"},
+        ("10.20.30.40", 55555),
+        time.monotonic(),
+    )
+    assert host_vc._peers[cli_pid_cur].ip == "127.0.0.1"
+    assert host_vc._peers[cli_pid_cur].addr == cli_addr_cur
+    assert host_vc._peers[cli_pid_cur].nickname != "Spoofed"
+
+    # Same IP changing port (rejoin/NAT rebind) keeps ID and updates port (v2 peer must sign PEER_SYNC with monotonic cseq)
+    cli_skey = cli_vc._session_key
+    assert cli_vc._client_proto_version == VC_PROTO_VERSION and cli_skey
+    new_cli_port = cli_addr_cur[1] + 1 if cli_addr_cur[1] < 65000 else cli_addr_cur[1] - 1
+    # Unsigned PEER_SYNC for a v2 peer must be rejected
+    host_vc._handle_host_ctrl(
+        VC_MAGIC_PEER_SYNC,
+        {"room_token": cli_tok_hex, "peer_id": cli_pid_cur},
+        ("127.0.0.1", new_cli_port),
+        time.monotonic(),
+    )
+    assert host_vc._peers[cli_pid_cur].addr == cli_addr_cur
+    # Signed PEER_SYNC with advancing cseq updates port cleanly
+    rebind_cseq = cli_vc._tx_ctrl_seq + 100
+    rebind_auth = _hmac_tag16(cli_skey, canonical_pmvp_client(cli_tok_hex, cli_pid_cur, rebind_cseq, True, "GuestPC")).hex()
+    host_vc._handle_host_ctrl(
+        VC_MAGIC_PEER_SYNC,
+        {"room_token": cli_tok_hex, "peer_id": cli_pid_cur, "cseq": rebind_cseq, "muted": True, "nickname": "GuestPC", "auth": rebind_auth},
+        ("127.0.0.1", new_cli_port),
+        time.monotonic(),
+    )
+    assert host_vc._peers[cli_pid_cur].addr == ("127.0.0.1", new_cli_port)
+    # Normal rejoin (JOIN) from same IP keeps existing peer_id
+    rejoin_nonce = host_vc._client_nonces.get("127.0.0.1", (host_vc._host_nonce, 0.0))[0]
+    host_vc._handle_host_ctrl(
+        VC_MAGIC_JOIN,
+        {
+            "v": VC_PROTO_VERSION,
+            "room_name": "pc-lounge",
+            "nonce": rejoin_nonce,
+            "proof_v2": make_password_proof_v2(cli_vc._master_key, "pc-lounge", rejoin_nonce),
+            "peer_id": cli_pid_cur,
+            "nickname": "GuestPC",
+            "platform": "linux",
+        },
+        ("127.0.0.1", new_cli_port),
+        time.monotonic(),
+    )
+    assert cli_pid_cur in host_vc._peers and host_vc._peers[cli_pid_cur].addr == ("127.0.0.1", new_cli_port)
+    assert host_vc._peers[cli_pid_cur].proto_version == VC_PROTO_VERSION
+    cli_vc._tx_ctrl_seq = 0
+    # B1: Nonce cache bounds size via expired/oldest eviction rather than wiping recent clients
+    from phonemic.const import VC_MAGIC_DISCOVER
+    t_base = time.monotonic()
+    for idx in range(250):
+        host_vc._handle_host_ctrl(VC_MAGIC_DISCOVER, {"room_name": "pc-lounge"}, (f"10.10.0.{idx + 1}", 50000), t_base + idx * 0.001)
+    host_vc._handle_host_ctrl(VC_MAGIC_DISCOVER, {"room_name": "pc-lounge"}, ("10.20.0.99", 50000), t_base + 1.0)
+    for idx in range(20):
+        host_vc._handle_host_ctrl(VC_MAGIC_DISCOVER, {"room_name": "pc-lounge"}, (f"10.30.0.{idx + 1}", 50000), t_base + 2.0 + idx * 0.001)
+    assert "10.20.0.99" in host_vc._client_nonces and len(host_vc._client_nonces) <= 256
+    # Restore real cli_vc port via signed PEER_SYNC
+    restore_auth = _hmac_tag16(cli_skey, canonical_pmvp_client(cli_tok_hex, cli_pid_cur, 1, True, "GuestPC")).hex()
+    host_vc._handle_host_ctrl(
+        VC_MAGIC_PEER_SYNC,
+        {"room_token": cli_tok_hex, "peer_id": cli_pid_cur, "cseq": 1, "muted": True, "nickname": "GuestPC", "auth": restore_auth},
+        cli_addr_cur,
+        time.monotonic(),
+    )
+
+    # A5: Colliding peer_id from a DIFFERENT IP must NOT hijack existing peer, and assigns a new random ID
+    hijack_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    hijack_sock.bind(("127.0.0.1", 0))
+    try:
+        from phonemic.voicechat import decode_ctrl_packet, VC_MAGIC_JOIN_ACK, _PeerRecord
+        # Register a non-loopback peer holding ID 9901
+        with host_vc._lock:
+            host_vc._peers[9901] = _PeerRecord(
+                peer_id=9901,
+                nickname="OriginalPeer",
+                device_model="Pixel",
+                platform="android",
+                ip="10.99.88.77",
+                addr=("10.99.88.77", 45000),
+                is_host=False,
+                last_seen=time.monotonic(),
+            )
+        # Now a loopback peer (different IP: 127.0.0.1) attempts JOIN claiming peer_id=9901
+        hijack_room = discover_rooms(port=vc_port, timeout=0.45, explicit_host="127.0.0.1")[0]
+        hijack_join = encode_ctrl_packet(
+            VC_MAGIC_JOIN,
+            {
+                "room_name": "pc-lounge",
+                "proof": make_password_proof("pc-lounge", "pw42", hijack_room.nonce),
+                "peer_id": 9901,
+                "nickname": "NewLoopbackPeer",
+                "platform": "windows",
+            },
+        )
+        hijack_sock.settimeout(1.0)
+        hijack_sock.sendto(hijack_join, ("127.0.0.1", vc_port))
+        ack_raw, _ = hijack_sock.recvfrom(8192)
+        parsed_ack = decode_ctrl_packet(ack_raw)
+        assert parsed_ack and parsed_ack[0] == VC_MAGIC_JOIN_ACK
+        ack_payload = parsed_ack[1]
+        assert ack_payload["ok"] is True
+        reassigned_id = int(ack_payload.get("peer_id") or 0)
+        assert reassigned_id > 1 and reassigned_id != 9901, reassigned_id
+        # Original peer 9901 must remain untouched
+        assert host_vc._peers[9901].nickname == "OriginalPeer"
+        assert host_vc._peers[9901].ip == "10.99.88.77"
+        assert host_vc._peers[reassigned_id].nickname == "NewLoopbackPeer"
+        # Clean up synthetic peer 9901 and reassigned peer
+        with host_vc._lock:
+            host_vc._peers.pop(9901, None)
+            host_vc._peers.pop(reassigned_id, None)
+    finally:
+        hijack_sock.close()
+
+    # Verify VoiceChatManager client join_room adopts host-reassigned peer_id from JOIN_ACK
+    import phonemic.voicechat as vc_mod
+    d_re = tempfile.mkdtemp()
+    cfg_re = ConfigManager(os.path.join(d_re, "re.json"))
+    cfg_re.data["voicechat"]["nickname"] = "ReassignedClient"
+    re_cli = VoiceChatManager(cfg_re, sd_module=fake_sd)
+    with host_vc._lock:
+        host_vc._peers[5555] = _PeerRecord(
+            peer_id=5555, nickname="HeldByOtherIP", device_model="PC",
+            platform="linux", ip="10.88.77.66", addr=("10.88.77.66", 45001),
+            is_host=False, last_seen=time.monotonic(),
+        )
+    orig_randbits = vc_mod.secrets.randbits
+    try:
+        seq_ids = iter([5555, 778899])
+        vc_mod.secrets.randbits = lambda bits: next(seq_ids, orig_randbits(bits))
+        ok_ra, msg_ra = re_cli.join_room("pc-lounge", password="pw42", explicit_host="127.0.0.1", port=vc_port)
+        assert ok_ra, msg_ra
+        snap_ra = re_cli.snapshot()
+        assert snap_ra.self_peer_id == 778899, snap_ra.self_peer_id
+        assert any(p.is_self and p.peer_id == 778899 for p in snap_ra.peers)
+    finally:
+        vc_mod.secrets.randbits = orig_randbits
+        re_cli.shutdown()
+        with host_vc._lock:
+            host_vc._peers.pop(5555, None)
+            host_vc._peers.pop(778899, None)
+
+    # A3: Forged LEAVE from non-host port/IP or mismatched room_id/token must NOT disconnect client
+    forged_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        forged_sock.sendto(encode_ctrl_packet(VC_MAGIC_LEAVE, {"reason": "forged!"}), cli_vc._sock.getsockname())
+        time.sleep(0.06)
+        assert cli_vc.snapshot().in_room is True, "Client disconnected on forged LEAVE from wrong source port"
+    finally:
+        forged_sock.close()
+
+    # Forged LEAVE sent even from same socket address if room_id or room_token disagrees must also be ignored
+    cli_dst = cli_vc._sock.getsockname()
+    host_vc._sock.sendto(
+        encode_ctrl_packet(VC_MAGIC_LEAVE, {"room_id": "wrong-room", "reason": "bad-id"}),
+        cli_dst,
+    )
+    host_vc._sock.sendto(
+        encode_ctrl_packet(VC_MAGIC_LEAVE, {"room_token": "0000000000000000", "reason": "bad-tok"}),
+        cli_dst,
+    )
+    time.sleep(0.06)
+    assert cli_vc.snapshot().in_room is True, "Client disconnected on LEAVE with mismatched room_id/room_token"
+
+    # Real host kick still disconnects cli_vc
+    cli_pid = cli_vc.snapshot().self_peer_id
+    assert host_vc.kick_peer(cli_pid, reason="Kicked in test") is True
+    deadline = time.monotonic() + 1.5
+    while cli_vc.snapshot().in_room and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert cli_vc.snapshot().in_room is False and "Kicked in test" in cli_vc.snapshot().status_text
+
+    # Rejoin and verify real host close still disconnects client
+    ok_rejoin, msg_rejoin = cli_vc.join_room("pc-lounge", password="pw42", explicit_host="127.0.0.1", port=vc_port)
+    assert ok_rejoin, msg_rejoin
+    host_vc.leave_room()
+    deadline = time.monotonic() + 1.5
+    while cli_vc.snapshot().in_room and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert cli_vc.snapshot().in_room is False
 finally:
     cli_vc.shutdown()
     host_vc.shutdown()
@@ -497,3 +735,127 @@ try:
 finally:
     app.on_close()
 print("   PASS vc_gui_page_and_platform_badges")
+
+
+# 4. C1 Security: PBKDF2 KAT vectors, single-use nonce + retry_auth recovery, PMVA/PMVP/PMVL MAC + cseq replay & v1<->v2 relay
+kat_mk = derive_vc_master_key("room-kat", "pw-kat-123", "0123456789abcdef", 10000)
+assert kat_mk.hex() == "88b40ac61edd6cde6455d147583cb5a1c78cd8676787226e9c7f050a0b567adb"
+assert make_password_proof_v2(kat_mk, "room-kat", "fedcba9876543210") == "c158638929b217f5c40188c9ca5dea68a25d3bac695b5cf8d5da65ab4ebe3300"
+kat_tok = bytes.fromhex("a1b2c3d4e5f60708")
+kat_sk = derive_vc_session_key(kat_mk, kat_tok)
+assert kat_sk.hex() == "e871476928a8cf7dc3a0fb63af8e9ef3c9aee193de2020f23e17dcc6a31600f6"
+kat_pkt = pack_vc_audio(kat_tok, 42, 7, b"\x01\x02\x03\x04", session_key=kat_sk)
+assert kat_pkt[-16:].hex() == "afddab7c8894e1a71ea581eb71ca485b"
+assert verify_vc_audio_mac(kat_pkt, kat_sk) is True
+assert verify_vc_audio_mac(kat_pkt[:-1] + bytes([kat_pkt[-1] ^ 0xFF]), kat_sk) is False
+assert unpack_vc_audio(kat_pkt)[6] == b"\x01\x02\x03\x04"
+assert strip_vc_audio_mac(kat_pkt)[-4:] == b"\x01\x02\x03\x04"
+assert _hmac_tag16(kat_sk, canonical_pmvp_client("a1b2c3d4e5f60708", 42, 3, False, "Ali")).hex() == "aea41fd3f1dc253e39ef31e4067e51e6"
+assert _hmac_tag16(kat_sk, canonical_pmvp_host("rm1", 5, True, [{"peer_id": 1}, {"peer_id": 42}], 42)).hex() == "df26cfec6bb52ddbd6081903b818562a"
+assert _hmac_tag16(kat_sk, canonical_pmvl_host("rm1", 6, 42, True, "kicked!")).hex() == "fed55f7fd9042edbe8d1842db356a256"
+
+d_c1 = tempfile.mkdtemp()
+cfg_h1 = ConfigManager(os.path.join(d_c1, "h1.json"))
+cfg_c1 = ConfigManager(os.path.join(d_c1, "c1.json"))
+h1 = VoiceChatManager(cfg_h1, sd_module=fake_sd)
+c1 = VoiceChatManager(cfg_c1, sd_module=fake_sd)
+p_c1 = _free_udp_port()
+try:
+    ok_h, msg_h = h1.create_room("c1-vault", password="top-secret-pass", visible=True, port=p_c1)
+    assert ok_h, msg_h
+    rooms_c1 = discover_rooms(port=p_c1, timeout=0.5, explicit_host="127.0.0.1")
+    assert len(rooms_c1) == 1 and rooms_c1[0].proto_version == 2 and rooms_c1[0].kdf_salt and rooms_c1[0].kdf_iter == VC_KDF_ITERATIONS
+
+    # Wrong password burns client's nonce; stale-nonce retry_auth recovers transparently on valid join
+    ok_w, _ = c1.join_room("c1-vault", password="wrong", explicit_host="127.0.0.1", port=p_c1, target_room=rooms_c1[0])
+    assert ok_w is False
+    stale_room = DiscoveredRoom(
+        room_id=rooms_c1[0].room_id, room_name=rooms_c1[0].room_name, has_password=True, is_visible=True,
+        nonce="0000deadbeef0000", host_name=rooms_c1[0].host_name, host_device=rooms_c1[0].host_device,
+        host_platform=rooms_c1[0].host_platform, host_ip="127.0.0.1", port=p_c1,
+        proto_version=2, kdf_salt=rooms_c1[0].kdf_salt, kdf_iter=rooms_c1[0].kdf_iter,
+    )
+    ok_ok, msg_ok = c1.join_room("c1-vault", password="top-secret-pass", explicit_host="127.0.0.1", port=p_c1, target_room=stale_room)
+    assert ok_ok, f"retry_auth should have recovered from stale nonce: {msg_ok}"
+
+    # Tampered PMVA audio for v2 peer is dropped; tampered or replayed PMVP/PMVL is dropped
+    c1_pid = c1.snapshot().self_peer_id
+    h1_tok_hex = h1._room_token.hex()
+    bad_audio = bytearray(pack_vc_audio(h1._room_token, c1_pid, 1, f_loud, session_key=c1._session_key))
+    bad_audio[-1] ^= 0xAA
+    assert h1._peers[c1_pid].last_audio_at == 0.0
+    c1._sock.sendto(bytes(bad_audio), ("127.0.0.1", p_c1))
+    time.sleep(0.05)
+    assert h1._peers[c1_pid].last_audio_at == 0.0
+    # Tampered PMVP nickname update is ignored, and stale cseq replay is ignored
+    good_cseq = 500
+    good_pmvp = sign_ctrl_payload(
+        VC_MAGIC_PEER_SYNC,
+        {"room_token": h1_tok_hex, "peer_id": c1_pid, "cseq": good_cseq, "muted": False, "nickname": "LegitNick"},
+        c1._session_key,
+        canonical_pmvp_client(h1_tok_hex, c1_pid, good_cseq, False, "LegitNick"),
+    )
+    c1._sock.sendto(good_pmvp, ("127.0.0.1", p_c1))
+    time.sleep(0.05)
+    assert h1._peers[c1_pid].nickname == "LegitNick"
+    bad_pmvp = encode_ctrl_packet(
+        VC_MAGIC_PEER_SYNC,
+        {"room_token": h1_tok_hex, "peer_id": c1_pid, "cseq": 501, "muted": False, "nickname": "EvilNick", "auth": "00" * 16},
+    )
+    c1._sock.sendto(bad_pmvp, ("127.0.0.1", p_c1))
+    replay_pmvp = sign_ctrl_payload(
+        VC_MAGIC_PEER_SYNC,
+        {"room_token": h1_tok_hex, "peer_id": c1_pid, "cseq": 499, "muted": False, "nickname": "ReplayNick"},
+        c1._session_key,
+        canonical_pmvp_client(h1_tok_hex, c1_pid, 499, False, "ReplayNick"),
+    )
+    c1._sock.sendto(replay_pmvp, ("127.0.0.1", p_c1))
+    time.sleep(0.05)
+    assert h1._peers[c1_pid].nickname == "LegitNick"
+
+    # Mixed v1 <-> v2 relay: legacy v1 peer receives stripped v1 audio (no MAC tail), while v2 client gets signed v2 audio
+    v1_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    v1_sock.bind(("127.0.0.1", 0))
+    v1_sock.settimeout(1.0)
+    try:
+        r_v1 = discover_rooms(port=p_c1, timeout=0.45, explicit_host="127.0.0.1")[0]
+        v1_sock.sendto(encode_ctrl_packet(VC_MAGIC_JOIN, {
+            "room_name": "c1-vault", "proof": make_password_proof("c1-vault", "top-secret-pass", r_v1.nonce),
+            "peer_id": 4444, "nickname": "LegacyV1", "platform": "android",
+        }), ("127.0.0.1", p_c1))
+        # Drain JOIN_ACK + initial sync
+        for _ in range(3):
+            try:
+                ack_raw, _ = v1_sock.recvfrom(4096)
+                if ack_raw.startswith(VC_MAGIC_JOIN_ACK):
+                    break
+            except socket.timeout:
+                break
+        # Drain pending packets on v1_sock, then c1 sends a v2 authenticated audio frame
+        v1_sock.settimeout(0.05)
+        while True:
+            try:
+                v1_sock.recvfrom(4096)
+            except socket.timeout:
+                break
+        v1_sock.settimeout(1.0)
+        v2_audio = pack_vc_audio(h1._room_token, c1_pid, 99, f_loud, session_key=c1._session_key)
+        c1._sock.sendto(v2_audio, ("127.0.0.1", p_c1))
+        relayed = None
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            pkt_r, _ = v1_sock.recvfrom(4096)
+            if pkt_r.startswith(b"PMVA"):
+                relayed = pkt_r
+                break
+        assert relayed is not None
+        dec = unpack_vc_audio(relayed)
+        assert dec is not None and (dec[5] & AUDIO_FLAG_AUTH_MAC) == 0 and dec[6] == f_loud
+        assert len(relayed) == 24 + len(f_loud)
+    finally:
+        v1_sock.close()
+finally:
+    c1.shutdown()
+    h1.shutdown()
+print("   PASS vc_c1_v2_security_and_v1_compat")
+

@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox
 import numpy as np
 
 from . import system, virtual_mic, settings_meta as sm
+from .config import ensure_network_stream_key
 from .const import VERSION, VB_CABLE_URL, CABLE_HINT
 from .widgets import (T, HAS_CTK, ctk, dp, font, MONO_FONT, autowrap, bg_of, lerp_color,
                       FlatButton, Segmented, Combo, Card, StatTile, Toggle, CatPreviewButton,
@@ -20,6 +21,7 @@ from .widgets import (T, HAS_CTK, ctk, dp, font, MONO_FONT, autowrap, bg_of, ler
 from .ui_kit import SettingRow, SettingsCard, PanelHeader, StageList, EQEditor, HotkeyEntry
 from .gui import Page, fmt_time
 from .qr import generate_qr_matrix
+from .wire import build_pairing_uri
 
 GAP = 14
 EQ_FREQS = np.geomspace(20.0, 20000.0, 160)
@@ -681,6 +683,12 @@ class ConnectPage(Page):
             v = label(r, "-", T.TEXT, 10, "bold", bg=T.SURFACE)
             v.pack(side="right")
             self.conn[key] = v
+        auth_row = tk.Frame(self.card_opts.footer, bg=T.SURFACE)
+        auth_row.pack(fill="x", pady=(dp(6), dp(2)))
+        self.auth_status_lbl = label(auth_row, "Stream auth: Open LAN", T.MUTED, 9, bg=T.SURFACE)
+        self.auth_status_lbl.pack(side="left")
+        self.btn_rotate_key = FlatButton(auth_row, "Rotate key", self._rotate_stream_key, style="ghost", size=8, padx=8, pady=3)
+        self.btn_copy_key = FlatButton(auth_row, "Copy key", self._copy_stream_key, style="normal", size=8, padx=8, pady=3)
         FlatButton(self.card_opts.footer, "Reset session", self._reset, style="ghost", size=9).pack(anchor="w", pady=(dp(8), 0))
 
         self.fill_devices()
@@ -815,10 +823,29 @@ class ConnectPage(Page):
         rx.client_ip, rx.client_addr = "", None
         self.app.notify("Connection reset. Waiting for the phone.", "good", 2500)
 
+    def _copy_stream_key(self):
+        net_cfg = self.app.cfg.data["network"]
+        key = ensure_network_stream_key(net_cfg)
+        self.app.cfg.save_soon()
+        self.app.copy(key, "Copied stream key")
+
+    def _rotate_stream_key(self):
+        net_cfg = self.app.cfg.data["network"]
+        ensure_network_stream_key(net_cfg, force_new=True)
+        self.app.cfg.save_soon()
+        self._addr_key = None
+        self._slow_cache = None
+        self.refresh_addresses()
+        self.refresh_slow()
+        self.app.notify("Generated a new stream key. Re-scan the QR code on your phone.", "good", 4000)
+
     def refresh_addresses(self):
         ifaces = self.app.rx.netinfo.get()
-        port = self.app.cfg.data["network"]["port"]
-        key = (tuple((i.category, i.ip) for i in ifaces), port)
+        net_cfg = self.app.cfg.data["network"]
+        port = net_cfg["port"]
+        require_auth = bool(net_cfg.get("require_auth", False))
+        stream_key = ensure_network_stream_key(net_cfg) if require_auth else str(net_cfg.get("stream_key", ""))
+        key = (tuple((i.category, i.ip) for i in ifaces), port, require_auth, stream_key)
         if key == self._addr_key:
             return
         self._addr_key = key
@@ -840,7 +867,7 @@ class ConnectPage(Page):
 
         best_ip = next((i.ip for i in ifaces if i.category in ("Wi-Fi", "USB Tether", "Ethernet")),
                        ifaces[0].ip if ifaces else "192.168.1.100")
-        self._draw_qr(f"phonemic://{best_ip}:{port}?t=UDP")
+        self._draw_qr(build_pairing_uri(best_ip, port, "UDP", stream_key, require_auth))
 
     def _draw_qr(self, payload):
         try:
@@ -880,9 +907,12 @@ class ConnectPage(Page):
         tgt_ms = round(jb.target_ms, 0)
         fx_ms = round(rx.processor.latency_ms, 0)
         tot_ms = round(rx.latency_estimate_ms(), 0)
+        net_cfg = app.cfg.data["network"]
+        req_auth = bool(net_cfg.get("require_auth", False))
+        s_key = str(net_cfg.get("stream_key", ""))
         key = (rx.main.error, rx.main.active, dev_name, dev_api, card_ms, buf_ms, tgt_ms, fx_ms, tot_ms,
                rx.monitoring, rx.client_ip, rx.transport, since_txt, st.packets, net.port,
-               bool(net.udp_error), bool(net.tcp_error), app.fw_state)
+               bool(net.udp_error), bool(net.tcp_error), app.fw_state, req_auth, s_key)
         if key == self._slow_cache:
             return
         self._slow_cache = key
@@ -904,6 +934,16 @@ class ConnectPage(Page):
         self.conn["transport"].configure(text=rx.transport if rx.client_ip else "-")
         self.conn["since"].configure(text=since_txt)
         self.conn["packets"].configure(text=f"{st.packets:,}")
+        if req_auth and s_key:
+            self.auth_status_lbl.configure(text=f"Stream auth: PM05 ({s_key[:6]}...{s_key[-4:]})", fg=T.GOOD)
+            if self.btn_rotate_key.winfo_manager() != "pack":
+                self.btn_rotate_key.pack(side="right", padx=(dp(4), 0))
+            if self.btn_copy_key.winfo_manager() != "pack":
+                self.btn_copy_key.pack(side="right")
+        else:
+            self.auth_status_lbl.configure(text="Stream auth: Open LAN", fg=T.MUTED)
+            self.btn_copy_key.pack_forget()
+            self.btn_rotate_key.pack_forget()
         self.status["udp"].configure(text="Port busy" if net.udp_error else f"Listening :{net.port}", fg=T.BAD if net.udp_error else T.GOOD)
         self.status["tcp"].configure(text="Unavailable" if net.tcp_error else f"Listening :{net.port}", fg=T.WARN if net.tcp_error else T.GOOD)
         fw = app.fw_state
