@@ -101,9 +101,9 @@ def test_receiver_wire_compatibility():
             self.captured = []
             super().__init__(cfg, sd_module=fake_sd, netinfo=StubNetInfo())
 
-        def on_packet(self, seq, pcm, addr, transport, sample_rate=48000):
+        def on_packet(self, seq, pcm, addr, transport, sample_rate=48000, **kwargs):
             self.captured.append((seq, bytes(pcm), addr, transport, sample_rate))
-            super().on_packet(seq, pcm, addr, transport, sample_rate=sample_rate)
+            super().on_packet(seq, pcm, addr, transport, sample_rate=sample_rate, **kwargs)
 
     d = tempfile.mkdtemp()
     cfg = ConfigManager(os.path.join(d, "compat.json"))
