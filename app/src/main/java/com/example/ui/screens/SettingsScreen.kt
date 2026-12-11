@@ -49,7 +49,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
@@ -87,7 +87,6 @@ import com.example.BuildConfig
 import com.example.DeviceProfile
 import com.example.HorizontalNavMode
 import com.example.PhoneMicService
-import com.example.PhoneMicUiState
 import com.example.R
 import com.example.audio.AudioChannelOption
 import com.example.audio.AudioFormatOption
@@ -114,7 +113,27 @@ private data class DropdownChoice<T>(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    uiState: PhoneMicUiState,
+    isRunning: Boolean,
+    autoStartStreaming: Boolean,
+    pushToTalkEnabled: Boolean,
+    autoReconnectEnabled: Boolean,
+    keepScreenAwake: Boolean,
+    isOverlayEnabled: Boolean,
+    transportMode: String,
+    gain: Float,
+    availableMics: List<InputMicDevice>,
+    preferredMicId: Int,
+    micMode: String,
+    sampleRateHz: Int,
+    audioFormat: AudioFormatOption,
+    channels: Int,
+    isDarkMode: Boolean,
+    oledBlackEnabled: Boolean,
+    paletteStyle: AppPaletteStyle,
+    customThemeColorArgb: Long,
+    horizontalNavMode: HorizontalNavMode,
+    visualizerEnabled: Boolean,
+    visualizerStyle: VisualizerStyle,
     onBackToHome: () -> Unit,
     onAutoStartChange: (Boolean) -> Unit,
     onPushToTalkChange: (Boolean) -> Unit,
@@ -141,7 +160,7 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val colors = PhoneMicTheme.colors
-    val audioEditable = !uiState.isRunning
+    val audioEditable = !isRunning
     var showCustomColorDialog by remember { mutableStateOf(false) }
     val onOpenCustomColorPicker = remember { { showCustomColorDialog = true } }
 
@@ -194,12 +213,12 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             SettingsGeneralSection(
-                autoStartStreaming = uiState.autoStartStreaming,
-                pushToTalkEnabled = uiState.pushToTalkEnabled,
-                autoReconnectEnabled = uiState.autoReconnectEnabled,
-                keepScreenAwake = uiState.keepScreenAwake,
-                isOverlayEnabled = uiState.isOverlayEnabled,
-                transportMode = uiState.transportMode,
+                autoStartStreaming = autoStartStreaming,
+                pushToTalkEnabled = pushToTalkEnabled,
+                autoReconnectEnabled = autoReconnectEnabled,
+                keepScreenAwake = keepScreenAwake,
+                isOverlayEnabled = isOverlayEnabled,
+                transportMode = transportMode,
                 audioEditable = audioEditable,
                 onAutoStartChange = onAutoStartChange,
                 onPushToTalkChange = onPushToTalkChange,
@@ -211,13 +230,13 @@ fun SettingsScreen(
 
             SettingsAudioSection(
                 audioEditable = audioEditable,
-                gain = uiState.gain,
-                availableMics = uiState.availableMics,
-                preferredMicId = uiState.preferredMicId,
-                micMode = uiState.micMode,
-                sampleRateHz = uiState.sampleRateHz,
-                audioFormat = uiState.audioFormat,
-                channels = uiState.channels,
+                gain = gain,
+                availableMics = availableMics,
+                preferredMicId = preferredMicId,
+                micMode = micMode,
+                sampleRateHz = sampleRateHz,
+                audioFormat = audioFormat,
+                channels = channels,
                 onGainChange = onGainChange,
                 onRefreshMics = onRefreshMics,
                 onSelectMicDevice = onSelectMicDevice,
@@ -228,13 +247,13 @@ fun SettingsScreen(
             )
 
             SettingsAppearanceSection(
-                isDarkMode = uiState.isDarkMode,
-                oledBlackEnabled = uiState.oledBlackEnabled,
-                paletteStyle = uiState.paletteStyle,
-                customThemeColorArgb = uiState.customThemeColorArgb,
-                horizontalNavMode = uiState.horizontalNavMode,
-                visualizerEnabled = uiState.visualizerEnabled,
-                visualizerStyle = uiState.visualizerStyle,
+                isDarkMode = isDarkMode,
+                oledBlackEnabled = oledBlackEnabled,
+                paletteStyle = paletteStyle,
+                customThemeColorArgb = customThemeColorArgb,
+                horizontalNavMode = horizontalNavMode,
+                visualizerEnabled = visualizerEnabled,
+                visualizerStyle = visualizerStyle,
                 onDarkModeChange = onDarkModeChange,
                 onOledBlackChange = onOledBlackChange,
                 onPaletteStyleChange = onPaletteStyleChange,
@@ -256,7 +275,7 @@ fun SettingsScreen(
 
     if (showCustomColorDialog) {
         CustomThemeColorPickerDialog(
-            initialColorArgb = uiState.customThemeColorArgb,
+            initialColorArgb = customThemeColorArgb,
             onDismiss = { showCustomColorDialog = false },
             onApplyColor = { argb ->
                 onCustomThemeColorChange(argb)
@@ -1144,7 +1163,7 @@ private fun <T> SettingsDropdownField(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = enabled)
+                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = enabled)
                     .testTag(anchorTag)
             )
 

@@ -56,7 +56,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +70,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.DeviceProfile
 import com.example.HorizontalNavMode
 import com.example.MainTab
@@ -79,8 +79,14 @@ import com.example.R
 import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.ReceiverGuideDialog
 import com.example.ui.theme.PhoneMicTheme
+import com.example.ui.voicechat.HomeVoiceChatSummary
+import com.example.ui.voicechat.StatusVoiceChatPeerItem
+import com.example.ui.voicechat.StatusVoiceChatSummary
 import com.example.ui.voicechat.VoiceChatDiscoveredRoom
+import com.example.ui.voicechat.VoiceChatUiState
 import com.example.util.ShareHelper
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 private sealed interface PendingMicAction {
     data object StartPcStream : PendingMicAction
@@ -95,8 +101,7 @@ fun PhoneMicScreen(
     viewModel: PhoneMicViewModel,
     modifier: Modifier = Modifier
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val voiceChatState by viewModel.voiceChatState.collectAsState()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val colors = PhoneMicTheme.colors
 
@@ -425,82 +430,158 @@ fun PhoneMicScreen(
                             .widthIn(max = maxContentWidth)
                     ) {
                         when (uiState.activeTab) {
-                            MainTab.VOICE_CHAT -> VoiceChatScreen(
-                                uiState = voiceChatState,
-                                onLobbyModeSelected = remember(viewModel) { { mode -> viewModel.setVoiceChatLobbyMode(mode) } },
-                                onNicknameSave = remember(viewModel) { { nick -> viewModel.setVoiceChatNickname(nick) } },
-                                onJoinRoomNameChange = remember(viewModel) { { viewModel.setVoiceChatJoinRoomName(it) } },
-                                onJoinPasswordChange = remember(viewModel) { { viewModel.setVoiceChatJoinPassword(it) } },
-                                onMakeRoomNameChange = remember(viewModel) { { viewModel.setVoiceChatMakeRoomName(it) } },
-                                onMakePasswordChange = remember(viewModel) { { viewModel.setVoiceChatMakePassword(it) } },
-                                onMakeRoomVisibleChange = remember(viewModel) { { viewModel.setVoiceChatMakeRoomVisible(it) } },
-                                onToggleDirectHostFields = remember(viewModel) { { viewModel.setVoiceChatShowDirectHostFields(it) } },
-                                onHostIpChange = remember(viewModel) { { viewModel.setVoiceChatHostIp(it) } },
-                                onPortChange = remember(viewModel) { { viewModel.setVoiceChatPort(it) } },
-                                onScanRoomsClick = remember(viewModel) { { viewModel.scanVoiceChatRooms() } },
-                                onCreateRoomClick = remember(context, viewModel, micPermissionLauncher) {
-                                    { runWithMicPermission(PendingMicAction.CreateVcRoom) }
-                                },
-                                onJoinRoomClick = remember(context, viewModel, micPermissionLauncher) {
-                                    { runWithMicPermission(PendingMicAction.JoinVcRoom) }
-                                },
-                                onTapDiscoveredRoom = remember(context, viewModel, micPermissionLauncher) {
-                                    { room -> runWithMicPermission(PendingMicAction.TapVcRoom(room)) }
-                                },
-                                onPromptPasswordChange = remember(viewModel) { { viewModel.setPromptPassword(it) } },
-                                onDismissPasswordPrompt = remember(viewModel) { { viewModel.dismissPasswordPrompt() } },
-                                onSubmitPasswordPrompt = remember(context, viewModel, micPermissionLauncher) {
-                                    { runWithMicPermission(PendingMicAction.SubmitVcPassword) }
-                                },
-                                onActiveRoomVisibleChange = remember(viewModel) { { viewModel.setActiveRoomVisible(it) } },
-                                onToggleMute = remember(viewModel) { { viewModel.toggleVoiceChatMute() } },
-                                onToggleDeafen = remember(viewModel) { { viewModel.toggleVoiceChatDeafen() } },
-                                onLeaveRoomClick = remember(viewModel) { { viewModel.leaveVoiceChatRoom() } },
-                                onTogglePeerMute = remember(viewModel) { { pid -> viewModel.togglePeerLocallyMuted(pid) } },
-                                onPeerVolumeChange = remember(viewModel) { { pid, vol -> viewModel.setPeerLocalVolume(pid, vol) } },
-                                onKickPeer = remember(viewModel) { { pid -> viewModel.kickVoiceChatPeer(pid) } }
-                            )
+                            MainTab.VOICE_CHAT -> {
+                                val voiceChatState by viewModel.voiceChatState.collectAsStateWithLifecycle()
+                                VoiceChatScreen(
+                                    uiState = voiceChatState,
+                                    vcElapsedSecondsFlow = viewModel.vcElapsedSeconds,
+                                    onLobbyModeSelected = remember(viewModel) { { mode -> viewModel.setVoiceChatLobbyMode(mode) } },
+                                    onNicknameSave = remember(viewModel) { { nick -> viewModel.setVoiceChatNickname(nick) } },
+                                    onJoinRoomNameChange = remember(viewModel) { { viewModel.setVoiceChatJoinRoomName(it) } },
+                                    onJoinPasswordChange = remember(viewModel) { { viewModel.setVoiceChatJoinPassword(it) } },
+                                    onMakeRoomNameChange = remember(viewModel) { { viewModel.setVoiceChatMakeRoomName(it) } },
+                                    onMakePasswordChange = remember(viewModel) { { viewModel.setVoiceChatMakePassword(it) } },
+                                    onMakeRoomVisibleChange = remember(viewModel) { { viewModel.setVoiceChatMakeRoomVisible(it) } },
+                                    onToggleDirectHostFields = remember(viewModel) { { viewModel.setVoiceChatShowDirectHostFields(it) } },
+                                    onHostIpChange = remember(viewModel) { { viewModel.setVoiceChatHostIp(it) } },
+                                    onPortChange = remember(viewModel) { { viewModel.setVoiceChatPort(it) } },
+                                    onScanRoomsClick = remember(viewModel) { { viewModel.scanVoiceChatRooms() } },
+                                    onCreateRoomClick = remember(context, viewModel, micPermissionLauncher) {
+                                        { runWithMicPermission(PendingMicAction.CreateVcRoom) }
+                                    },
+                                    onJoinRoomClick = remember(context, viewModel, micPermissionLauncher) {
+                                        { runWithMicPermission(PendingMicAction.JoinVcRoom) }
+                                    },
+                                    onTapDiscoveredRoom = remember(context, viewModel, micPermissionLauncher) {
+                                        { room -> runWithMicPermission(PendingMicAction.TapVcRoom(room)) }
+                                    },
+                                    onPromptPasswordChange = remember(viewModel) { { viewModel.setPromptPassword(it) } },
+                                    onDismissPasswordPrompt = remember(viewModel) { { viewModel.dismissPasswordPrompt() } },
+                                    onSubmitPasswordPrompt = remember(context, viewModel, micPermissionLauncher) {
+                                        { runWithMicPermission(PendingMicAction.SubmitVcPassword) }
+                                    },
+                                    onActiveRoomVisibleChange = remember(viewModel) { { viewModel.setActiveRoomVisible(it) } },
+                                    onToggleMute = remember(viewModel) { { viewModel.toggleVoiceChatMute() } },
+                                    onToggleDeafen = remember(viewModel) { { viewModel.toggleVoiceChatDeafen() } },
+                                    onLeaveRoomClick = remember(viewModel) { { viewModel.leaveVoiceChatRoom() } },
+                                    onTogglePeerMute = remember(viewModel) { { pid -> viewModel.togglePeerLocallyMuted(pid) } },
+                                    onPeerVolumeChange = remember(viewModel) { { pid, vol -> viewModel.setPeerLocalVolume(pid, vol) } },
+                                    onKickPeer = remember(viewModel) { { pid -> viewModel.kickVoiceChatPeer(pid) } }
+                                )
+                            }
 
-                            MainTab.STATUS -> StatusScreen(
-                                uiState = uiState,
-                                voiceChatState = voiceChatState,
-                                selectedMicName = selectedMicName,
-                                onBackToHome = onSelectHome,
-                                onBatteryDismissOrGranted = remember(viewModel) { { viewModel.checkBatteryOptimization() } }
-                            )
+                            MainTab.STATUS -> {
+                                val initialVc = viewModel.voiceChatState.value
+                                val statusVcSummary by remember(viewModel) {
+                                    viewModel.voiceChatState
+                                        .map(::toStatusVoiceChatSummary)
+                                        .distinctUntilChanged()
+                                }.collectAsStateWithLifecycle(initialValue = toStatusVoiceChatSummary(initialVc))
 
-                            MainTab.HOME -> HomeScreen(
-                                uiState = uiState,
-                                voiceChatState = voiceChatState,
-                                visualizerSnapshotFlow = viewModel.visualizerSnapshot,
-                                isValidIp = remember(uiState.ip) { viewModel.isValidIp(uiState.ip) },
-                                isValidPort = remember(uiState.port) { viewModel.isValidPort(uiState.port) },
-                                onOpenStatus = onSelectStatus,
-                                onToggleTheme = onToggleDarkMode,
-                                onRequestMicPermission = onRequestMicPermission,
-                                onConnectionModeSelected = remember(viewModel) { { mode -> viewModel.setConnectionMode(mode) } },
-                                onQrCodeClick = onQrCodeClick,
-                                onIpChange = remember(viewModel) { { viewModel.setIp(it) } },
-                                onPortChange = remember(viewModel) { { viewModel.setPort(it) } },
-                                onScanClick = onScanClick,
-                                onTransportModeSelected = remember(viewModel) { { viewModel.setTransportMode(it) } },
-                                onPttToggleChange = remember(viewModel) { { viewModel.setPushToTalkEnabled(it) } },
-                                onPttPressChange = remember(viewModel) { { viewModel.setPttPressed(it) } },
-                                onVisualizerEnabledChange = remember(viewModel) { { viewModel.setVisualizerEnabled(it) } },
-                                onStartClick = onStartClick,
-                                onStopClick = onStopClick,
-                                onPauseClick = onPauseClick,
-                                onOpenVoiceChat = onSelectVoiceChat,
-                                onVoiceChatToggleMute = remember(viewModel) { { viewModel.toggleVoiceChatMute() } },
-                                onVoiceChatToggleDeafen = remember(viewModel) { { viewModel.toggleVoiceChatDeafen() } },
-                                onVoiceChatLeaveRoom = remember(viewModel) { { viewModel.leaveVoiceChatRoom() } },
-                                onVoiceChatPttToggleChange = remember(viewModel) { { viewModel.setVoiceChatPttEnabled(it) } },
-                                onVoiceChatPttPressChange = remember(viewModel) { { viewModel.setVoiceChatPttPressed(it) } },
-                                onClearStreamKey = remember(viewModel) { { viewModel.clearStreamKey() } }
-                            )
+                                StatusScreen(
+                                    isRunning = uiState.isRunning,
+                                    isPaused = uiState.isPaused,
+                                    isConnected = uiState.isConnected,
+                                    pushToTalkEnabled = uiState.pushToTalkEnabled,
+                                    isPttPressed = uiState.isPttPressed,
+                                    sampleRateHz = uiState.sampleRateHz,
+                                    channels = uiState.channels,
+                                    audioFormat = uiState.audioFormat,
+                                    transportMode = uiState.transportMode,
+                                    ip = uiState.ip,
+                                    port = uiState.port,
+                                    connectionMode = uiState.connectionMode,
+                                    gain = uiState.gain,
+                                    isIgnoringBatteryOptimizations = uiState.isIgnoringBatteryOptimizations,
+                                    selectedMicName = selectedMicName,
+                                    streamTelemetryFlow = viewModel.streamTelemetry,
+                                    streamElapsedSecondsFlow = viewModel.streamElapsedSeconds,
+                                    vcElapsedSecondsFlow = viewModel.vcElapsedSeconds,
+                                    voiceChatSummary = statusVcSummary,
+                                    onBackToHome = onSelectHome,
+                                    onBatteryDismissOrGranted = remember(viewModel) { { viewModel.checkBatteryOptimization() } }
+                                )
+                            }
+
+                            MainTab.HOME -> {
+                                val initialVc = viewModel.voiceChatState.value
+                                val homeVcSummary by remember(viewModel) {
+                                    viewModel.voiceChatState
+                                        .map(::toHomeVoiceChatSummary)
+                                        .distinctUntilChanged()
+                                }.collectAsStateWithLifecycle(initialValue = toHomeVoiceChatSummary(initialVc))
+
+                                HomeScreen(
+                                    isRunning = uiState.isRunning,
+                                    isPaused = uiState.isPaused,
+                                    isConnected = uiState.isConnected,
+                                    pushToTalkEnabled = uiState.pushToTalkEnabled,
+                                    isPttPressed = uiState.isPttPressed,
+                                    connectionMode = uiState.connectionMode,
+                                    showQrScanner = uiState.showQrScanner,
+                                    ip = uiState.ip,
+                                    port = uiState.port,
+                                    isScanningPc = uiState.isScanningPc,
+                                    scanFeedback = uiState.scanFeedback,
+                                    streamKeyHex = uiState.streamKeyHex,
+                                    transportMode = uiState.transportMode,
+                                    hasMicPermission = uiState.hasMicPermission,
+                                    isDarkMode = uiState.isDarkMode,
+                                    visualizerEnabled = uiState.visualizerEnabled,
+                                    visualizerStyle = uiState.visualizerStyle,
+                                    streamElapsedSecondsFlow = viewModel.streamElapsedSeconds,
+                                    vcElapsedSecondsFlow = viewModel.vcElapsedSeconds,
+                                    visualizerSnapshotFlow = viewModel.visualizerSnapshot,
+                                    voiceChatSummary = homeVcSummary,
+                                    isValidIp = remember(uiState.ip) { viewModel.isValidIp(uiState.ip) },
+                                    isValidPort = remember(uiState.port) { viewModel.isValidPort(uiState.port) },
+                                    onOpenStatus = onSelectStatus,
+                                    onToggleTheme = onToggleDarkMode,
+                                    onRequestMicPermission = onRequestMicPermission,
+                                    onConnectionModeSelected = remember(viewModel) { { mode -> viewModel.setConnectionMode(mode) } },
+                                    onQrCodeClick = onQrCodeClick,
+                                    onIpChange = remember(viewModel) { { viewModel.setIp(it) } },
+                                    onPortChange = remember(viewModel) { { viewModel.setPort(it) } },
+                                    onScanClick = onScanClick,
+                                    onTransportModeSelected = remember(viewModel) { { viewModel.setTransportMode(it) } },
+                                    onPttToggleChange = remember(viewModel) { { viewModel.setPushToTalkEnabled(it) } },
+                                    onPttPressChange = remember(viewModel) { { viewModel.setPttPressed(it) } },
+                                    onVisualizerEnabledChange = remember(viewModel) { { viewModel.setVisualizerEnabled(it) } },
+                                    onStartClick = onStartClick,
+                                    onStopClick = onStopClick,
+                                    onPauseClick = onPauseClick,
+                                    onOpenVoiceChat = onSelectVoiceChat,
+                                    onVoiceChatToggleMute = remember(viewModel) { { viewModel.toggleVoiceChatMute() } },
+                                    onVoiceChatToggleDeafen = remember(viewModel) { { viewModel.toggleVoiceChatDeafen() } },
+                                    onVoiceChatLeaveRoom = remember(viewModel) { { viewModel.leaveVoiceChatRoom() } },
+                                    onVoiceChatPttToggleChange = remember(viewModel) { { viewModel.setVoiceChatPttEnabled(it) } },
+                                    onVoiceChatPttPressChange = remember(viewModel) { { viewModel.setVoiceChatPttPressed(it) } },
+                                    onClearStreamKey = remember(viewModel) { { viewModel.clearStreamKey() } }
+                                )
+                            }
 
                             MainTab.SETTINGS -> SettingsScreen(
-                                uiState = uiState,
+                                isRunning = uiState.isRunning,
+                                autoStartStreaming = uiState.autoStartStreaming,
+                                pushToTalkEnabled = uiState.pushToTalkEnabled,
+                                autoReconnectEnabled = uiState.autoReconnectEnabled,
+                                keepScreenAwake = uiState.keepScreenAwake,
+                                isOverlayEnabled = uiState.isOverlayEnabled,
+                                transportMode = uiState.transportMode,
+                                gain = uiState.gain,
+                                availableMics = uiState.availableMics,
+                                preferredMicId = uiState.preferredMicId,
+                                micMode = uiState.micMode,
+                                sampleRateHz = uiState.sampleRateHz,
+                                audioFormat = uiState.audioFormat,
+                                channels = uiState.channels,
+                                isDarkMode = uiState.isDarkMode,
+                                oledBlackEnabled = uiState.oledBlackEnabled,
+                                paletteStyle = uiState.paletteStyle,
+                                customThemeColorArgb = uiState.customThemeColorArgb,
+                                horizontalNavMode = uiState.horizontalNavMode,
+                                visualizerEnabled = uiState.visualizerEnabled,
+                                visualizerStyle = uiState.visualizerStyle,
                                 onBackToHome = onSelectHome,
                                 onAutoStartChange = remember(viewModel) { { viewModel.setAutoStartStreaming(it) } },
                                 onPushToTalkChange = remember(viewModel) { { viewModel.setPushToTalkEnabled(it) } },
@@ -697,3 +778,46 @@ private fun CompactHorizontalBottomBar(
         }
     }
 }
+
+private fun toHomeVoiceChatSummary(state: VoiceChatUiState): HomeVoiceChatSummary =
+    HomeVoiceChatSummary(
+        inRoom = state.inRoom,
+        role = state.role,
+        activeRoomName = state.activeRoomName,
+        isMuted = state.isMuted,
+        isDeafened = state.isDeafened,
+        isPttEnabled = state.isPttEnabled,
+        isPttPressed = state.isPttPressed,
+        activeSpeakerName = state.activeSpeakerName,
+        peerCount = state.peers.size
+    )
+
+private fun toStatusVoiceChatSummary(state: VoiceChatUiState): StatusVoiceChatSummary =
+    StatusVoiceChatSummary(
+        inRoom = state.inRoom,
+        role = state.role,
+        activeRoomName = state.activeRoomName,
+        activeHostIp = state.activeHostIp,
+        activePort = state.activePort,
+        activeHasPassword = state.activeHasPassword,
+        activeRoomVisible = state.activeRoomVisible,
+        isMuted = state.isMuted,
+        isDeafened = state.isDeafened,
+        isPttEnabled = state.isPttEnabled,
+        isPttPressed = state.isPttPressed,
+        activeSpeakerName = state.activeSpeakerName,
+        peerItems = if (state.inRoom) {
+            state.peers.map { peer ->
+                StatusVoiceChatPeerItem(
+                    peerId = peer.peerId,
+                    nickname = peer.nickname,
+                    isHost = peer.isHost,
+                    isSelf = peer.isSelf,
+                    effectivelyMuted = peer.muted || peer.locallyMuted,
+                    localVolume = peer.localVolume
+                )
+            }
+        } else {
+            emptyList()
+        }
+    )

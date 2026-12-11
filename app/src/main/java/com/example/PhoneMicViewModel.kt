@@ -87,9 +87,6 @@ data class PhoneMicUiState(
     val isPaused: Boolean = false,
     val isConnected: Boolean = false,
     val statusMessage: String = "Ready to connect",
-    val audioLevel: Float = 0f,
-    val audioDb: Float = -60f,
-    val elapsedSeconds: Long = 0L,
     val isScanningPc: Boolean = false,
     val scanFeedback: String? = null,
     val showGuideDialog: Boolean = false,
@@ -129,13 +126,16 @@ data class PhoneMicUiState(
     val paletteStyle: AppPaletteStyle = AppPaletteStyle.TONAL_SPOT,
     val customThemeColorArgb: Long = 0xFF0EA5E9L,
     val horizontalNavMode: HorizontalNavMode = HorizontalNavMode.BOTTOM_BAR,
-    // Stream telemetry matched with PC Receiver
+    val receiverVersion: String = "Receiver v${BuildConfig.VERSION_NAME}",
+    val targetAudioDevice: String = "CABLE Input (VB-Audio Virtual Cable)"
+)
+
+@Immutable
+data class StreamTelemetry(
     val packetsSent: Long = 0L,
     val packetsDropped: Long = 0L,
     val bytesSent: Long = 0L,
-    val packetRate: Float = 0f,
-    val receiverVersion: String = "Receiver v${BuildConfig.VERSION_NAME}",
-    val targetAudioDevice: String = "CABLE Input (VB-Audio Virtual Cable)"
+    val packetRate: Float = 0f
 )
 
 class PhoneMicViewModel(application: Application) : AndroidViewModel(application), PhoneMicService.Listener {
@@ -181,12 +181,21 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<PhoneMicUiState> = _uiState.asStateFlow()
 
-    // Isolated high-frequency flows: prevents recomposing screen outside Visualizer / VU meter!
+    // Isolated high-frequency / periodic flows: prevents recomposing screen outside leaf meters/timers!
     private val _audioDb = MutableStateFlow(-60f)
     val audioDb: StateFlow<Float> = _audioDb.asStateFlow()
 
     private val _visualizerSnapshot = MutableStateFlow(VisualizerSnapshot())
     val visualizerSnapshot: StateFlow<VisualizerSnapshot> = _visualizerSnapshot.asStateFlow()
+
+    private val _streamElapsedSeconds = MutableStateFlow(0L)
+    val streamElapsedSeconds: StateFlow<Long> = _streamElapsedSeconds.asStateFlow()
+
+    private val _streamTelemetry = MutableStateFlow(StreamTelemetry())
+    val streamTelemetry: StateFlow<StreamTelemetry> = _streamTelemetry.asStateFlow()
+
+    private val _vcElapsedSeconds = MutableStateFlow(0L)
+    val vcElapsedSeconds: StateFlow<Long> = _vcElapsedSeconds.asStateFlow()
 
     private val vcCoordinator = VoiceChatLanCoordinator(application)
     private val vcAudioEngine = VoiceChatAudioEngine(AndroidVoiceChatAudioBackend(application))
@@ -218,7 +227,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
             val startedAt = phoneMicService?.getStreamingStartedAt() ?: 0L
             if (startedAt > 0L) {
                 val sec = max(0L, (SystemClock.elapsedRealtime() - startedAt) / 1000L)
-                _uiState.update { it.copy(elapsedSeconds = sec) }
+                _streamElapsedSeconds.value = sec
             }
             if (elapsedTickerRunning) {
                 uiHandler.postDelayed(this, 1000L)
@@ -230,7 +239,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         override fun run() {
             if (_voiceChatState.value.inRoom && vcStartedAtElapsedMs > 0L) {
                 val sec = max(0L, (SystemClock.elapsedRealtime() - vcStartedAtElapsedMs) / 1000L)
-                _voiceChatState.update { it.copy(elapsedSeconds = sec) }
+                _vcElapsedSeconds.value = sec
             }
             if (vcElapsedTickerRunning) {
                 uiHandler.postDelayed(this, 1000L)
@@ -260,20 +269,15 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
             phoneMicService = null
             stopElapsedTicker()
             _visualizerSnapshot.value = VisualizerSnapshot()
+            _streamElapsedSeconds.value = 0L
+            _streamTelemetry.value = StreamTelemetry()
             _uiState.update {
                 it.copy(
                     isRunning = false,
                     isPaused = false,
                     isConnected = false,
                     isPttPressed = false,
-                    statusMessage = "Service disconnected",
-                    audioLevel = 0f,
-                    audioDb = -60f,
-                    elapsedSeconds = 0L,
-                    packetsSent = 0L,
-                    packetsDropped = 0L,
-                    bytesSent = 0L,
-                    packetRate = 0f
+                    statusMessage = "Service disconnected"
                 )
             }
         }
@@ -817,17 +821,15 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         stopElapsedTicker()
         _audioDb.value = -60f
         _visualizerSnapshot.value = VisualizerSnapshot()
+        _streamElapsedSeconds.value = 0L
+        _streamTelemetry.update { it.copy(packetRate = 0f) }
         _uiState.update {
             it.copy(
                 isRunning = false,
                 isPaused = false,
                 isConnected = false,
                 isPttPressed = false,
-                statusMessage = "Streaming stopped",
-                audioLevel = 0f,
-                audioDb = -60f,
-                elapsedSeconds = 0L,
-                packetRate = 0f
+                statusMessage = "Streaming stopped"
             )
         }
     }
@@ -959,14 +961,8 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
             stopElapsedTicker()
             _audioDb.value = -60f
             _visualizerSnapshot.value = VisualizerSnapshot()
-            _uiState.update {
-                it.copy(
-                    audioLevel = 0f,
-                    audioDb = -60f,
-                    elapsedSeconds = 0L,
-                    packetRate = 0f
-                )
-            }
+            _streamElapsedSeconds.value = 0L
+            _streamTelemetry.update { it.copy(packetRate = 0f) }
         }
     }
 
@@ -979,14 +975,12 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onTelemetry(packetsSent: Long, bytesSent: Long, packetRate: Float, packetsDropped: Long) {
-        _uiState.update {
-            it.copy(
-                packetsSent = packetsSent,
-                packetsDropped = packetsDropped,
-                bytesSent = bytesSent,
-                packetRate = packetRate
-            )
-        }
+        _streamTelemetry.value = StreamTelemetry(
+            packetsSent = packetsSent,
+            packetsDropped = packetsDropped,
+            bytesSent = bytesSent,
+            packetRate = packetRate
+        )
     }
 
     // =========================================================================
@@ -1028,6 +1022,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
             vcAudioEngine.stop()
             stopVcElapsedTicker()
             vcPeerAudioControls.clear()
+            _vcElapsedSeconds.value = 0L
             _voiceChatState.update { current ->
                 current.copy(
                     inRoom = false,
@@ -1035,7 +1030,6 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                     activeRoomId = "",
                     activeRoomName = "",
                     isPttPressed = false,
-                    elapsedSeconds = 0L,
                     lobbyError = reason
                 )
             }
@@ -1220,6 +1214,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
 
         vcPeerAudioControls.clear()
         vcStartedAtElapsedMs = SystemClock.elapsedRealtime()
+        _vcElapsedSeconds.value = 0L
         startVcElapsedTicker()
 
         val appState = _uiState.value
@@ -1254,7 +1249,6 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                 isMuted = false,
                 isDeafened = false,
                 isPttPressed = false,
-                elapsedSeconds = 0L,
                 roomStatusText = if (visible) {
                     "Visible on LAN (${hostResult.localIp}:$port)"
                 } else {
@@ -1366,6 +1360,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                     }
                     vcPeerAudioControls.clear()
                     vcStartedAtElapsedMs = SystemClock.elapsedRealtime()
+                    _vcElapsedSeconds.value = 0L
                     startVcElapsedTicker()
 
                     val appState = _uiState.value
@@ -1400,7 +1395,6 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                             isMuted = false,
                             isDeafened = false,
                             isPttPressed = false,
-                            elapsedSeconds = 0L,
                             roomStatusText = "Connected to ${outcome.hostIp}:${outcome.port}",
                             activeSpeakerName = outcome.activeSpeakerName,
                             peers = outcome.peers
@@ -1566,6 +1560,7 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
         vcCoordinator.stop()
         stopVcElapsedTicker()
         vcPeerAudioControls.clear()
+        _vcElapsedSeconds.value = 0L
         _voiceChatState.update { current ->
             current.copy(
                 inRoom = false,
@@ -1575,7 +1570,6 @@ class PhoneMicViewModel(application: Application) : AndroidViewModel(application
                 isPttPressed = false,
                 peers = emptyList(),
                 activeSpeakerName = "",
-                elapsedSeconds = 0L,
                 roomStatusText = ""
             )
         }

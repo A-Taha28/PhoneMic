@@ -22,7 +22,6 @@ import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -39,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.audio.VisualizerSnapshot
 import com.example.audio.VisualizerStyle
@@ -155,7 +155,7 @@ private fun VisualizerDbReadout(
     isPttMuted: Boolean
 ) {
     val colors = PhoneMicTheme.colors
-    val snapshotState = snapshotFlow.collectAsState()
+    val snapshotState = snapshotFlow.collectAsStateWithLifecycle()
     val audioDb = if (isRunning && !isPaused && !isPttMuted) snapshotState.value.peakDb else -60f
 
     val dbText = when {
@@ -193,7 +193,7 @@ private fun VisualizerCanvasBox(
     modifier: Modifier = Modifier
 ) {
     val colors = PhoneMicTheme.colors
-    val snapshotState: State<VisualizerSnapshot> = snapshotFlow.collectAsState()
+    val snapshotState: State<VisualizerSnapshot> = snapshotFlow.collectAsStateWithLifecycle()
     val activeSignal = isRunning && !isPaused && !isPttMuted
     val mutedOrIdle = (isPaused || isPttMuted) && isRunning
 

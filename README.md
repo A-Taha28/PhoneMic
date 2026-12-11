@@ -6,7 +6,7 @@
 > **Tested Receiver Platforms**
 > The PC receiver has **only been tested on Windows 10/11 and Arch Linux** (with PipeWire / `pipewire-pulse`). Other Linux distributions and macOS include general support in code but are **untested**.
 
-# PhoneMic (`v1.4.4`)
+# PhoneMic (`v1.4.5`)
 
 **PhoneMic** turns one or more Android phones into low-latency microphones for your computer over **Wi-Fi** or **USB Tethering**, using either the native **Android app** or the lightweight **Termux CLI (`phonemic`)**.
 

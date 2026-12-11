@@ -1,6 +1,6 @@
 """PhoneMic Termux CLI package."""
 
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 APP_NAME = "PhoneMic Termux CLI"
 CMD_NAME = "phonemic"
 DEFAULT_PORT = 5001

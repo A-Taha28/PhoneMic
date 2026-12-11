@@ -6,14 +6,27 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.example.ui.screens.PhoneMicScreen
+import com.example.ui.theme.AppPaletteStyle
 import com.example.ui.theme.PhoneMicTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+
+@Immutable
+private data class ThemeConfig(
+    val isDarkMode: Boolean,
+    val oledBlackEnabled: Boolean,
+    val paletteStyle: AppPaletteStyle,
+    val customThemeColorArgb: Long
+)
 
 class MainActivity : ComponentActivity() {
 
@@ -29,23 +42,45 @@ class MainActivity : ComponentActivity() {
         // Sync keepScreenAwake preference with Activity window flag
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.uiState.collect { state ->
-                    if (state.keepScreenAwake) {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    } else {
-                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                viewModel.uiState
+                    .map { it.keepScreenAwake }
+                    .distinctUntilChanged()
+                    .collect { keepScreenAwake ->
+                        if (keepScreenAwake) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
                     }
-                }
             }
         }
 
         setContent {
-            val uiState by viewModel.uiState.collectAsState()
+            val initialUi = viewModel.uiState.value
+            val themeConfig by remember(viewModel) {
+                viewModel.uiState
+                    .map { state ->
+                        ThemeConfig(
+                            isDarkMode = state.isDarkMode,
+                            oledBlackEnabled = state.oledBlackEnabled,
+                            paletteStyle = state.paletteStyle,
+                            customThemeColorArgb = state.customThemeColorArgb
+                        )
+                    }
+                    .distinctUntilChanged()
+            }.collectAsStateWithLifecycle(
+                initialValue = ThemeConfig(
+                    isDarkMode = initialUi.isDarkMode,
+                    oledBlackEnabled = initialUi.oledBlackEnabled,
+                    paletteStyle = initialUi.paletteStyle,
+                    customThemeColorArgb = initialUi.customThemeColorArgb
+                )
+            )
             PhoneMicTheme(
-                isDarkMode = uiState.isDarkMode,
-                oledBlackEnabled = uiState.oledBlackEnabled,
-                paletteStyle = uiState.paletteStyle,
-                customThemeColorArgb = uiState.customThemeColorArgb
+                isDarkMode = themeConfig.isDarkMode,
+                oledBlackEnabled = themeConfig.oledBlackEnabled,
+                paletteStyle = themeConfig.paletteStyle,
+                customThemeColorArgb = themeConfig.customThemeColorArgb
             ) {
                 PhoneMicScreen(viewModel = viewModel)
             }

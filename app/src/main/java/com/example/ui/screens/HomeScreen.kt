@@ -58,6 +58,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -70,15 +71,16 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.PhoneMicService
-import com.example.PhoneMicUiState
 import com.example.R
 import com.example.audio.VisualizerSnapshot
+import com.example.audio.VisualizerStyle
 import com.example.ui.components.AudioVisualizer
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PhoneMicTheme
+import com.example.ui.voicechat.HomeVoiceChatSummary
 import com.example.ui.voicechat.VoiceChatRole
-import com.example.ui.voicechat.VoiceChatUiState
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
@@ -90,7 +92,25 @@ import java.util.Locale
 
 @Composable
 fun HomeScreen(
-    uiState: PhoneMicUiState,
+    isRunning: Boolean,
+    isPaused: Boolean,
+    isConnected: Boolean,
+    pushToTalkEnabled: Boolean,
+    isPttPressed: Boolean,
+    connectionMode: String,
+    showQrScanner: Boolean,
+    ip: String,
+    port: String,
+    isScanningPc: Boolean,
+    scanFeedback: String?,
+    streamKeyHex: String,
+    transportMode: String,
+    hasMicPermission: Boolean,
+    isDarkMode: Boolean,
+    visualizerEnabled: Boolean,
+    visualizerStyle: VisualizerStyle,
+    streamElapsedSecondsFlow: StateFlow<Long>,
+    vcElapsedSecondsFlow: StateFlow<Long>,
     visualizerSnapshotFlow: StateFlow<VisualizerSnapshot>,
     isValidIp: Boolean,
     isValidPort: Boolean,
@@ -109,7 +129,7 @@ fun HomeScreen(
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
     onPauseClick: () -> Unit,
-    voiceChatState: VoiceChatUiState = VoiceChatUiState(),
+    voiceChatSummary: HomeVoiceChatSummary = HomeVoiceChatSummary(),
     onOpenVoiceChat: () -> Unit = {},
     onVoiceChatToggleMute: () -> Unit = {},
     onVoiceChatToggleDeafen: () -> Unit = {},
@@ -120,18 +140,18 @@ fun HomeScreen(
     modifier: Modifier = Modifier
 ) {
     val colors = PhoneMicTheme.colors
-    val controlsEditable = !uiState.isRunning
-    val isPttMuted = uiState.isRunning && uiState.pushToTalkEnabled && !uiState.isPttPressed
-    val vcEffectiveMicMuted = voiceChatState.isMuted || (voiceChatState.isPttEnabled && !voiceChatState.isPttPressed)
-    val vcPttMuted = voiceChatState.inRoom && voiceChatState.isPttEnabled && !voiceChatState.isPttPressed
+    val controlsEditable = !isRunning
+    val isPttMuted = isRunning && pushToTalkEnabled && !isPttPressed
+    val vcEffectiveMicMuted = voiceChatSummary.isMuted || (voiceChatSummary.isPttEnabled && !voiceChatSummary.isPttPressed)
+    val vcPttMuted = voiceChatSummary.inRoom && voiceChatSummary.isPttEnabled && !voiceChatSummary.isPttPressed
 
-    DisposableEffect(uiState.isRunning, uiState.pushToTalkEnabled) {
+    DisposableEffect(isRunning, pushToTalkEnabled) {
         onDispose {
             onPttPressChange(false)
         }
     }
 
-    DisposableEffect(voiceChatState.inRoom, voiceChatState.isPttEnabled) {
+    DisposableEffect(voiceChatSummary.inRoom, voiceChatSummary.isPttEnabled) {
         onDispose {
             onVoiceChatPttPressChange(false)
         }
@@ -179,28 +199,27 @@ fun HomeScreen(
                 }
 
                 val statusColor = when {
-                    voiceChatState.inRoom -> if (vcEffectiveMicMuted) colors.statusWarning else colors.statusConnected
-                    !uiState.isRunning -> colors.textMuted
-                    uiState.isPaused || isPttMuted -> colors.statusWarning
-                    uiState.isConnected -> colors.statusConnected
+                    voiceChatSummary.inRoom -> if (vcEffectiveMicMuted) colors.statusWarning else colors.statusConnected
+                    !isRunning -> colors.textMuted
+                    isPaused || isPttMuted -> colors.statusWarning
+                    isConnected -> colors.statusConnected
                     else -> colors.statusWarning
                 }
                 val statusLabel = when {
-                    voiceChatState.inRoom -> when {
-                        voiceChatState.isPttEnabled && voiceChatState.isPttPressed -> "VC PTT Live"
-                        voiceChatState.isPttEnabled -> "VC PTT Ready"
-                        voiceChatState.isMuted -> "VC Muted"
-                        else -> "VC • ${voiceChatState.activeRoomName}"
+                    voiceChatSummary.inRoom -> when {
+                        voiceChatSummary.isPttEnabled && voiceChatSummary.isPttPressed -> "VC PTT Live"
+                        voiceChatSummary.isPttEnabled -> "VC PTT Ready"
+                        voiceChatSummary.isMuted -> "VC Muted"
+                        else -> "VC • ${voiceChatSummary.activeRoomName}"
                     }
-                    !uiState.isRunning -> stringResource(R.string.status_disconnected)
-                    uiState.pushToTalkEnabled && uiState.isPttPressed -> "PTT Live"
-                    uiState.pushToTalkEnabled -> "PTT Ready"
-                    uiState.isPaused -> "Muted"
-                    uiState.isConnected -> stringResource(R.string.status_connected)
+                    !isRunning -> stringResource(R.string.status_disconnected)
+                    pushToTalkEnabled && isPttPressed -> "PTT Live"
+                    pushToTalkEnabled -> "PTT Ready"
+                    isPaused -> "Muted"
+                    isConnected -> stringResource(R.string.status_connected)
                     else -> stringResource(R.string.status_connecting)
                 }
-                val activeTimerSeconds = if (voiceChatState.inRoom) voiceChatState.elapsedSeconds else uiState.elapsedSeconds
-                val isSessionActive = uiState.isRunning || voiceChatState.inRoom
+                val isSessionActive = isRunning || voiceChatSummary.inRoom
 
                 OutlinedCard(
                     modifier = Modifier.weight(1f),
@@ -238,18 +257,16 @@ fun HomeScreen(
 
                         Spacer(modifier = Modifier.width(8.dp))
 
-                        Text(
-                            text = formatElapsedHms(activeTimerSeconds),
-                            color = if (isSessionActive) colors.accent else colors.textMuted,
-                            fontSize = 14.sp,
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.testTag("home_connection_timer")
+                        HomeSessionTimerText(
+                            inRoom = voiceChatSummary.inRoom,
+                            isSessionActive = isSessionActive,
+                            streamElapsedSecondsFlow = streamElapsedSecondsFlow,
+                            vcElapsedSecondsFlow = vcElapsedSecondsFlow
                         )
                     }
                 }
 
-                if (!uiState.visualizerEnabled) {
+                if (!visualizerEnabled) {
                     FilledTonalIconButton(
                         onClick = { onVisualizerEnabledChange(true) },
                         shape = RoundedCornerShape(10.dp),
@@ -281,7 +298,7 @@ fun HomeScreen(
                         .testTag("theme_toggle_button")
                 ) {
                     Icon(
-                        imageVector = if (uiState.isDarkMode) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                        imageVector = if (isDarkMode) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
                         contentDescription = stringResource(R.string.toggle_theme_cd),
                         modifier = Modifier.size(20.dp)
                     )
@@ -289,7 +306,7 @@ fun HomeScreen(
             }
 
             // Compact Permission Strip if Microphone Permission Missing
-            if (!uiState.hasMicPermission) {
+            if (!hasMicPermission) {
                 OutlinedCard(
                     onClick = onRequestMicPermission,
                     shape = RoundedCornerShape(10.dp),
@@ -330,7 +347,7 @@ fun HomeScreen(
             // 2 & 3. WORKSPACE BODY (Horizontal 50/50 Split OR Portrait 2:1 Stack)
             // =====================================================================
             if (isHorizontal) {
-                if (uiState.visualizerEnabled) {
+                if (visualizerEnabled) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -340,8 +357,19 @@ fun HomeScreen(
                         verticalAlignment = Alignment.Top
                     ) {
                         HomeControlsCard(
-                            uiState = uiState,
-                            voiceChatState = voiceChatState,
+                            isRunning = isRunning,
+                            isPaused = isPaused,
+                            pushToTalkEnabled = pushToTalkEnabled,
+                            isPttPressed = isPttPressed,
+                            connectionMode = connectionMode,
+                            showQrScanner = showQrScanner,
+                            ip = ip,
+                            port = port,
+                            isScanningPc = isScanningPc,
+                            scanFeedback = scanFeedback,
+                            streamKeyHex = streamKeyHex,
+                            transportMode = transportMode,
+                            voiceChatSummary = voiceChatSummary,
                             controlsEditable = controlsEditable,
                             isValidIp = isValidIp,
                             isValidPort = isValidPort,
@@ -373,10 +401,10 @@ fun HomeScreen(
 
                         AudioVisualizer(
                             snapshotFlow = visualizerSnapshotFlow,
-                            style = uiState.visualizerStyle,
-                            isRunning = uiState.isRunning || voiceChatState.inRoom,
-                            isPaused = if (voiceChatState.inRoom) voiceChatState.isMuted else uiState.isPaused,
-                            isPttMuted = if (voiceChatState.inRoom) vcPttMuted else isPttMuted,
+                            style = visualizerStyle,
+                            isRunning = isRunning || voiceChatSummary.inRoom,
+                            isPaused = if (voiceChatSummary.inRoom) voiceChatSummary.isMuted else isPaused,
+                            isPttMuted = if (voiceChatSummary.inRoom) vcPttMuted else isPttMuted,
                             onHideClick = { onVisualizerEnabledChange(false) },
                             modifier = Modifier
                                 .weight(1f)
@@ -392,8 +420,19 @@ fun HomeScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         HomeControlsCard(
-                            uiState = uiState,
-                            voiceChatState = voiceChatState,
+                            isRunning = isRunning,
+                            isPaused = isPaused,
+                            pushToTalkEnabled = pushToTalkEnabled,
+                            isPttPressed = isPttPressed,
+                            connectionMode = connectionMode,
+                            showQrScanner = showQrScanner,
+                            ip = ip,
+                            port = port,
+                            isScanningPc = isScanningPc,
+                            scanFeedback = scanFeedback,
+                            streamKeyHex = streamKeyHex,
+                            transportMode = transportMode,
+                            voiceChatSummary = voiceChatSummary,
                             controlsEditable = controlsEditable,
                             isValidIp = isValidIp,
                             isValidPort = isValidPort,
@@ -427,13 +466,24 @@ fun HomeScreen(
                 }
             } else {
                 HomeControlsCard(
-                    uiState = uiState,
-                    voiceChatState = voiceChatState,
+                    isRunning = isRunning,
+                    isPaused = isPaused,
+                    pushToTalkEnabled = pushToTalkEnabled,
+                    isPttPressed = isPttPressed,
+                    connectionMode = connectionMode,
+                    showQrScanner = showQrScanner,
+                    ip = ip,
+                    port = port,
+                    isScanningPc = isScanningPc,
+                    scanFeedback = scanFeedback,
+                    streamKeyHex = streamKeyHex,
+                    transportMode = transportMode,
+                    voiceChatSummary = voiceChatSummary,
                     controlsEditable = controlsEditable,
                     isValidIp = isValidIp,
                     isValidPort = isValidPort,
                     compactHorizontal = false,
-                    visualizerVisible = uiState.visualizerEnabled,
+                    visualizerVisible = visualizerEnabled,
                     onConnectionModeSelected = onConnectionModeSelected,
                     onQrCodeClick = onQrCodeClick,
                     onIpChange = onIpChange,
@@ -454,17 +504,17 @@ fun HomeScreen(
                     onClearStreamKey = onClearStreamKey,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(if (uiState.visualizerEnabled) 2f else 1f)
+                        .weight(if (visualizerEnabled) 2f else 1f)
                         .testTag("home_section_controls")
                 )
 
-                if (uiState.visualizerEnabled) {
+                if (visualizerEnabled) {
                     AudioVisualizer(
                         snapshotFlow = visualizerSnapshotFlow,
-                        style = uiState.visualizerStyle,
-                        isRunning = uiState.isRunning || voiceChatState.inRoom,
-                        isPaused = if (voiceChatState.inRoom) voiceChatState.isMuted else uiState.isPaused,
-                        isPttMuted = if (voiceChatState.inRoom) vcPttMuted else isPttMuted,
+                        style = visualizerStyle,
+                        isRunning = isRunning || voiceChatSummary.inRoom,
+                        isPaused = if (voiceChatSummary.inRoom) voiceChatSummary.isMuted else isPaused,
+                        isPttMuted = if (voiceChatSummary.inRoom) vcPttMuted else isPttMuted,
                         onHideClick = { onVisualizerEnabledChange(false) },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -478,9 +528,39 @@ fun HomeScreen(
 }
 
 @Composable
+private fun HomeSessionTimerText(
+    inRoom: Boolean,
+    isSessionActive: Boolean,
+    streamElapsedSecondsFlow: StateFlow<Long>,
+    vcElapsedSecondsFlow: StateFlow<Long>
+) {
+    val colors = PhoneMicTheme.colors
+    val elapsedSeconds by (if (inRoom) vcElapsedSecondsFlow else streamElapsedSecondsFlow).collectAsStateWithLifecycle()
+    Text(
+        text = formatElapsedHms(elapsedSeconds),
+        color = if (isSessionActive) colors.accent else colors.textMuted,
+        fontSize = 14.sp,
+        fontFamily = JetBrainsMonoFontFamily,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.testTag("home_connection_timer")
+    )
+}
+
+@Composable
 private fun HomeControlsCard(
-    uiState: PhoneMicUiState,
-    voiceChatState: VoiceChatUiState,
+    isRunning: Boolean,
+    isPaused: Boolean,
+    pushToTalkEnabled: Boolean,
+    isPttPressed: Boolean,
+    connectionMode: String,
+    showQrScanner: Boolean,
+    ip: String,
+    port: String,
+    isScanningPc: Boolean,
+    scanFeedback: String?,
+    streamKeyHex: String,
+    transportMode: String,
+    voiceChatSummary: HomeVoiceChatSummary,
     controlsEditable: Boolean,
     isValidIp: Boolean,
     isValidPort: Boolean,
@@ -534,9 +614,9 @@ private fun HomeControlsCard(
         ) {
             val twoColumnExpanded = compactHorizontal && !visualizerVisible && maxWidth >= 560.dp
 
-            if (voiceChatState.inRoom) {
+            if (voiceChatSummary.inRoom) {
                 HomeVoiceChatControlsContent(
-                    voiceChatState = voiceChatState,
+                    voiceChatSummary = voiceChatSummary,
                     compactHorizontal = compactHorizontal,
                     twoColumnExpanded = twoColumnExpanded,
                     onOpenVoiceChat = onOpenVoiceChat,
@@ -572,7 +652,8 @@ private fun HomeControlsCard(
                         )
 
                         ConnectionModeSegmentedRow(
-                            uiState = uiState,
+                            connectionMode = connectionMode,
+                            showQrScanner = showQrScanner,
                             controlsEditable = controlsEditable,
                             segmentedColors = segmentedColors,
                             onConnectionModeSelected = onConnectionModeSelected,
@@ -580,7 +661,11 @@ private fun HomeControlsCard(
                         )
 
                         IpPortScanSection(
-                            uiState = uiState,
+                            ip = ip,
+                            port = port,
+                            isScanningPc = isScanningPc,
+                            scanFeedback = scanFeedback,
+                            streamKeyHex = streamKeyHex,
                             controlsEditable = controlsEditable,
                             isValidIp = isValidIp,
                             isValidPort = isValidPort,
@@ -628,7 +713,7 @@ private fun HomeControlsCard(
                         }
 
                         TransportSegmentedRow(
-                            uiState = uiState,
+                            transportMode = transportMode,
                             controlsEditable = controlsEditable,
                             segmentedColors = segmentedColors,
                             shortLabels = false,
@@ -637,7 +722,7 @@ private fun HomeControlsCard(
                         )
 
                         PttQuickToggleSurface(
-                            pushToTalkEnabled = uiState.pushToTalkEnabled,
+                            pushToTalkEnabled = pushToTalkEnabled,
                             showIcon = true,
                             labelText = "Push-to-Talk",
                             onPttToggleChange = onPttToggleChange,
@@ -647,7 +732,10 @@ private fun HomeControlsCard(
                         )
 
                         PrimaryStreamActionsRow(
-                            uiState = uiState,
+                            isRunning = isRunning,
+                            isPaused = isPaused,
+                            pushToTalkEnabled = pushToTalkEnabled,
+                            isPttPressed = isPttPressed,
                             actionHeight = 48.dp,
                             onPttPressChange = onPttPressChange,
                             onStartClick = onStartClick,
@@ -678,7 +766,8 @@ private fun HomeControlsCard(
 
                     // 2A. M3 SingleChoiceSegmentedButtonRow: Wi-Fi | USB | QR Code
                     ConnectionModeSegmentedRow(
-                        uiState = uiState,
+                        connectionMode = connectionMode,
+                        showQrScanner = showQrScanner,
                         controlsEditable = controlsEditable,
                         segmentedColors = segmentedColors,
                         onConnectionModeSelected = onConnectionModeSelected,
@@ -687,7 +776,11 @@ private fun HomeControlsCard(
 
                     // 2B. Target IP + Port + Instant Scan Button (+ feedback)
                     IpPortScanSection(
-                        uiState = uiState,
+                        ip = ip,
+                        port = port,
+                        isScanningPc = isScanningPc,
+                        scanFeedback = scanFeedback,
+                        streamKeyHex = streamKeyHex,
                         controlsEditable = controlsEditable,
                         isValidIp = isValidIp,
                         isValidPort = isValidPort,
@@ -706,7 +799,7 @@ private fun HomeControlsCard(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             TransportSegmentedRow(
-                                uiState = uiState,
+                                transportMode = transportMode,
                                 controlsEditable = controlsEditable,
                                 segmentedColors = segmentedColors,
                                 shortLabels = !wideInlineRow,
@@ -715,7 +808,7 @@ private fun HomeControlsCard(
                             )
 
                             PttQuickToggleSurface(
-                                pushToTalkEnabled = uiState.pushToTalkEnabled,
+                                pushToTalkEnabled = pushToTalkEnabled,
                                 showIcon = false,
                                 labelText = if (wideInlineRow) "Push-to-Talk" else "PTT",
                                 onPttToggleChange = onPttToggleChange,
@@ -748,7 +841,7 @@ private fun HomeControlsCard(
                             }
 
                             TransportSegmentedRow(
-                                uiState = uiState,
+                                transportMode = transportMode,
                                 controlsEditable = controlsEditable,
                                 segmentedColors = segmentedColors,
                                 shortLabels = false,
@@ -758,7 +851,7 @@ private fun HomeControlsCard(
                         }
 
                         PttQuickToggleSurface(
-                            pushToTalkEnabled = uiState.pushToTalkEnabled,
+                            pushToTalkEnabled = pushToTalkEnabled,
                             showIcon = true,
                             labelText = "Push-to-Talk",
                             onPttToggleChange = onPttToggleChange,
@@ -770,7 +863,10 @@ private fun HomeControlsCard(
 
                     // 2E. Primary Actions: Start / Stop + Mute (or Hold to Talk when PTT active)
                     PrimaryStreamActionsRow(
-                        uiState = uiState,
+                        isRunning = isRunning,
+                        isPaused = isPaused,
+                        pushToTalkEnabled = pushToTalkEnabled,
+                        isPttPressed = isPttPressed,
                         actionHeight = if (compactHorizontal) 48.dp else 50.dp,
                         onPttPressChange = onPttPressChange,
                         onStartClick = onStartClick,
@@ -785,7 +881,8 @@ private fun HomeControlsCard(
 
 @Composable
 private fun ConnectionModeSegmentedRow(
-    uiState: PhoneMicUiState,
+    connectionMode: String,
+    showQrScanner: Boolean,
     controlsEditable: Boolean,
     segmentedColors: androidx.compose.material3.SegmentedButtonColors,
     onConnectionModeSelected: (String) -> Unit,
@@ -797,7 +894,7 @@ private fun ConnectionModeSegmentedRow(
             .testTag("connection_segmented_bar")
     ) {
         SegmentedButton(
-            selected = uiState.connectionMode == PhoneMicService.CONNECTION_WIFI && !uiState.showQrScanner,
+            selected = connectionMode == PhoneMicService.CONNECTION_WIFI && !showQrScanner,
             onClick = { onConnectionModeSelected(PhoneMicService.CONNECTION_WIFI) },
             enabled = controlsEditable,
             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
@@ -816,7 +913,7 @@ private fun ConnectionModeSegmentedRow(
         )
 
         SegmentedButton(
-            selected = uiState.connectionMode == PhoneMicService.CONNECTION_USB && !uiState.showQrScanner,
+            selected = connectionMode == PhoneMicService.CONNECTION_USB && !showQrScanner,
             onClick = { onConnectionModeSelected(PhoneMicService.CONNECTION_USB) },
             enabled = controlsEditable,
             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
@@ -835,7 +932,7 @@ private fun ConnectionModeSegmentedRow(
         )
 
         SegmentedButton(
-            selected = uiState.showQrScanner,
+            selected = showQrScanner,
             onClick = onQrCodeClick,
             enabled = controlsEditable,
             shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
@@ -857,7 +954,11 @@ private fun ConnectionModeSegmentedRow(
 
 @Composable
 private fun IpPortScanSection(
-    uiState: PhoneMicUiState,
+    ip: String,
+    port: String,
+    isScanningPc: Boolean,
+    scanFeedback: String?,
+    streamKeyHex: String,
     controlsEditable: Boolean,
     isValidIp: Boolean,
     isValidPort: Boolean,
@@ -875,11 +976,11 @@ private fun IpPortScanSection(
             verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedTextField(
-                value = uiState.ip,
+                value = ip,
                 onValueChange = onIpChange,
                 enabled = controlsEditable,
                 singleLine = true,
-                isError = !isValidIp && uiState.ip.isNotEmpty(),
+                isError = !isValidIp && ip.isNotEmpty(),
                 label = { Text("IP Address", fontSize = 11.sp) },
                 textStyle = TextStyle(
                     fontFamily = JetBrainsMonoFontFamily,
@@ -906,11 +1007,11 @@ private fun IpPortScanSection(
             )
 
             OutlinedTextField(
-                value = uiState.port,
+                value = port,
                 onValueChange = onPortChange,
                 enabled = controlsEditable,
                 singleLine = true,
-                isError = !isValidPort && uiState.port.isNotEmpty(),
+                isError = !isValidPort && port.isNotEmpty(),
                 label = { Text("Port", fontSize = 11.sp) },
                 textStyle = TextStyle(
                     fontFamily = JetBrainsMonoFontFamily,
@@ -938,7 +1039,7 @@ private fun IpPortScanSection(
 
             OutlinedButton(
                 onClick = onScanClick,
-                enabled = controlsEditable && !uiState.isScanningPc,
+                enabled = controlsEditable && !isScanningPc,
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, if (controlsEditable) colors.accent else colors.border),
                 colors = ButtonDefaults.outlinedButtonColors(
@@ -950,7 +1051,7 @@ private fun IpPortScanSection(
                     .height(if (compactHorizontal) 48.dp else 52.dp)
                     .testTag("scan_pc_button")
             ) {
-                if (uiState.isScanningPc) {
+                if (isScanningPc) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
@@ -973,9 +1074,9 @@ private fun IpPortScanSection(
             }
         }
 
-        if (!uiState.scanFeedback.isNullOrBlank()) {
+        if (!scanFeedback.isNullOrBlank()) {
             Text(
-                text = uiState.scanFeedback,
+                text = scanFeedback,
                 color = colors.accent,
                 fontSize = 11.sp,
                 maxLines = 1,
@@ -983,7 +1084,7 @@ private fun IpPortScanSection(
             )
         }
 
-        if (uiState.streamKeyHex.isNotEmpty()) {
+        if (streamKeyHex.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -992,7 +1093,7 @@ private fun IpPortScanSection(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "PM05 Auth: ****${uiState.streamKeyHex.takeLast(4)}",
+                    text = "PM05 Auth: ****${streamKeyHex.takeLast(4)}",
                     color = colors.statusConnected,
                     fontSize = 11.sp,
                     fontFamily = JetBrainsMonoFontFamily,
@@ -1018,7 +1119,7 @@ private fun IpPortScanSection(
 
 @Composable
 private fun TransportSegmentedRow(
-    uiState: PhoneMicUiState,
+    transportMode: String,
     controlsEditable: Boolean,
     segmentedColors: androidx.compose.material3.SegmentedButtonColors,
     shortLabels: Boolean,
@@ -1029,7 +1130,7 @@ private fun TransportSegmentedRow(
         modifier = modifier.testTag("transport_segmented_bar")
     ) {
         SegmentedButton(
-            selected = uiState.transportMode == PhoneMicService.TRANSPORT_UDP,
+            selected = transportMode == PhoneMicService.TRANSPORT_UDP,
             onClick = { onTransportModeSelected(PhoneMicService.TRANSPORT_UDP) },
             enabled = controlsEditable,
             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
@@ -1048,7 +1149,7 @@ private fun TransportSegmentedRow(
         )
 
         SegmentedButton(
-            selected = uiState.transportMode == PhoneMicService.TRANSPORT_TCP,
+            selected = transportMode == PhoneMicService.TRANSPORT_TCP,
             onClick = { onTransportModeSelected(PhoneMicService.TRANSPORT_TCP) },
             enabled = controlsEditable,
             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
@@ -1130,7 +1231,10 @@ private fun PttQuickToggleSurface(
 
 @Composable
 private fun PrimaryStreamActionsRow(
-    uiState: PhoneMicUiState,
+    isRunning: Boolean,
+    isPaused: Boolean,
+    pushToTalkEnabled: Boolean,
+    isPttPressed: Boolean,
     actionHeight: androidx.compose.ui.unit.Dp,
     onPttPressChange: (Boolean) -> Unit,
     onStartClick: () -> Unit,
@@ -1143,7 +1247,7 @@ private fun PrimaryStreamActionsRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (!uiState.isRunning) {
+        if (!isRunning) {
             Button(
                 onClick = onStartClick,
                 shape = RoundedCornerShape(10.dp),
@@ -1195,7 +1299,7 @@ private fun PrimaryStreamActionsRow(
                     fontWeight = FontWeight.SemiBold
                 )
             }
-        } else if (uiState.pushToTalkEnabled) {
+        } else if (pushToTalkEnabled) {
             Button(
                 onClick = onStopClick,
                 shape = RoundedCornerShape(10.dp),
@@ -1224,10 +1328,10 @@ private fun PrimaryStreamActionsRow(
 
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = if (uiState.isPttPressed) colors.statusConnected else colors.accentSoftBg,
+                color = if (isPttPressed) colors.statusConnected else colors.accentSoftBg,
                 border = BorderStroke(
                     width = 1.5.dp,
-                    color = if (uiState.isPttPressed) colors.statusConnected else colors.accent
+                    color = if (isPttPressed) colors.statusConnected else colors.accent
                 ),
                 modifier = Modifier
                     .weight(1.6f)
@@ -1252,15 +1356,15 @@ private fun PrimaryStreamActionsRow(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = if (uiState.isPttPressed) Icons.Default.Mic else Icons.Default.TouchApp,
+                        imageVector = if (isPttPressed) Icons.Default.Mic else Icons.Default.TouchApp,
                         contentDescription = "Hold to talk",
-                        tint = if (uiState.isPttPressed) Color.White else colors.accent,
+                        tint = if (isPttPressed) Color.White else colors.accent,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (uiState.isPttPressed) "TALKING" else "HOLD TO TALK",
-                        color = if (uiState.isPttPressed) Color.White else colors.accent,
+                        text = if (isPttPressed) "TALKING" else "HOLD TO TALK",
+                        color = if (isPttPressed) Color.White else colors.accent,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
@@ -1299,11 +1403,11 @@ private fun PrimaryStreamActionsRow(
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(
                     1.5.dp,
-                    if (uiState.isPaused) colors.statusWarning else colors.border
+                    if (isPaused) colors.statusWarning else colors.border
                 ),
                 colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = if (uiState.isPaused) colors.statusWarning.copy(alpha = 0.14f) else colors.nestedSurface,
-                    contentColor = if (uiState.isPaused) colors.statusWarning else colors.textPrimary
+                    containerColor = if (isPaused) colors.statusWarning.copy(alpha = 0.14f) else colors.nestedSurface,
+                    contentColor = if (isPaused) colors.statusWarning else colors.textPrimary
                 ),
                 modifier = Modifier
                     .weight(1f)
@@ -1311,13 +1415,13 @@ private fun PrimaryStreamActionsRow(
                     .testTag("pause_resume_button")
             ) {
                 Icon(
-                    imageVector = if (uiState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                    imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(5.dp))
                 Text(
-                    text = stringResource(if (uiState.isPaused) R.string.btn_resume_short else R.string.btn_mute_short),
+                    text = stringResource(if (isPaused) R.string.btn_resume_short else R.string.btn_mute_short),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -1328,7 +1432,7 @@ private fun PrimaryStreamActionsRow(
 
 @Composable
 private fun HomeVoiceChatControlsContent(
-    voiceChatState: VoiceChatUiState,
+    voiceChatSummary: HomeVoiceChatSummary,
     compactHorizontal: Boolean,
     twoColumnExpanded: Boolean,
     onOpenVoiceChat: () -> Unit,
@@ -1339,8 +1443,8 @@ private fun HomeVoiceChatControlsContent(
     onPttPressChange: (Boolean) -> Unit
 ) {
     val colors = PhoneMicTheme.colors
-    val isHost = voiceChatState.role == VoiceChatRole.HOST
-    val effectiveMuted = voiceChatState.isMuted || (voiceChatState.isPttEnabled && !voiceChatState.isPttPressed)
+    val isHost = voiceChatSummary.role == VoiceChatRole.HOST
+    val effectiveMuted = voiceChatSummary.isMuted || (voiceChatSummary.isPttEnabled && !voiceChatSummary.isPttPressed)
     val actionHeight = if (compactHorizontal) 48.dp else 50.dp
 
     val roomSummaryStrip: @Composable () -> Unit = {
@@ -1379,7 +1483,7 @@ private fun HomeVoiceChatControlsContent(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = voiceChatState.activeRoomName,
+                        text = voiceChatSummary.activeRoomName,
                         color = colors.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -1389,9 +1493,9 @@ private fun HomeVoiceChatControlsContent(
                     Text(
                         text = buildString {
                             append(if (isHost) "Host" else "Client")
-                            append(" • ${voiceChatState.peers.size} online")
-                            if (voiceChatState.activeSpeakerName.isNotBlank()) {
-                                append(" • ${voiceChatState.activeSpeakerName}")
+                            append(" • ${voiceChatSummary.peerCount} online")
+                            if (voiceChatSummary.activeSpeakerName.isNotBlank()) {
+                                append(" • ${voiceChatSummary.activeSpeakerName}")
                             }
                         },
                         color = colors.textSecondary,
@@ -1404,21 +1508,21 @@ private fun HomeVoiceChatControlsContent(
                 FilledTonalIconButton(
                     onClick = onToggleDeafen,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = if (voiceChatState.isDeafened) colors.statusError.copy(alpha = 0.16f) else colors.cardSurface,
-                        contentColor = if (voiceChatState.isDeafened) colors.statusError else colors.textPrimary
+                        containerColor = if (voiceChatSummary.isDeafened) colors.statusError.copy(alpha = 0.16f) else colors.cardSurface,
+                        contentColor = if (voiceChatSummary.isDeafened) colors.statusError else colors.textPrimary
                     ),
                     modifier = Modifier
                         .size(48.dp)
                         .testTag("home_vc_deafen_button")
                 ) {
                     Icon(
-                        imageVector = if (voiceChatState.isDeafened) {
+                        imageVector = if (voiceChatSummary.isDeafened) {
                             Icons.AutoMirrored.Filled.VolumeOff
                         } else {
                             Icons.AutoMirrored.Filled.VolumeUp
                         },
                         contentDescription = stringResource(
-                            if (voiceChatState.isDeafened) R.string.vc_unmute_spk_btn else R.string.vc_mute_spk_btn
+                            if (voiceChatSummary.isDeafened) R.string.vc_unmute_spk_btn else R.string.vc_mute_spk_btn
                         ),
                         modifier = Modifier.size(18.dp)
                     )
@@ -1457,7 +1561,7 @@ private fun HomeVoiceChatControlsContent(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (voiceChatState.isPttEnabled) {
+            if (voiceChatSummary.isPttEnabled) {
                 OutlinedButton(
                     onClick = onLeaveRoom,
                     shape = RoundedCornerShape(10.dp),
@@ -1484,10 +1588,10 @@ private fun HomeVoiceChatControlsContent(
 
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = if (voiceChatState.isPttPressed) colors.statusConnected else colors.accentSoftBg,
+                    color = if (voiceChatSummary.isPttPressed) colors.statusConnected else colors.accentSoftBg,
                     border = BorderStroke(
                         width = 1.5.dp,
-                        color = if (voiceChatState.isPttPressed) colors.statusConnected else colors.accent
+                        color = if (voiceChatSummary.isPttPressed) colors.statusConnected else colors.accent
                     ),
                     modifier = Modifier
                         .weight(1.55f)
@@ -1512,15 +1616,15 @@ private fun HomeVoiceChatControlsContent(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            imageVector = if (voiceChatState.isPttPressed) Icons.Default.Mic else Icons.Default.TouchApp,
+                            imageVector = if (voiceChatSummary.isPttPressed) Icons.Default.Mic else Icons.Default.TouchApp,
                             contentDescription = "Hold to talk",
-                            tint = if (voiceChatState.isPttPressed) Color.White else colors.accent,
+                            tint = if (voiceChatSummary.isPttPressed) Color.White else colors.accent,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (voiceChatState.isPttPressed) "TALKING" else "HOLD TO TALK",
-                            color = if (voiceChatState.isPttPressed) Color.White else colors.accent,
+                            text = if (voiceChatSummary.isPttPressed) "TALKING" else "HOLD TO TALK",
+                            color = if (voiceChatSummary.isPttPressed) Color.White else colors.accent,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1
@@ -1549,7 +1653,7 @@ private fun HomeVoiceChatControlsContent(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = stringResource(
-                            if (voiceChatState.isMuted) R.string.vc_unmute_mic_btn else R.string.vc_mute_mic_btn
+                            if (voiceChatSummary.isMuted) R.string.vc_unmute_mic_btn else R.string.vc_mute_mic_btn
                         ),
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.Bold,
@@ -1625,7 +1729,7 @@ private fun HomeVoiceChatControlsContent(
                     letterSpacing = 0.7.sp
                 )
                 PttQuickToggleSurface(
-                    pushToTalkEnabled = voiceChatState.isPttEnabled,
+                    pushToTalkEnabled = voiceChatSummary.isPttEnabled,
                     showIcon = true,
                     labelText = "Push-to-Talk",
                     onPttToggleChange = onPttToggleChange,
@@ -1653,7 +1757,7 @@ private fun HomeVoiceChatControlsContent(
             )
             roomSummaryStrip()
             PttQuickToggleSurface(
-                pushToTalkEnabled = voiceChatState.isPttEnabled,
+                pushToTalkEnabled = voiceChatSummary.isPttEnabled,
                 showIcon = true,
                 labelText = "Push-to-Talk",
                 onPttToggleChange = onPttToggleChange,

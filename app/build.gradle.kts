@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.phonemic.kpmxaz"
     minSdk = 24
     targetSdk = 36
-    versionCode = 8
-    versionName = "1.4.4"
+    versionCode = 9
+    versionName = "1.4.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -46,6 +46,14 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug { signingConfig = signingConfigs.getByName("debugConfig") }
+    create("distribution") {
+      initWith(getByName("release"))
+      signingConfig = signingConfigs.getByName("debugConfig")
+      isDebuggable = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      matchingFallbacks += "release"
+    }
   }
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11

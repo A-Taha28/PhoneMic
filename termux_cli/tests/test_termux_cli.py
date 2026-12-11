@@ -912,7 +912,8 @@ def test_self_updater_release_and_git_modes():
                 return _FakeResp(release_json)
             return _FakeResp(tar_bytes)
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch.object(updater, "VERSION", "1.4.4"), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
             # 1) --check does not modify files
             chk, res = updater.perform_update(
                 check_only=True,

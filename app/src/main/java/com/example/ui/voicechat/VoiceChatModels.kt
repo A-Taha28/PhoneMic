@@ -109,8 +109,48 @@ data class VoiceChatUiState(
     val isDeafened: Boolean = false,
     val isPttEnabled: Boolean = false,
     val isPttPressed: Boolean = false,
-    val elapsedSeconds: Long = 0L,
     val roomStatusText: String = "",
     val activeSpeakerName: String = "",
     val peers: List<VoiceChatPeer> = emptyList()
 )
+
+@Immutable
+data class HomeVoiceChatSummary(
+    val inRoom: Boolean = false,
+    val role: VoiceChatRole = VoiceChatRole.CLIENT,
+    val activeRoomName: String = "",
+    val isMuted: Boolean = false,
+    val isDeafened: Boolean = false,
+    val isPttEnabled: Boolean = false,
+    val isPttPressed: Boolean = false,
+    val activeSpeakerName: String = "",
+    val peerCount: Int = 0
+)
+
+@Immutable
+data class StatusVoiceChatPeerItem(
+    val peerId: Int,
+    val nickname: String,
+    val isHost: Boolean,
+    val isSelf: Boolean,
+    val effectivelyMuted: Boolean,
+    val localVolume: Float
+)
+
+@Immutable
+data class StatusVoiceChatSummary(
+    val inRoom: Boolean = false,
+    val role: VoiceChatRole = VoiceChatRole.CLIENT,
+    val activeRoomName: String = "",
+    val activeHostIp: String = "",
+    val activePort: Int = 5002,
+    val activeHasPassword: Boolean = false,
+    val activeRoomVisible: Boolean = true,
+    val isMuted: Boolean = false,
+    val isDeafened: Boolean = false,
+    val isPttEnabled: Boolean = false,
+    val isPttPressed: Boolean = false,
+    val activeSpeakerName: String = "",
+    val peerItems: List<StatusVoiceChatPeerItem> = emptyList()
+)
+

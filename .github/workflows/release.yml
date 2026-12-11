@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag Name (e.g. v1.4.4)'
+        description: 'Release Tag Name (e.g. v1.4.5)'
         required: true
-        default: 'v1.4.4'
+        default: 'v1.4.5'
       release_title:
         description: 'Release Title'
         required: false
-        default: 'PhoneMic v1.4.4'
+        default: 'PhoneMic v1.4.5'
       is_draft:
         description: 'Create as Draft Release'
         type: boolean
@@ -72,8 +72,8 @@ jobs:
       - name: Run Android JVM unit tests
         run: gradle :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon --stacktrace
 
-      - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Build Distribution APK (non-debuggable, R8 minified, debugConfig-signed)
+        run: gradle :app:assembleDistribution --no-daemon --stacktrace
 
       - name: Build Signed Release APK (when upload keystore secrets are configured)
         env:
@@ -94,7 +94,7 @@ jobs:
       - name: Stage APK artifact
         run: |
           mkdir -p release_assets
-          cp app/build/outputs/apk/debug/app-debug.apk release_assets/PhoneMic-debug.apk
+          cp app/build/outputs/apk/distribution/app-distribution.apk release_assets/PhoneMic-debug.apk
           if [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
             cp app/build/outputs/apk/release/app-release.apk release_assets/PhoneMic-release.apk
           fi

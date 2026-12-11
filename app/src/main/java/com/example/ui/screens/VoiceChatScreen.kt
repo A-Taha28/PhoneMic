@@ -102,6 +102,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.ui.components.VoiceChatNicknameDialog
 import com.example.ui.components.VoiceChatPasswordPromptDialog
@@ -113,12 +114,14 @@ import com.example.ui.voicechat.VoiceChatPeer
 import com.example.ui.voicechat.VoiceChatPlatform
 import com.example.ui.voicechat.VoiceChatRole
 import com.example.ui.voicechat.VoiceChatUiState
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
 fun VoiceChatScreen(
     uiState: VoiceChatUiState,
+    vcElapsedSecondsFlow: StateFlow<Long>,
     onLobbyModeSelected: (VoiceChatLobbyMode) -> Unit,
     onNicknameSave: (String) -> Unit,
     onJoinRoomNameChange: (String) -> Unit,
@@ -224,6 +227,7 @@ fun VoiceChatScreen(
             if (uiState.inRoom) {
                 ActiveVoiceChatRoomContent(
                     uiState = uiState,
+                    vcElapsedSecondsFlow = vcElapsedSecondsFlow,
                     isHorizontal = isHorizontal,
                     onEditNicknameClick = { showNicknameDialog = true },
                     onActiveRoomVisibleChange = onActiveRoomVisibleChange,
@@ -1076,6 +1080,7 @@ private fun DiscoveredRoomRow(
 @Composable
 private fun ActiveVoiceChatRoomContent(
     uiState: VoiceChatUiState,
+    vcElapsedSecondsFlow: StateFlow<Long>,
     isHorizontal: Boolean,
     onEditNicknameClick: () -> Unit,
     onActiveRoomVisibleChange: (Boolean) -> Unit,
@@ -1189,14 +1194,7 @@ private fun ActiveVoiceChatRoomContent(
                                 )
                             }
                         }
-                        Text(
-                            text = formatDurationMmSs(uiState.elapsedSeconds),
-                            color = colors.accent,
-                            fontSize = 13.sp,
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.testTag("vc_room_timer")
-                        )
+                        VoiceChatRoomTimerText(vcElapsedSecondsFlow = vcElapsedSecondsFlow)
                     }
                 }
 
@@ -1779,6 +1777,22 @@ private fun ErrorNoticeStrip(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
         )
     }
+}
+
+@Composable
+private fun VoiceChatRoomTimerText(
+    vcElapsedSecondsFlow: StateFlow<Long>
+) {
+    val colors = PhoneMicTheme.colors
+    val elapsedSeconds by vcElapsedSecondsFlow.collectAsStateWithLifecycle()
+    Text(
+        text = formatDurationMmSs(elapsedSeconds),
+        color = colors.accent,
+        fontSize = 13.sp,
+        fontFamily = JetBrainsMonoFontFamily,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.testTag("vc_room_timer")
+    )
 }
 
 private fun formatDurationMmSs(totalSeconds: Long): String {

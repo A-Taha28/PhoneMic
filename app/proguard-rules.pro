@@ -12,10 +12,21 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep manifest-declared Activity and Service entry points intact across R8 shrinking.
+-keep class com.example.MainActivity { *; }
+-keep class com.example.PhoneMicService { *; }
+-keep class com.example.PhoneMicTileService { *; }
+-keep class com.example.FloatingMicOverlayService { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# CameraX discovers Camera2Config.DefaultProvider via reflection from manifest metadata.
+-keep class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
+
+# Preserve ZXing enum values()/valueOf() used by EnumMap<DecodeHintType, ...> and BarcodeFormat hints.
+-keepclassmembers enum com.google.zxing.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Preserve source/line numbers in stack traces while obfuscating original file names.
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile

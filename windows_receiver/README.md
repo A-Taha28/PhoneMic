@@ -2,13 +2,21 @@
 > **🤖 100% Made With AI**  
 > The entire PhoneMic project — including this receiver engine, GUI, DSP chain, CLI tool, Android app, and Termux transmitter — was written completely by Artificial Intelligence.
 
-# PhoneMic Receiver v1.4.4 (Windows & Linux)
+# PhoneMic Receiver v1.4.5 (Windows & Linux)
 
 Turn your Android phone into a low-latency PC microphone over **Wi-Fi** or **USB tethering** on **Windows 10/11** and **Arch Linux (PipeWire)**.
 The wire protocol is unchanged, so settings from earlier versions are carried over.
 
 > [!IMPORTANT]
 > **Tested Platforms Only:** The receiver has only been tested on **Windows 10/11** and **Arch Linux**. Other Linux distributions and macOS are untested.
+
+---
+
+## What's new in 1.4.5
+
+* **Android Release Optimization & Compose UI Efficiency**: Added an R8-minified, resource-shrunk, non-debuggable `distribution` build (`PhoneMic-debug.apk` shrunk from ~20.8 MB to ~2.99 MB while keeping the existing signing key), isolated high-frequency stream/voice-chat timers and telemetry from root recompositions, adopted `collectAsStateWithLifecycle()`, and upgraded Compose BOM to `2025.12.00`.
+* **Security & Protocol Hardening**: Added fault-isolated Voice Chat RX packet parsing, client-side `LEAVE` source/room validation, UDP control buffer length resets, and reliability hardening across Android, Windows/Linux `PhoneMicReceiver`, `phonemic_cli.py`, and Termux CLI.
+* **Synced `v1.4.5` Release**: Aligned versions across Android (`v1.4.5`, Build `9`), Termux CLI (`phonemic v1.4.5`), standalone `phonemic_cli.py`, and Windows/Linux `PhoneMicReceiver`.
 
 ---
 
