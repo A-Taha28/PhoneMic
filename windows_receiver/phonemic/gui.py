@@ -1388,7 +1388,8 @@ class App:
         rx = self.rx
         dev = rx.main_dev.name if rx.main_dev else "no output device"
         busy = int(round(self.proc.dsp_ms / 10.0 * 100.0))
-        lat_ms = int(round(rx.latency_estimate_ms()))
+        raw_lat = rx.smoothed_latency_ms() if hasattr(rx, "smoothed_latency_ms") else rx.latency_estimate_ms()
+        lat_ms = int(round(raw_lat))
         port = self.cfg.data["network"]["port"]
         best_ip = rx.netinfo.best_ip()
         left_empty = not self.status_left.cget("text")
@@ -2001,7 +2002,7 @@ class DashboardPage(Page):
             route_txt, route_fg = "No output stream open", T.WARN
 
         live = state in ("streaming", "muted")
-        lat = rx.latency_estimate_ms()
+        lat = rx.smoothed_latency_ms() if hasattr(rx, "smoothed_latency_ms") else rx.latency_estimate_ms()
         j = st.jitter_ms
         lp = st.loss_pct
         rate = st.bitrate_kbps

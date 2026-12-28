@@ -905,12 +905,14 @@ class ConnectPage(Page):
         card_ms = round(rx.main.latency_ms, 0)
         buf_ms = round(jb.depth_ms, 0)
         tgt_ms = round(jb.target_ms, 0)
+        ring_obj = getattr(rx.main, "ring", None)
+        ring_ms = round((ring_obj.level() * 1000.0 / 48000.0) if ring_obj is not None else 0.0, 0)
         fx_ms = round(rx.processor.latency_ms, 0)
         tot_ms = round(rx.latency_estimate_ms(), 0)
         net_cfg = app.cfg.data["network"]
         req_auth = bool(net_cfg.get("require_auth", False))
         s_key = str(net_cfg.get("stream_key", ""))
-        key = (rx.main.error, rx.main.active, dev_name, dev_api, card_ms, buf_ms, tgt_ms, fx_ms, tot_ms,
+        key = (rx.main.error, rx.main.active, dev_name, dev_api, card_ms, buf_ms, tgt_ms, ring_ms, fx_ms, tot_ms,
                rx.monitoring, rx.client_ip, rx.transport, since_txt, st.packets, net.port,
                bool(net.udp_error), bool(net.tcp_error), app.fw_state, req_auth, s_key)
         if key == self._slow_cache:
@@ -925,7 +927,7 @@ class ConnectPage(Page):
         else:
             self.out_status.configure(text="No output stream open.", fg=T.WARN)
         self.breakdown.configure(
-            text=f"Buffer {buf_ms:.0f}/{tgt_ms:.0f} ms + Card {card_ms:.0f} ms + FX {fx_ms:.0f} ms "
+            text=f"Buffer {buf_ms:.0f}/{tgt_ms:.0f} ms + Ring {ring_ms:.0f} ms + Card {card_ms:.0f} ms + FX {fx_ms:.0f} ms "
                  f"(~{tot_ms:.0f} ms total)")
         self.mon_btn.set_text("Stop monitoring" if rx.monitoring else "Start monitoring")
         self.mon_btn.set_style("active" if rx.monitoring else "normal")

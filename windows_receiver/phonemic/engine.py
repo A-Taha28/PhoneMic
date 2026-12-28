@@ -114,6 +114,71 @@ def resample_linear_to_48k(x: np.ndarray, sample_rate: int) -> np.ndarray:
     return np.interp(x_eval, xp, x).astype(np.float32)
 
 
+def resample_continuous_to_48k(x: np.ndarray, sample_rate: int, prev_sample=None):
+    """Resample float32 mono samples to 48 kHz carrying the previous sample across packet boundaries.
+
+    Returns `(resampled_48k, last_input_sample)`.
+    """
+    n = len(x)
+    if n == 0:
+        return np.zeros(0, dtype=np.float32), prev_sample
+    last_in = float(x[-1])
+    if sample_rate == 48000:
+        return x, last_in
+    if prev_sample is None:
+        return resample_linear_to_48k(x, sample_rate), last_in
+    prev = np.float32(prev_sample)
+    if sample_rate == 24000:
+        out = np.empty(n * 2, dtype=np.float32)
+        p_prev = np.empty(n, dtype=np.float32)
+        p_prev[0] = prev
+        if n > 1:
+            p_prev[1:] = x[:-1]
+        out[0::2] = (p_prev + x) * np.float32(0.5)
+        out[1::2] = x
+        return out, last_in
+    if sample_rate == 16000:
+        out = np.empty(n * 3, dtype=np.float32)
+        p_prev = np.empty(n, dtype=np.float32)
+        p_prev[0] = prev
+        if n > 1:
+            p_prev[1:] = x[:-1]
+        out[0::3] = p_prev * _TWO_THIRDS + x * _ONE_THIRD
+        out[1::3] = p_prev * _ONE_THIRD + x * _TWO_THIRDS
+        out[2::3] = x
+        return out, last_in
+    out_len = max(1, int(round(n * (48000.0 / float(sample_rate)))))
+    key = ("cont", n, out_len)
+    pair = _RESAMPLE_AXIS_CACHE.get(key)
+    if pair is None:
+        xp = np.arange(n + 1, dtype=np.float32)
+        x_eval = np.arange(1, out_len + 1, dtype=np.float32) * np.float32(float(n) / float(out_len))
+        pair = (xp, x_eval)
+        if len(_RESAMPLE_AXIS_CACHE) < 48:
+            _RESAMPLE_AXIS_CACHE[key] = pair
+    xp, x_eval = pair
+    ext = np.empty(n + 1, dtype=np.float32)
+    ext[0] = prev
+    ext[1:] = x
+    return np.interp(x_eval, xp, ext).astype(np.float32), last_in
+
+
+def _soft_limit_mix(summed: np.ndarray, knee: float = 0.85) -> np.ndarray:
+    """Keep mixed audio strictly linear below `knee`, soft-saturating only peaks above it."""
+    if len(summed) == 0:
+        return summed
+    mag = np.abs(summed)
+    if float(np.max(mag)) <= knee:
+        return summed
+    out = summed.copy()
+    k = np.float32(knee)
+    over = mag > k
+    if np.any(over):
+        scale = np.float32(1.0 - knee)
+        out[over] = np.sign(summed[over]) * (k + scale * np.tanh((mag[over] - k) / scale))
+    return out
+
+
 def _is_digital_silence(pcm, fmt_code: int = FMT_PCM_16) -> bool:
     """Fast check for exact digital silence payloads (mute keepalives)."""
     if not pcm:
@@ -139,6 +204,7 @@ class ClientSession:
         self.last_arrival = 0.0
         self.packets = 0
         self.bytes = 0
+        self.prev_sample = None
 
 
 # ==============================================================================
@@ -270,6 +336,7 @@ class JitterBuffer:
             self.skipped = False
             self._stable_t = self.clock()
             self._last_grow = 0.0
+            self._shrinking = False
             self._late_run = 0
             self._miss_t = 0.0
             self._win_min = 10 ** 9
@@ -426,6 +493,7 @@ class JitterBuffer:
         """Adaptive mode: network delivered audio later than the cushion allowed -> add one frame of cushion
         (at most every 0.5 s, up to +80 ms) and refill to the new depth."""
         self._stable_t = now
+        self._shrinking = False
         if self.adaptive and self.target < self.max_target and now - self._last_grow > 0.5:
             self.target += 1
             self.grown += 1
@@ -434,9 +502,14 @@ class JitterBuffer:
             self.prebuffer_t = now
 
     def _maybe_shrink(self, now):
-        if self.adaptive and self.target > self.base_target and now - self._stable_t > 20.0:
+        if not (self.adaptive and self.target > self.base_target):
+            return
+        # Wait 10 s after the last hiccup before stepping down, then 6 s per clean step.
+        wait_s = 6.0 if getattr(self, "_shrinking", False) else 10.0
+        if now - self._stable_t > wait_s:
             self.target -= 1
             self._stable_t = now
+            self._shrinking = self.target > self.base_target
 
 
 # ==============================================================================
@@ -508,6 +581,10 @@ class OutputPort:
         self.device = None
         self.channels = 2
         self.latency_ms = 0.0
+        self.opened_blocksize = None
+        self.opened_latency_arg = None
+        self.opened_fallback = False
+        self.actual_blocksize = 0
         self.error = ""
         self.xruns = 0
         self.starved = 0
@@ -552,10 +629,12 @@ class OutputPort:
                 pass
         chans = [2, 1] if (dev is None or dev.channels >= 2) else [1]
         sink_name = getattr(dev, "sink_name", "") if dev is not None else ""
+        pw_lat_map = {"low": f"{FRAME}/{SAMPLE_RATE}", "medium": f"{FRAME * 2}/{SAMPLE_RATE}", "high": f"{FRAME * 4}/{SAMPLE_RATE}"}
+        pw_lat = pw_lat_map.get(latency_mode)
         last = None
         for extra in extras:
             for ch in chans:
-                for blocksize, latency in ((FRAME, lat), (0, lat), (0, "high")):
+                for attempt_idx, (blocksize, latency) in enumerate(((FRAME, lat), (0, lat), (0, "high"))):
                     try:
                         kw = dict(samplerate=SAMPLE_RATE, channels=ch, dtype="float32", callback=self._callback,
                                   blocksize=blocksize, latency=latency,
@@ -566,6 +645,7 @@ class OutputPort:
                             with _PA_OPEN_LOCK:
                                 prev_pw = os.environ.get("PIPEWIRE_NODE")
                                 prev_pa = os.environ.get("PULSE_SINK")
+                                prev_pw_lat = os.environ.get("PIPEWIRE_LATENCY")
                                 try:
                                     if sink_name:
                                         os.environ["PIPEWIRE_NODE"] = sink_name
@@ -573,6 +653,10 @@ class OutputPort:
                                     else:
                                         os.environ.pop("PIPEWIRE_NODE", None)
                                         os.environ.pop("PULSE_SINK", None)
+                                    if pw_lat and attempt_idx < 2:
+                                        os.environ["PIPEWIRE_LATENCY"] = pw_lat
+                                    else:
+                                        os.environ.pop("PIPEWIRE_LATENCY", None)
                                     s = self.sd.OutputStream(**kw)
                                     s.start()
                                 finally:
@@ -584,10 +668,18 @@ class OutputPort:
                                         os.environ.pop("PULSE_SINK", None)
                                     else:
                                         os.environ["PULSE_SINK"] = prev_pa
+                                    if prev_pw_lat is None:
+                                        os.environ.pop("PIPEWIRE_LATENCY", None)
+                                    else:
+                                        os.environ["PIPEWIRE_LATENCY"] = prev_pw_lat
                         else:
                             s = self.sd.OutputStream(**kw)
                             s.start()
                         self.stream, self.channels = s, ch
+                        self.opened_blocksize = blocksize
+                        self.opened_latency_arg = latency
+                        self.opened_fallback = attempt_idx > 0
+                        self.actual_blocksize = 0
                         try:
                             self.latency_ms = float(s.latency) * 1000.0
                         except Exception:
@@ -603,6 +695,8 @@ class OutputPort:
         try:
             if status and getattr(status, "output_underflow", False):
                 self.xruns += 1
+            if frames > 0 and frames != self.actual_blocksize:
+                self.actual_blocksize = int(frames)
             if frames > len(self._tmp):
                 self._tmp = np.zeros(frames * 2, np.float32)
             tmp = self._tmp
@@ -686,16 +780,30 @@ class Recorder:
         part = 1
         base_path = self.path
         MAX_FRAMES_PER_FILE = 950_000_000  # ~1.9 GB in 16-bit mono PCM (under 2GB / 4GB limit)
+        BATCH_BLOCKS = 16
         part_frames = 0
         try:
-            while True:
+            running = True
+            while running:
                 blk = q.get()
                 if blk is None:
                     break
-                pcm = (np.clip(blk, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                batch = [blk]
+                while len(batch) < BATCH_BLOCKS:
+                    try:
+                        nxt = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        running = False
+                        break
+                    batch.append(nxt)
+                joined = batch[0] if len(batch) == 1 else np.concatenate(batch)
+                pcm = (np.clip(joined, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
                 wf.writeframes(pcm)
-                self.frames += len(blk)
-                part_frames += len(blk)
+                n_frames = len(joined)
+                self.frames += n_frames
+                part_frames += n_frames
 
                 # Rollover before hitting 2GB boundary
                 if part_frames >= MAX_FRAMES_PER_FILE:
@@ -789,6 +897,7 @@ class NetServer:
         with self._tcp_lock:
             clients = list(self._tcp_clients.values())
             self._tcp_clients.clear()
+            self._tcp_auth.clear()
             workers = list(self._tcp_threads)
             self._tcp_threads.clear()
         for s in (self.udp, self.tcp_server, *clients):
@@ -1145,11 +1254,12 @@ class NetServer:
         if has_key and (require_auth or addr_auth):
             signed_pkt = self._next_auth_cmd(cmd, key_bytes)
 
-        if self.udp is not None and addr and "UDP" in transport:
+        udp = self.udp
+        if udp is not None and addr and "UDP" in transport:
             if not require_auth or signed_pkt is not None:
                 pkt = signed_pkt if (signed_pkt is not None and (require_auth or addr_auth)) else cmd
                 try:
-                    self.udp.sendto(pkt, addr)
+                    udp.sendto(pkt, addr)
                     sent = True
                 except Exception:
                     pass
@@ -1211,7 +1321,9 @@ class Receiver:
         self.client_channels = 1
         self.client_fmt_code = FMT_PCM_16
         self._clients_lock = threading.RLock()
+        self._stats_lock = threading.Lock()
         self.client_streams = {}          # addr -> ClientSession for multi-device mixing
+        self._primary_prev_sample = None
         self.transport = "UDP"
         self.tone_left = 0
         self.tone_total = 0
@@ -1249,6 +1361,8 @@ class Receiver:
         self._next_block_t = 0.0
         self._health_t = 0.0
         self._dsp_loop_ms = 0.0
+        self._lat_smooth_ms = None
+        self._lat_smooth_t = 0.0
 
     # -- lifecycle -------------------------------------------------------------------
     def start(self):
@@ -1363,8 +1477,14 @@ class Receiver:
     def open_main(self):
         ok = self.main.open(self.main_dev, self.config.data["audio"]["output_latency"])
         if ok:
-            self.log.info(f"Output open: {self.main_dev.name if self.main_dev else 'default'} "
-                          f"({self.main.latency_ms:.0f} ms device latency)")
+            tag = " fallback" if self.main.opened_fallback else ""
+            bs = self.main.opened_blocksize
+            la = self.main.opened_latency_arg
+            self.log.info(
+                f"Output open: {self.main_dev.name if self.main_dev else 'default'} "
+                f"({self.main.latency_ms:.0f} ms device latency, ch={self.main.channels}, "
+                f"block={bs}, lat={la}{tag})"
+            )
         return ok
 
     def set_api(self, api_pref):
@@ -1625,11 +1745,34 @@ class Receiver:
 
     @property
     def ring_target(self):
-        return int(FRAME * self.RING_FRAMES.get(self.config.data["audio"]["output_latency"], 2.0))
+        base = int(FRAME * self.RING_FRAMES.get(self.config.data["audio"]["output_latency"], 2.0))
+        cb = self.main.actual_blocksize
+        if cb > 0:
+            # Keep enough ring headroom to satisfy one larger PipeWire/ALSA callback without starving.
+            return min(FRAME * 6, max(base, cb + FRAME // 2))
+        return base
 
     def latency_estimate_ms(self):
         ring_ms = self.main.ring.level() * 1000.0 / SAMPLE_RATE
         return self.jb.depth_ms + ring_ms + self.main.latency_ms + self.processor.latency_ms
+
+    def _update_latency_ema(self, now):
+        inst = self.latency_estimate_ms()
+        prev = self._lat_smooth_ms
+        if prev is None or self._lat_smooth_t <= 0.0:
+            self._lat_smooth_ms = inst
+            self._lat_smooth_t = now
+            return
+        dt = now - self._lat_smooth_t
+        if dt <= 0.0:
+            return
+        self._lat_smooth_t = now
+        # 0.5 s time-constant smooths out fast sawtooth drains without hiding real latency shifts.
+        alpha = min(1.0, dt / 0.5)
+        self._lat_smooth_ms = prev + alpha * (inst - prev)
+
+    def smoothed_latency_ms(self):
+        return self.latency_estimate_ms() if self._lat_smooth_ms is None else self._lat_smooth_ms
 
     # -- session ownership & packet ingest -----------------------------------------
     def _transfer_jb_state(self, src_jb, dst_jb):
@@ -1673,13 +1816,13 @@ class Receiver:
         self.client_channels = survivor.channels
         self.client_fmt_code = survivor.fmt_code
 
-    def _decode_pcm_48k(self, pcm, sample_rate, channels=1, fmt_code=FMT_PCM_16):
+    def _decode_pcm_48k(self, pcm, sample_rate, channels=1, fmt_code=FMT_PCM_16, prev_sample=None, return_state=False):
         ch = 2 if channels == 2 else 1
         bps = FMT_BYTES_PER_SAMPLE.get(fmt_code, 2)
         stride = ch * bps
         usable = len(pcm) - (len(pcm) % stride)
         if usable < stride:
-            return _ZERO_FRAME
+            return (_ZERO_FRAME, prev_sample) if return_state else _ZERO_FRAME
         raw_bytes = memoryview(pcm)[:usable]
 
         if fmt_code == FMT_PCM_16:
@@ -1697,23 +1840,29 @@ class Receiver:
             np.nan_to_num(x, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
             np.clip(x, -1.0, 1.0, out=x)
         else:
-            return _ZERO_FRAME
+            return (_ZERO_FRAME, prev_sample) if return_state else _ZERO_FRAME
 
         if ch == 2:
             even_pairs = (len(x) // 2) * 2
             x = (x[0:even_pairs:2] + x[1:even_pairs:2]) * np.float32(0.5)
 
+        last_in = float(x[-1]) if len(x) else prev_sample
         if sample_rate != 48000:
-            x = resample_linear_to_48k(x, sample_rate)
+            if return_state:
+                x, last_in = resample_continuous_to_48k(x, sample_rate, prev_sample=prev_sample)
+            else:
+                x = resample_linear_to_48k(x, sample_rate)
 
         n = len(x)
         if n < FRAME:
             padded = np.zeros(FRAME, np.float32)
             padded[:n] = x
-            return padded
-        if n > FRAME:
-            return x[:FRAME]
-        return x
+            out = padded
+        elif n > FRAME:
+            out = x[:FRAME]
+        else:
+            out = x
+        return (out, last_in) if return_state else out
 
     def on_packet(self, seq, pcm, addr, transport, sample_rate=48000, channels=1, fmt_code=FMT_PCM_16, authenticated=False):
         now = time.monotonic()
@@ -1800,75 +1949,87 @@ class Receiver:
             else:
                 session.jb.push(seq, pcm)
 
-        # Primary client metadata & stats assignment
-        if is_new_primary:
-            first = st.last_packet == 0 or ip != self.client_ip
-            self.client_ip, self.client_addr, self.transport = ip, addr, transport
-            self.client_sample_rate = sample_rate
-            self.client_channels = ch_norm
-            self.client_fmt_code = fmt_code
-            ignored = st.ignored
-            st.reset_session()
-            st.ignored = ignored
-            st.stream_start = now
-            self._reset_dsp = True
-            self.log.info(f"{'Phone connected' if first else 'Stream resumed'}: {ip} via {transport} ({sample_rate // 1000}kHz)")
-        elif ip == self.client_ip:
-            self.client_addr, self.transport = addr, transport
-            if is_primary_session:
+        # Primary client metadata & stats assignment (guarded against concurrent multi-phone threads)
+        with self._stats_lock:
+            if is_new_primary:
+                first = st.last_packet == 0 or ip != self.client_ip
+                self.client_ip, self.client_addr, self.transport = ip, addr, transport
                 self.client_sample_rate = sample_rate
                 self.client_channels = ch_norm
                 self.client_fmt_code = fmt_code
+                self._primary_prev_sample = None
+                session.prev_sample = None
+                ignored = st.ignored
+                st.reset_session()
+                st.ignored = ignored
+                st.stream_start = now
+                self._reset_dsp = True
+                self.log.info(f"{'Phone connected' if first else 'Stream resumed'}: {ip} via {transport} ({sample_rate // 1000}kHz)")
+            elif ip == self.client_ip:
+                self.client_addr, self.transport = addr, transport
+                if is_primary_session:
+                    self.client_sample_rate = sample_rate
+                    self.client_channels = ch_norm
+                    self.client_fmt_code = fmt_code
 
-        st.packets += 1
-        st.bytes += len(pcm)
-        st.last_packet = now
+            session.packets += 1
+            session.bytes += len(pcm)
+            session.last_seq = seq
+            session.last_arrival = now
 
-        # sequence accounting + RFC3550-style jitter (skip sparse mute keepalives & first resume packet)
-        if not is_new_primary and is_keepalive:
-            st._suppress_next_jitter = True
-            if seq is not None:
+            st.packets += 1
+            st.bytes += len(pcm)
+            st.last_packet = now
+
+            # Track sequence loss and RFC3550-style jitter strictly on the primary session
+            # so concurrent multi-phone packets never interleave sequence numbers.
+            if not is_primary_session:
+                return
+
+            if not is_new_primary and is_keepalive:
+                st._suppress_next_jitter = True
+                if seq is not None:
+                    if st.last_seq is not None:
+                        step = (seq - st.last_seq) & MASK32
+                        if 1 <= step < 1000:
+                            st.lost += step - 1
+                            st.last_seq = seq
+                        elif step > 0xFFFFF000:
+                            st.reordered += 1
+                            st.lost = max(0, st.lost - 1)
+                        elif step != 0:
+                            st.last_seq = seq
+                    else:
+                        st.last_seq = seq
+            elif seq is not None:
                 if st.last_seq is not None:
                     step = (seq - st.last_seq) & MASK32
                     if 1 <= step < 1000:
                         st.lost += step - 1
+                        if st._suppress_next_jitter:
+                            st._suppress_next_jitter = False
+                        elif st.last_arrival and step < 50:
+                            d = (now - st.last_arrival) * 1000.0 - step * FRAME_MS
+                            st.jitter_ms += (abs(d) - st.jitter_ms) / 16.0
                         st.last_seq = seq
-                    elif step > 0xFFFFF000:
+                    elif step == 0:
+                        pass
+                    elif step > 0xFFFFF000:           # slightly older than the newest (reordered)
                         st.reordered += 1
                         st.lost = max(0, st.lost - 1)
-                    elif step != 0:
-                        st.last_seq = seq
-                else:
-                    st.last_seq = seq
-        elif seq is not None:
-            if st.last_seq is not None:
-                step = (seq - st.last_seq) & MASK32
-                if 1 <= step < 1000:
-                    st.lost += step - 1
-                    if st._suppress_next_jitter:
+                    else:
                         st._suppress_next_jitter = False
-                    elif st.last_arrival and step < 50:
-                        d = (now - st.last_arrival) * 1000.0 - step * FRAME_MS
-                        st.jitter_ms += (abs(d) - st.jitter_ms) / 16.0
-                    st.last_seq = seq
-                elif step == 0:
-                    pass
-                elif step > 0xFFFFF000:           # slightly older than the newest (reordered)
-                    st.reordered += 1
-                    st.lost = max(0, st.lost - 1)
+                        st.last_seq = seq
                 else:
                     st._suppress_next_jitter = False
                     st.last_seq = seq
             else:
-                st._suppress_next_jitter = False
-                st.last_seq = seq
-        else:
-            if st._suppress_next_jitter:
-                st._suppress_next_jitter = False
-            elif st.last_arrival:
-                d = (now - st.last_arrival) * 1000.0 - len(pcm) * 500.0 / SAMPLE_RATE
-                st.jitter_ms += (abs(d) - st.jitter_ms) / 16.0
-        st.last_arrival = now
+                if st._suppress_next_jitter:
+                    st._suppress_next_jitter = False
+                elif st.last_arrival:
+                    d = (now - st.last_arrival) * 1000.0 - len(pcm) * 500.0 / SAMPLE_RATE
+                    st.jitter_ms += (abs(d) - st.jitter_ms) / 16.0
+            st.last_arrival = now
 
     # -- engine thread ---------------------------------------------------------------
     def _engine_loop(self):
@@ -1905,6 +2066,7 @@ class Receiver:
                         if now - self._next_block_t > 0.1:
                             self._next_block_t = now
                 self._dsp_loop_ms = 0.9 * self._dsp_loop_ms + 0.1 * (time.perf_counter() - t0) * 1000.0
+                self._update_latency_ema(now)
                 if self._preview_port.active:
                     if self._preview_left <= 0 and self._preview_port.ring.level() == 0:
                         if self._preview_idle_at == 0.0:
@@ -1933,11 +2095,31 @@ class Receiver:
         return None
 
     def _health_check(self):
-        """Reopen the output if the device vanished (USB headset unplugged, driver reset...)."""
+        """Reopen the output if the device vanished (USB headset unplugged, driver reset, PipeWire restart...)."""
         if self.sd is None or self.main_dev is None:
             return
         if not self.main.active:
             self.log.warn("Output device stopped - trying to reopen")
+            audio_cfg = self.config.data["audio"]
+            if (
+                system.IS_LINUX
+                and getattr(self.sd, "__name__", "") != "fake_sd"
+                and audio_cfg.get("linux_auto_virtual_mic", True)
+                and (
+                    (self.main_dev is not None and self.main_dev.is_cable)
+                    or self.config.data.get("target_device_name") == virtual_mic.FRIENDLY_DEVICE_LABEL
+                )
+            ):
+                ok, msg, created = virtual_mic.ensure_virtual_mic_alive(
+                    backend_pref=audio_cfg.get("linux_virtual_mic_backend", "auto"),
+                    enable_rnnoise=bool(audio_cfg.get("linux_rnnoise", False)),
+                )
+                if created:
+                    self._created_virtual_mic = True
+                if ok and created:
+                    self.log.info(msg)
+                elif not ok:
+                    self.log.warn(msg)
             self.refresh_devices()
             if not self.open_main():
                 self._health_t = time.monotonic() + 8.0         # back off after a failure
@@ -2041,8 +2223,18 @@ class Receiver:
                 p_pcm, p_kind = s.jb.pop()
                 if s.jb is self.jb:
                     primary_kind = p_kind
+                if s.jb.take_skipped():
+                    s.prev_sample = None
+                    self._after_gap = True
                 if p_pcm is not None:
-                    multi_blocks.append(self._decode_pcm_48k(p_pcm, s.sample_rate, s.channels, s.fmt_code))
+                    blk, last_in = self._decode_pcm_48k(
+                        p_pcm, s.sample_rate, s.channels, s.fmt_code,
+                        prev_sample=s.prev_sample, return_state=True,
+                    )
+                    s.prev_sample = last_in
+                    multi_blocks.append(blk)
+                elif p_kind == WAIT:
+                    s.prev_sample = None
             kind = primary_kind
         else:
             # Single-session (shares self.jb) or zero sessions (fade-out/idle drain)
@@ -2059,9 +2251,12 @@ class Receiver:
             self._reset_dsp = False
             self.processor.reset()
             self._after_gap = True
+            self._primary_prev_sample = None
+            for s in sessions:
+                s.prev_sample = None
 
         if multi_blocks:
-            # Multi-device active mixing (sum or auto-duck)
+            # Multi-device active mixing (linear below soft-limiter knee so quiet speech stays clean)
             if net_cfg.get("mix_mode", "sum") == "duck":
                 powers = [float(np.dot(b, b)) / len(b) for b in multi_blocks]
                 max_idx = int(np.argmax(powers))
@@ -2069,17 +2264,15 @@ class Receiver:
                 for idx, b in enumerate(multi_blocks):
                     weight = np.float32(1.0 if idx == max_idx or powers[max_idx] < 1e-4 else 0.25)
                     summed += b * weight
-                x = np.tanh(summed * np.float32(1.1))
+                x = _soft_limit_mix(summed)
             else:
                 summed = np.zeros(FRAME, dtype=np.float32)
                 for b in multi_blocks:
                     summed += b
-                x = np.tanh(summed)
+                x = _soft_limit_mix(summed)
             self._last_raw = x
             self._plc_run = 0
             pcm = True
-            if self.jb.take_skipped():
-                self._after_gap = True
         elif n_sessions > 1 and kind == WAIT:
             self._plc_run = 0
             self._last_raw = None
@@ -2101,6 +2294,9 @@ class Receiver:
             self._plc_run = 0
             self._last_raw = None
             self._after_gap = True
+            self._primary_prev_sample = None
+            if n_sessions == 1:
+                sessions[0].prev_sample = None
             if tone is None and prev_blk is None:
                 self.processor.level_peak = 0.0
                 self.processor.level_rms = 0.0
@@ -2117,12 +2313,24 @@ class Receiver:
 
         if not multi_blocks:
             if pcm is not None:
-                x = self._decode_pcm_48k(pcm, self.client_sample_rate, self.client_channels, self.client_fmt_code)
+                skipped = self.jb.take_skipped()
+                if skipped:
+                    self._after_gap = True
+                    self._primary_prev_sample = None
+                prev_s = None if skipped else (sessions[0].prev_sample if n_sessions == 1 else self._primary_prev_sample)
+                x, last_in = self._decode_pcm_48k(
+                    pcm, self.client_sample_rate, self.client_channels, self.client_fmt_code,
+                    prev_sample=prev_s, return_state=True,
+                )
+                if n_sessions == 1:
+                    sessions[0].prev_sample = last_in
+                self._primary_prev_sample = last_in
                 self._last_raw = x
                 self._plc_run = 0
-                if self.jb.take_skipped():
-                    self._after_gap = True
             else:                                           # packet lost: repeat + fade the last block
+                self._primary_prev_sample = None
+                if n_sessions == 1:
+                    sessions[0].prev_sample = None
                 self._plc_run += 1
                 if not self.paused:
                     self.stats.plc_frames += 1

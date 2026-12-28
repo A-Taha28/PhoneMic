@@ -193,6 +193,20 @@ class TestLinuxHotkeysAndVirtualMic(unittest.TestCase):
             "/usr/lib/ladspa/librnnoise_ladspa.so",
         )
 
+    def test_pactl_virtual_mic_args_no_remix(self):
+        sink_args = virtual_mic.build_pactl_null_sink_args(channels=2)
+        self.assertIn("channels=2", sink_args)
+        self.assertIn("channel_map=front-left,front-right", sink_args)
+        src_args = virtual_mic.build_pactl_remap_source_args(channels=2)
+        self.assertIn("channels=2", src_args)
+        self.assertIn("master_channel_map=front-left,front-right", src_args)
+        self.assertIn("channel_map=front-left,front-right", src_args)
+        self.assertIn("remix=no", src_args)
+        mono_src = virtual_mic.build_pactl_remap_source_args(channels=1)
+        self.assertIn("channels=1", mono_src)
+        self.assertIn("channel_map=mono", mono_src)
+        self.assertIn("remix=no", mono_src)
+
 
 if __name__ == "__main__":
     unittest.main()

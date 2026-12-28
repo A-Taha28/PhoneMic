@@ -98,6 +98,54 @@ def build_pw_loopback_command(sink_name=SINK_NAME, source_name=SOURCE_NAME, chan
     ]
 
 
+def build_pactl_null_sink_args(sink_name=SINK_NAME, sink_desc=SINK_DESC, channels=2):
+    """Return `pactl load-module` arguments for a null sink with explicit channel map."""
+    ch = 2 if int(channels) >= 2 else 1
+    cmap = "front-left,front-right" if ch == 2 else "mono"
+    return [
+        "load-module",
+        "module-null-sink",
+        f"sink_name={sink_name}",
+        f"channels={ch}",
+        f"channel_map={cmap}",
+        f"sink_properties=device.description={sink_desc}",
+    ]
+
+
+def build_pactl_remap_source_args(sink_name=SINK_NAME, source_name=SOURCE_NAME, source_desc=SOURCE_DESC, channels=2):
+    """Return `pactl load-module` arguments for a remapped source without channel remix attenuation."""
+    ch = 2 if int(channels) >= 2 else 1
+    cmap = "front-left,front-right" if ch == 2 else "mono"
+    return [
+        "load-module",
+        "module-remap-source",
+        f"master={sink_name}.monitor",
+        f"source_name={source_name}",
+        f"channels={ch}",
+        f"master_channel_map={cmap}",
+        f"channel_map={cmap}",
+        "remix=no",
+        f"source_properties=device.description={source_desc}",
+    ]
+
+
+def _ensure_unity_volume(sink_name=SINK_NAME, source_name=SOURCE_NAME):
+    """Set newly created virtual sink/source to unity 100% (0 dB) and unmuted.
+
+    WirePlumber defaults new routes to 0.064 cubic (40%), which makes the virtual mic far
+    quieter than Windows VB-CABLE (100% / 0 dB). Never boosts above 100%.
+    """
+    if not pactl_available():
+        return
+    for cmd in (
+        ("set-sink-mute", sink_name, "0"),
+        ("set-sink-volume", sink_name, "100%"),
+        ("set-source-mute", source_name, "0"),
+        ("set-source-volume", source_name, "100%"),
+    ):
+        _run_pactl(*cmd)
+
+
 def build_rnnoise_filter_chain_conf(plugin_path, target_source=SOURCE_NAME, output_name=RNNOISE_SOURCE_NAME,
                                     vad_threshold=50.0):
     """Generate a PipeWire `libpipewire-module-filter-chain` config snippet for RNNoise."""
@@ -506,6 +554,8 @@ def _create_via_pw_loopback(channels=2):
         time.sleep(0.05)
     with _LOCK:
         _PW_LOOPBACK_PROC = proc
+    if ready:
+        _ensure_unity_volume(SINK_NAME, SOURCE_NAME)
     suffix = "" if ready else " (registering)"
     return True, f"Created PipeWire pw-loopback virtual mic '{SOURCE_NAME}'{suffix}.", True
 
@@ -557,12 +607,7 @@ def create_virtual_mic(backend_pref="auto", channels=2, enable_rnnoise=False):
     created_new = False
     new_ids = []
     if SINK_NAME not in sinks:
-        p = _run_pactl(
-            "load-module",
-            "module-null-sink",
-            f"sink_name={SINK_NAME}",
-            f"sink_properties=device.description={SINK_DESC}",
-        )
+        p = _run_pactl(*build_pactl_null_sink_args(SINK_NAME, SINK_DESC, channels=channels))
         if not p or p.returncode != 0:
             err = (p.stderr or p.stdout or "pactl failed").strip() if p else "failed to run pactl"
             return False, f"Could not create {SINK_NAME}: {err}", False
@@ -578,13 +623,7 @@ def create_virtual_mic(backend_pref="auto", channels=2, enable_rnnoise=False):
 
     sources = list_sources_short()
     if SOURCE_NAME not in sources:
-        p2 = _run_pactl(
-            "load-module",
-            "module-remap-source",
-            f"master={SINK_NAME}.monitor",
-            f"source_name={SOURCE_NAME}",
-            f"source_properties=device.description={SOURCE_DESC}",
-        )
+        p2 = _run_pactl(*build_pactl_remap_source_args(SINK_NAME, SOURCE_NAME, SOURCE_DESC, channels=channels))
         if not p2 or p2.returncode != 0:
             err = (p2.stderr or p2.stdout or "pactl failed").strip() if p2 else "failed to run pactl"
             # Roll back partially created sink if we just loaded it
@@ -601,6 +640,9 @@ def create_virtual_mic(backend_pref="auto", channels=2, enable_rnnoise=False):
             for mid in new_ids:
                 if mid not in _SESSION_MODULES:
                     _SESSION_MODULES.append(mid)
+
+    if created_new:
+        _ensure_unity_volume(SINK_NAME, SOURCE_NAME)
 
     msg = f"Created {backend} virtual mic '{SOURCE_NAME}' -> sink '{SINK_NAME}'."
     if enable_rnnoise:
