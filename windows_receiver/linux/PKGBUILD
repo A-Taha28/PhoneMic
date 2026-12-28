@@ -19,12 +19,16 @@ depends=(
     'pipewire-pulse'
 )
 optdepends=(
-    'pipewire: low-latency audio server (recommended)'
+    'pipewire: low-latency audio server with pw-loopback virtual mic (recommended)'
+    'noise-suppression-for-voice: PipeWire RNNoise LADSPA filter-chain suppression'
     'pavucontrol: graphical PulseAudio/PipeWire mixer and stream routing'
     'qpwgraph: graphical PipeWire audio patchbay'
     'python-pystray: system tray icon integration'
+    'libnotify: desktop notifications (notify-send) on connect/disconnect/mute'
+    'polkit: passwordless dynamic firewall toggling (see /usr/share/doc/phonemic-receiver/)'
+    'xdg-desktop-portal: Wayland desktop portal integration'
     'ufw: simple firewall rule configuration'
-    'firewalld: firewall rule configuration'
+    'firewalld: dynamic runtime firewall rule configuration'
     'zenity: GTK error/status dialogs'
 )
 source=()
@@ -53,6 +57,10 @@ package() {
 
     install -Dm644 "$src_root/linux/phonemic-receiver.desktop" \
         "$pkgdir/usr/share/applications/phonemic-receiver.desktop"
+    install -Dm644 "$src_root/linux/phonemic-receiver.service" \
+        "$pkgdir/usr/lib/systemd/user/phonemic-receiver.service"
+    install -Dm644 "$src_root/linux/50-phonemic-firewall.rules" \
+        "$pkgdir/usr/share/doc/phonemic-receiver/50-phonemic-firewall.rules"
     install -Dm644 "$src_root/assets/phonemic.png" \
         "$pkgdir/usr/share/icons/hicolor/256x256/apps/phonemic-receiver.png"
     install -Dm644 "$src_root/README.md" \

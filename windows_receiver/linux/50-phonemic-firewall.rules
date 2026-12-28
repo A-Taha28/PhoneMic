@@ -1,0 +1,21 @@
+/*
+ * Optional polkit rule for passwordless dynamic firewall toggling with firewalld.
+ *
+ * Install manually on Arch Linux (if you use firewalld and want PhoneMic to open
+ * and close its UDP/TCP port automatically without password prompts):
+ *
+ *   sudo install -Dm644 50-phonemic-firewall.rules /etc/polkit-1/rules.d/50-phonemic-firewall.rules
+ *
+ * Scoped strictly to active local users in the `wheel` group controlling firewalld
+ * runtime rules. It does NOT grant root shell execution or arbitrary commands.
+ */
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.fedoraproject.FirewallD1.all" ||
+         action.id == "org.fedoraproject.FirewallD1.config" ||
+         action.id == "org.fedoraproject.FirewallD1.info") &&
+        subject.active &&
+        subject.local &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});

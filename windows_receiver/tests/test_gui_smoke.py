@@ -309,15 +309,13 @@ app.toggle_ui_mode(); assert app.ui_mode == "default"
 assert app.root._geo == "1000x700+-900+90", app.root._geo
 print("   PASS")
 
-print("13. live theme rebuild, monochrome/soft modes, and binder scope cleanup")
-app.binder.set(sm.BY_KEY["app.soft_colors"], False)
+print("13. live theme rebuild, monochrome mode, and binder scope cleanup")
 app.binder.set(sm.BY_KEY["app.accent"], "teal")
 saved = widgets.T.ACCENT
 assert saved == widgets.ACCENTS["teal"][0]
 widgets.apply_accent("blue"); assert widgets.T.ACCENT == widgets.ACCENTS["blue"][0] and widgets.FlatButton.STYLES["primary"][0] == widgets.T.ACCENT
 widgets.apply_accent("mono"); assert widgets.T.IS_MONO and widgets.T.ACCENT == widgets.ACCENTS["mono"][0]
-widgets.apply_accent("teal", soft=True); assert widgets.T.SOFT_COLORS and widgets.T.ACCENT == widgets.SOFT_ACCENTS["teal"][0]
-widgets.apply_accent("teal", soft=False); assert not widgets.T.SOFT_COLORS and not widgets.T.IS_MONO and widgets.T.ACCENT == saved
+widgets.apply_accent("teal"); assert not widgets.T.IS_MONO and widgets.T.ACCENT == saved
 
 # Full live rebuild via binder on Settings(recording tab) & Sound(eq stage) without leaking binder callbacks
 app.show_page("settings"); app.pages["settings"]._pick_tab("recording")
@@ -331,12 +329,11 @@ assert widgets.T.IS_MONO and app.pages["settings"].active_tab == "recording"
 assert len(app.binder.any_listeners) == after_blue_any == shell_any, (len(app.binder.any_listeners), after_blue_any, shell_any)
 app.show_page("sound"); app.pages["sound"].pick_stage("eq"); app.pages["sound"].eq_pick(2)
 sound_base_any = len(app.binder.any_listeners)
-app.binder.set(sm.BY_KEY["app.soft_colors"], True)
+app.binder.set(sm.BY_KEY["app.accent"], "blue")
 assert app.current == "sound" and app.pages["sound"].stage_id == "eq" and app.pages["sound"].eq_band == 2
-app.binder.set(sm.BY_KEY["app.soft_colors"], False)
 app.binder.set(sm.BY_KEY["app.accent"], "teal")
 assert len(app.binder.any_listeners) == sound_base_any, (len(app.binder.any_listeners), sound_base_any)
-assert not widgets.T.IS_MONO and not widgets.T.SOFT_COLORS and widgets.T.ACCENT == saved
+assert not widgets.T.IS_MONO and widgets.T.ACCENT == saved
 app.show_page("dashboard"); tick(2)
 print("   PASS")
 

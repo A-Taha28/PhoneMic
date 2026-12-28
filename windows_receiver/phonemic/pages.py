@@ -1119,10 +1119,11 @@ class SettingsPage(Page):
     def _sync_keys_note(self):
         if self.keys_note is None:
             return
+        from .hotkeys import backend_summary
         if not self.app.hotkeys.available:
-            self.keys_note.configure(
-                text="In-app shortcuts (Ctrl+M/E/R/B/F, F10) work on Linux. Global background hotkeys require Windows."
-            )
+            self.keys_note.configure(text=backend_summary(self.app.hotkeys.backend))
+        elif getattr(self.app.hotkeys.backend, "name", "") == "x11":
+            self.keys_note.configure(text=backend_summary(self.app.hotkeys.backend))
         else:
             self.keys_note.configure(text="Shortcuts pass through to games cleanly. Mouse side buttons work great for Push-to-Talk.")
 

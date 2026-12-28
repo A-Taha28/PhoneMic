@@ -7,11 +7,13 @@ keyboard hook (anti-cheat software dislikes those) and never blocks the key from
 Shortcuts are stored as text such as "ctrl+alt+m", "f9" or "xbutton1". A shortcut is active when its key is down and exactly
 its modifiers are down, so "f9" does not fire while Ctrl+F9 is held.
 """
+import os
 import sys
 import threading
 from collections import namedtuple
 
 IS_WIN = sys.platform.startswith("win")
+IS_LINUX = sys.platform.startswith("linux")
 
 Combo = namedtuple("Combo", "mods vk")
 
@@ -43,6 +45,45 @@ PRETTY = {"mouse3": "Mouse middle button", "xbutton1": "Mouse side button 1", "x
           "tab": "Tab", "insert": "Insert", "delete": "Delete", "home": "Home", "end": "End", "pause": "Pause",
           "up": "Up", "down": "Down", "left": "Left", "right": "Right",
           "nummul": "Numpad *", "numadd": "Numpad +", "numsub": "Numpad -", "numdecimal": "Numpad .", "numdiv": "Numpad /"}
+
+# Map Windows virtual-key codes to X11 KeySym constants for XQueryKeymap polling on X11.
+VK_TO_X11_KEYSYM = {
+    0x10: (0xFFE1, 0xFFE2),  # Shift_L, Shift_R
+    0x11: (0xFFE3, 0xFFE4),  # Control_L, Control_R
+    0x12: (0xFFE9, 0xFFEA),  # Alt_L, Alt_R
+    0x5B: (0xFFEB,),         # Super_L
+    0x5C: (0xFFEC,),         # Super_R
+    0x1B: (0xFF1B,),         # Escape
+    0x20: (0x0020,),         # space
+    0x0D: (0xFF0D,),         # Return
+    0x09: (0xFF09,),         # Tab
+    0x08: (0xFF08,),         # BackSpace
+    0x2D: (0xFF63,),         # Insert
+    0x2E: (0xFFFF,),         # Delete
+    0x24: (0xFF50,),         # Home
+    0x23: (0xFF57,),         # End
+    0x21: (0xFF55,),         # Page_Up
+    0x22: (0xFF56,),         # Page_Down
+    0x25: (0xFF51,),         # Left
+    0x26: (0xFF52,),         # Up
+    0x27: (0xFF53,),         # Right
+    0x28: (0xFF54,),         # Down
+    0x14: (0xFFE5,),         # Caps_Lock
+    0x91: (0xFF14,),         # Scroll_Lock
+    0x90: (0xFF7F,),         # Num_Lock
+    0x13: (0xFF13,),         # Pause
+    0x2C: (0xFF61,),         # Print
+    0x6A: (0xFFAA,), 0x6B: (0xFFAB,), 0x6D: (0xFFAD,), 0x6E: (0xFFAE,), 0x6F: (0xFFAF,),
+    0xBA: (0x003B,), 0xBB: (0x003D,), 0xBC: (0x002C,), 0xBD: (0x002D,), 0xBE: (0x002E,),
+    0xBF: (0x002F,), 0xC0: (0x0060,), 0xDB: (0x005B,), 0xDC: (0x005C,), 0xDD: (0x005D,), 0xDE: (0x0027,),
+}
+for _i in range(26):
+    VK_TO_X11_KEYSYM[0x41 + _i] = (0x0061 + _i,)   # lowercase a-z keysyms
+for _i in range(10):
+    VK_TO_X11_KEYSYM[0x30 + _i] = (0x0030 + _i,)   # 0-9
+    VK_TO_X11_KEYSYM[0x60 + _i] = (0xFFB0 + _i,)   # KP_0..KP_9
+for _i in range(1, 25):
+    VK_TO_X11_KEYSYM[0x6F + _i] = (0xFFBD + _i,)   # F1..F24
 
 
 def parse_combo(text):
@@ -84,15 +125,45 @@ def display(text):
     return "+".join([("Ctrl" if m == "ctrl" else m.capitalize()) for m in MOD_ORDER if m in combo.mods] + [shown])
 
 
+def is_wayland_session(env=None):
+    e = os.environ if env is None else env
+    return bool(e.get("WAYLAND_DISPLAY") or e.get("XDG_SESSION_TYPE", "").lower() == "wayland")
+
+
+def global_shortcuts_portal_available():
+    """Return True if xdg-desktop-portal's GlobalShortcuts interface looks installed."""
+    if not IS_LINUX or not is_wayland_session():
+        return False
+    for path in (
+        "/usr/share/xdg-desktop-portal/portals",
+        "/usr/local/share/xdg-desktop-portal/portals",
+    ):
+        if os.path.isdir(path):
+            try:
+                for fn in os.listdir(path):
+                    if fn.endswith(".portal"):
+                        with open(os.path.join(path, fn), "r", encoding="utf-8", errors="ignore") as f:
+                            if "GlobalShortcuts" in f.read():
+                                return True
+            except OSError:
+                continue
+    return False
+
+
 class NullBackend:
     available = False
+    name = "none"
 
     def down(self, vk):
         return False
 
+    def close(self):
+        pass
+
 
 class WinKeyBackend:
     available = True
+    name = "win32"
 
     def __init__(self):
         import ctypes
@@ -103,6 +174,80 @@ class WinKeyBackend:
     def down(self, vk):
         return bool(self._f(vk) & 0x8000)
 
+    def close(self):
+        pass
+
+
+class X11KeyBackend:
+    """Zero-dependency Linux X11 keyboard poller via `libX11.so.6` (`XQueryKeymap`).
+
+    Works on native X11 sessions (not Wayland compositor-isolated windows).
+    Never installs a grab or keyboard hook.
+    """
+    available = True
+    name = "x11"
+
+    def __init__(self, display_name=None):
+        import ctypes
+        import ctypes.util
+        lib_name = ctypes.util.find_library("X11") or "libX11.so.6"
+        self._ctypes = ctypes
+        self._lib = ctypes.CDLL(lib_name)
+        self._lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self._lib.XOpenDisplay.restype = ctypes.c_void_p
+        self._lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self._lib.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self._lib.XKeysymToKeycode.restype = ctypes.c_ubyte
+        self._lib.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char * 32]
+        self._lib.XQueryKeymap.restype = ctypes.c_int
+
+        disp_bytes = display_name.encode("utf-8") if display_name else None
+        self._dpy = self._lib.XOpenDisplay(disp_bytes)
+        if not self._dpy:
+            raise OSError("Cannot open X11 display")
+        self._lock = threading.Lock()
+        self._keymap = (ctypes.c_char * 32)()
+        self._vk_codes = {}
+        for vk, syms in VK_TO_X11_KEYSYM.items():
+            codes = []
+            for sym in syms:
+                kc = int(self._lib.XKeysymToKeycode(self._dpy, sym))
+                if kc:
+                    codes.append(kc)
+            if codes:
+                self._vk_codes[vk] = tuple(codes)
+        self._dirty = True
+
+    def begin_poll(self):
+        if not self._dpy:
+            return
+        with self._lock:
+            if self._dpy:
+                self._lib.XQueryKeymap(self._dpy, self._keymap)
+                self._dirty = False
+
+    def down(self, vk):
+        codes = self._vk_codes.get(vk)
+        if not codes or not self._dpy:
+            return False
+        if self._dirty:
+            self.begin_poll()
+        raw = bytes(self._keymap)
+        for kc in codes:
+            byte_i, bit_i = kc >> 3, kc & 7
+            if byte_i < 32 and (raw[byte_i] & (1 << bit_i)):
+                return True
+        return False
+
+    def close(self):
+        with self._lock:
+            dpy, self._dpy = self._dpy, None
+            if dpy:
+                try:
+                    self._lib.XCloseDisplay(dpy)
+                except Exception:
+                    pass
+
 
 def default_backend():
     if IS_WIN:
@@ -110,7 +255,30 @@ def default_backend():
             return WinKeyBackend()
         except Exception:
             pass
+    elif IS_LINUX and not is_wayland_session() and os.environ.get("DISPLAY"):
+        try:
+            return X11KeyBackend()
+        except Exception:
+            pass
     return NullBackend()
+
+
+def backend_summary(backend=None):
+    """Human-readable description of global hotkey readiness on the current session."""
+    if backend is not None and backend.available:
+        name = getattr(backend, "name", "active")
+        if name == "x11":
+            return "X11 global polling active (mouse side buttons need Wayland/IPC or compositor binds)."
+        return "Global shortcuts active."
+    if IS_LINUX:
+        if is_wayland_session():
+            portal = " (GlobalShortcuts portal detected)" if global_shortcuts_portal_available() else ""
+            return (
+                f"Wayland session{portal}: bind your compositor keys (Hyprland/Sway/KDE/GNOME) to "
+                "`phonemic-receiver --ctl toggle-mute` (or `ptt-down` / `ptt-up`)."
+            )
+        return "X11 display unavailable: in-app shortcuts and `--ctl` IPC commands still work."
+    return "Global shortcuts are unavailable in this session."
 
 
 class HotkeyService:
@@ -164,6 +332,9 @@ class HotkeyService:
         return mods == combo.mods and self.backend.down(combo.vk)
 
     def poll_once(self):
+        bp = getattr(self.backend, "begin_poll", None)
+        if bp is not None:
+            bp()
         if self._capture is not None:
             self._poll_capture()
             return
@@ -250,6 +421,12 @@ class HotkeyService:
         t, self._thread = self._thread, None
         if t is not None and t is not threading.current_thread():
             t.join(timeout=1.0)
+        closer = getattr(self.backend, "close", None)
+        if closer is not None:
+            try:
+                closer()
+            except Exception:
+                pass
 
     def _run(self):
         while not self._stop.is_set():

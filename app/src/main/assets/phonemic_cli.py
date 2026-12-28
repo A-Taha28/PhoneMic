@@ -1693,6 +1693,8 @@ def main():
     parser.add_argument("--key", type=str, default="",
                         help="32-char hex stream authentication key (implies --require-auth)")
     parser.add_argument("--list-devices", action="store_true", help="List audio output devices and exit")
+    parser.add_argument("--virtual-mic", action="store_true",
+                        help="Linux: create a temporary PipeWire/PulseAudio PhoneMic virtual mic while running")
     parser.add_argument("-V", "--version", action="store_true", help="Print version and exit")
     args = parser.parse_args()
 
@@ -1718,20 +1720,76 @@ def main():
         print("Error: numpy is required for audio processing. Please run: pip install numpy", file=sys.stderr)
         return 1
 
-    rx = CliReceiver(
-        port=args.port,
-        device_name=args.device,
-        monitor_device=args.monitor_device,
-        mix_mode=args.mix_mode,
-        use_tcp=args.tcp,
-        raw_tcp_rate=args.tcp_rate,
-        require_auth=args.require_auth,
-        stream_key=args.key,
-    )
-    if args.monitor:
-        rx.monitoring = True
+    vmic_proc = None
+    vmic_mods = []
+    if args.virtual_mic and sys.platform.startswith("linux"):
+        import shutil
+        import subprocess
+        pw_bin = shutil.which("pw-loopback")
+        if pw_bin:
+            try:
+                vmic_proc = subprocess.Popen(
+                    [
+                        pw_bin,
+                        "--name=phonemic-virtual-mic",
+                        "--capture-props=media.class=Audio/Sink node.name=PhoneMic_Sink node.description=PhoneMic_Sink audio.position=[FL FR]",
+                        "--playback-props=media.class=Audio/Source node.name=PhoneMic_Virtual_Mic node.description=PhoneMic_Virtual_Mic audio.position=[FL FR]",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.2)
+                if not args.device:
+                    args.device = "PhoneMic_Sink"
+                print("[*] Created PipeWire virtual mic 'PhoneMic_Virtual_Mic' (pw-loopback).")
+            except Exception as exc:
+                print(f"[!] Could not start pw-loopback: {exc}", file=sys.stderr)
+                vmic_proc = None
+        if vmic_proc is None and shutil.which("pactl"):
+            for cmd in (
+                ["pactl", "load-module", "module-null-sink", "sink_name=PhoneMic_Sink", "sink_properties=device.description=PhoneMic_Sink"],
+                ["pactl", "load-module", "module-remap-source", "master=PhoneMic_Sink.monitor", "source_name=PhoneMic_Virtual_Mic", "source_properties=device.description=PhoneMic_Virtual_Mic"],
+            ):
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode == 0 and r.stdout.strip().isdigit():
+                    vmic_mods.append(r.stdout.strip())
+            if vmic_mods and not args.device:
+                args.device = "PhoneMic_Sink"
+                print("[*] Created PulseAudio/PipeWire virtual mic 'PhoneMic_Virtual_Mic' (pactl).")
 
-    rx.start()
+    try:
+        rx = CliReceiver(
+            port=args.port,
+            device_name=args.device,
+            monitor_device=args.monitor_device,
+            mix_mode=args.mix_mode,
+            use_tcp=args.tcp,
+            raw_tcp_rate=args.tcp_rate,
+            require_auth=args.require_auth,
+            stream_key=args.key,
+        )
+        if args.monitor:
+            rx.monitoring = True
+
+        rx.start()
+    finally:
+        if vmic_proc is not None:
+            try:
+                vmic_proc.terminate()
+                vmic_proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    vmic_proc.kill()
+                except Exception:
+                    pass
+        if vmic_mods:
+            import subprocess
+            for mid in reversed(vmic_mods):
+                try:
+                    subprocess.run(["pactl", "unload-module", mid], capture_output=True, timeout=2.0)
+                except Exception:
+                    pass
     return 0
 
 

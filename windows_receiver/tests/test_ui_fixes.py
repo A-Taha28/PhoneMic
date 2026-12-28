@@ -369,7 +369,7 @@ def test_ready_to_use_ctk_components():
 
 def test_setting_row_and_panel_header_safe_when_destroyed_by_theme_rebuild():
     root = widgets.create_root()
-    setting = sm.BY_KEY["app.soft_colors"]
+    setting = sm.BY_KEY["app.advanced_mode"]
 
     class ThemeRebuildingBinder(_DummyBinder):
         def set(self, s, value, source=None):
@@ -379,11 +379,11 @@ def test_setting_row_and_panel_header_safe_when_destroyed_by_theme_rebuild():
             return True
 
     target_widgets = []
-    binder = ThemeRebuildingBinder({"app.soft_colors": False})
+    binder = ThemeRebuildingBinder({"app.advanced_mode": False})
     app = types.SimpleNamespace(binder=binder)
 
     row = ui_kit.SettingRow(root, app, setting)
-    header = ui_kit.PanelHeader(root, "Look", "Soft colors", toggle_setting=setting, app=app)
+    header = ui_kit.PanelHeader(root, "Look", "Advanced", toggle_setting=setting, app=app)
     target_widgets.extend([row, header])
 
     def fail_on_destroyed(*_a, **_kw):
@@ -394,7 +394,7 @@ def test_setting_row_and_panel_header_safe_when_destroyed_by_theme_rebuild():
     assert row.destroyed is True
 
     # Rebuild a fresh PanelHeader and verify destroying it during binder.set is also safe
-    header2 = ui_kit.PanelHeader(root, "Look", "Soft colors", toggle_setting=setting, app=app)
+    header2 = ui_kit.PanelHeader(root, "Look", "Advanced", toggle_setting=setting, app=app)
     target_widgets.append(header2)
     header2.state_label.configure = fail_on_destroyed
     header2.switch._click()

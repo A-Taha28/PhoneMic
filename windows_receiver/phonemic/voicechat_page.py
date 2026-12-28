@@ -283,6 +283,8 @@ class VoiceChatPage(Page):
         self.room_vis_toggle = Toggle(self.room_vis_wrap, True, self._toggle_active_vis, bg=T.SURFACE)
         self.room_vis_toggle.pack(side="left")
         self.room_vis_badge = PillBadge(line2, "Visible", fg=T.ACCENT_HI, bg=T.SURFACE2, border=T.BORDER, size=8, corner=6)
+        self.btn_room_qr = FlatButton(line2, "Share QR", self._show_invite_qr, style="normal", size=8, padx=9, pady=3)
+        self.btn_room_qr.pack(side="right", padx=(0, dp(8)))
 
         # ---- SECTION 2 & 3 Split Responsively ----
         cols = ResponsiveColumns(parent, breakpoint=660)
@@ -916,3 +918,54 @@ class VoiceChatPage(Page):
     def _kick_peer(self, peer_id):
         self.app.vc.kick_peer(peer_id)
         self.refresh_slow()
+
+    def _show_invite_qr(self):
+        """Show a scannable QR code inviting peers to the active Voice Chat room (no password leaked)."""
+        from urllib.parse import urlencode
+        from .qr import generate_qr_matrix
+        snap = self.app.vc.snapshot()
+        if not snap.in_room:
+            return
+        host_ip = snap.host_ip or self.app.rx.netinfo.best_ip()
+        params = {
+            "host": host_ip,
+            "port": int(snap.port),
+            "room": snap.room_name or "",
+            "locked": "1" if snap.has_password else "0",
+        }
+        uri = f"phonemic-vc://join?{urlencode(params)}"
+        try:
+            matrix = generate_qr_matrix(uri)
+        except Exception as exc:
+            self.app.notify(f"Could not generate invite QR: {exc}", "error", 5000)
+            return
+
+        win = tk.Toplevel(self.app.root)
+        win.title(f"Voice Chat Invite — {snap.room_name}")
+        win.configure(bg=T.BG)
+        win.resizable(False, False)
+        win.transient(self.app.root)
+
+        wrap = tk.Frame(win, bg=T.BG)
+        wrap.pack(padx=dp(20), pady=dp(16))
+        label(wrap, f"Join \"{snap.room_name}\"", size=12, weight="bold", bg=T.BG).pack(pady=(0, dp(4)))
+        sub = f"{host_ip}:{snap.port}" + ("  •  Password required" if snap.has_password else "  •  Open room")
+        label(wrap, sub, fg=T.MUTED, size=9, bg=T.BG).pack(pady=(0, dp(10)))
+
+        n = len(matrix)
+        cell = max(4, dp(5))
+        pad = cell * 2
+        sz = n * cell + pad * 2
+        canvas = tk.Canvas(wrap, width=sz, height=sz, bg="#FFFFFF", highlightthickness=0)
+        canvas.pack()
+        for y, row in enumerate(matrix):
+            for x, dark in enumerate(row):
+                if dark:
+                    x0 = pad + x * cell
+                    y0 = pad + y * cell
+                    canvas.create_rectangle(x0, y0, x0 + cell, y0 + cell, fill="#000000", outline="")
+
+        note = "Password is excluded for safety; share it separately." if snap.has_password else "Scan or enter host IP and room name on your phone."
+        label(wrap, note, fg=T.DIM, size=8, bg=T.BG).pack(pady=(dp(10), dp(8)))
+        FlatButton(wrap, "Close", win.destroy, style="primary", size=9, padx=18, pady=5).pack()
+

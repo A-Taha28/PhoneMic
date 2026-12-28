@@ -40,7 +40,6 @@ class Theme:
     BAD = "#DE7286"         # matte crimson-rose (record / clip / error)
     BLUE = "#6398DF"        # matte studio blue (voice changer / EQ / ethernet)
     BLUE_HI = "#91BBF2"     # matte light studio blue
-    SOFT_COLORS = False
     IS_MONO = False
 
 
@@ -53,15 +52,6 @@ ACCENTS = {   # (matte accent, highlight, text_on_accent)
     "mono": ("#C4CEDB", "#E4EAF2", "#07080B"),
 }
 
-SOFT_ACCENTS = {   # gentler matte saturation for eye comfort (WCAG AA checked)
-    "teal": ("#4AAAB9", "#7CC6D2", "#05191F"),
-    "blue": ("#6B95CA", "#96B7E0", "#071422"),
-    "indigo": ("#7B8ECD", "#A6B5E2", "#0B1124"),
-    "amber": ("#CFA04D", "#E2BA74", "#221704"),
-    "rose": ("#D37385", "#E49BA8", "#26080F"),
-    "mono": ("#B4BECB", "#DAE1EB", "#07080B"),
-}
-
 _NORMAL_SEMANTIC = {
     "TEXT": "#EEF2F8",
     "MUTED": "#ACB6C6",
@@ -71,17 +61,6 @@ _NORMAL_SEMANTIC = {
     "BAD": "#DE7286",
     "BLUE": "#6398DF",
     "BLUE_HI": "#91BBF2",
-}
-
-_SOFT_SEMANTIC = {
-    "TEXT": "#E1E6EE",
-    "MUTED": "#A5B0C0",
-    "DIM": "#8894A6",
-    "GOOD": "#5AB289",
-    "WARN": "#CFA04D",
-    "BAD": "#D37385",
-    "BLUE": "#6B95CA",
-    "BLUE_HI": "#96B7E0",
 }
 
 _MONO_SEMANTIC = {
@@ -220,28 +199,21 @@ def bg_of(widget, default=None):
     return default or T.SURFACE
 
 
-def apply_theme(name, soft=False):
-    """Apply active accent preset (including 'mono') and optional soft eye-comfort palette."""
+def apply_theme(name):
+    """Apply active accent preset (including 'mono')."""
     key = "blue" if name == "violet" else (name if name in ACCENTS else "teal")
     T.IS_MONO = (key == "mono")
-    T.SOFT_COLORS = bool(soft)
-    if T.IS_MONO:
-        tokens = _MONO_SEMANTIC
-    elif T.SOFT_COLORS:
-        tokens = _SOFT_SEMANTIC
-    else:
-        tokens = _NORMAL_SEMANTIC
+    tokens = _MONO_SEMANTIC if T.IS_MONO else _NORMAL_SEMANTIC
     for attr, val in tokens.items():
         setattr(T, attr, val)
-    palette = SOFT_ACCENTS if T.SOFT_COLORS else ACCENTS
-    acc, hi, fg = palette.get(key, palette["teal"])
+    acc, hi, fg = ACCENTS.get(key, ACCENTS["teal"])
     T.ACCENT, T.ACCENT_HI, T.ACCENT_FG = acc, hi, fg
     FlatButton.rebuild_styles()
 
 
-def apply_accent(name, soft=None):
+def apply_accent(name):
     """Switch the accent colour before widgets are constructed (or live)."""
-    apply_theme(name, soft=T.SOFT_COLORS if soft is None else soft)
+    apply_theme(name)
 
 
 def lerp_color(c1, c2, t):
@@ -351,27 +323,6 @@ class FlatButton(_ButtonBase):
                 "active": T.ACCENT,
                 "rec": T.BAD,
                 "warn": "#464C5B",
-                "blue": T.BLUE,
-            }
-        elif T.SOFT_COLORS:
-            cls.STYLES = {
-                "normal": (T.SURFACE2, T.SURFACE3, T.TEXT),
-                "primary": (T.ACCENT, T.ACCENT_HI, T.ACCENT_FG),
-                "danger": ("#351820", "#4A222D", "#F0A8B4"),
-                "ghost": (T.SURFACE, T.SURFACE2, T.MUTED),
-                "active": (accent_active, accent_hover, T.ACCENT_HI),
-                "rec": (T.BAD, "#E899A8", "#22060C"),
-                "warn": ("#36270B", "#4A3510", T.WARN),
-                "blue": ("#162336", "#20334E", "#96B7E0"),
-            }
-            cls.BORDERS = {
-                "normal": T.BORDER,
-                "primary": T.ACCENT,
-                "danger": "#632A38",
-                "ghost": T.BORDER,
-                "active": T.ACCENT,
-                "rec": T.BAD,
-                "warn": "#6E4F18",
                 "blue": T.BLUE,
             }
         else:

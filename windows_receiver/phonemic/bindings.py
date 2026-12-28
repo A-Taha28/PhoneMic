@@ -134,7 +134,13 @@ class SettingsBinder:
         elif k == "audio.linux_auto_virtual_mic":
             if bool(value) and system.IS_LINUX and hasattr(self.hooks, "ensure_virtual_mic"):
                 self.hooks.ensure_virtual_mic(quiet_if_active=True)
-        elif k in ("app.accent", "app.soft_colors") and hasattr(self.hooks, "apply_theme"):
+        elif k == "audio.linux_rnnoise":
+            if system.IS_LINUX and hasattr(self.hooks, "apply_rnnoise_toggle"):
+                self.hooks.apply_rnnoise_toggle(bool(value))
+        elif k == "network.firewall_always_open":
+            if hasattr(self.hooks, "apply_firewall_policy"):
+                self.hooks.apply_firewall_policy(bool(value))
+        elif k == "app.accent" and hasattr(self.hooks, "apply_theme"):
             self.hooks.apply_theme()
         elif k == "network.require_auth":
             if bool(value):

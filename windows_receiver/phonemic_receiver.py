@@ -11,7 +11,10 @@ The implementation lives in the `phonemic` package next to this file.
 """
 import os
 import sys
+import json
 import time
+import atexit
+import signal
 import tempfile
 import argparse
 import traceback
@@ -140,6 +143,10 @@ def parse_args(argv):
     p.add_argument("--create-virtual-mic", action="store_true", help="create Linux PipeWire/PulseAudio PhoneMic virtual mic and exit")
     p.add_argument("--remove-virtual-mic", action="store_true", help="remove Linux PhoneMic virtual mic modules and exit")
     p.add_argument("--virtual-mic-status", action="store_true", help="show virtual microphone status and exit")
+    p.add_argument("--ctl", type=str, default="", help="send control command to running instance (toggle-mute, ptt-down, ptt-up, show, status, quit)")
+    p.add_argument("--open-firewall", action="store_true", help="open listening port in host firewall and exit")
+    p.add_argument("--close-firewall", action="store_true", help="close dynamic PhoneMic firewall rules and exit")
+    p.add_argument("--firewall-status", action="store_true", help="show host firewall status for listening port and exit")
     p.add_argument("--version", action="store_true", help="print version and exit")
     return p.parse_args(argv)
 
@@ -147,6 +154,7 @@ def parse_args(argv):
 _CONSOLE_FLAGS = frozenset({
     "--cli", "--no-gui", "--check", "--list-devices", "--selftest", "--version",
     "--virtual-mic-status", "--create-virtual-mic", "--remove-virtual-mic",
+    "--ctl", "--open-firewall", "--close-firewall", "--firewall-status",
     "-h", "--help",
 })
 
@@ -200,6 +208,40 @@ def main(argv=None):
         ok, msg = virtual_mic.remove_virtual_mic(session_only=False)
         print(msg)
         return 0 if ok else 1
+    if args.ctl:
+        from phonemic import ipc
+        ok, resp = ipc.send_command(args.ctl)
+        print(json.dumps(resp))
+        return 0 if ok else 1
+    if args.firewall_status:
+        from phonemic.config import ConfigManager
+        cfg_tmp = ConfigManager()
+        port = args.port or cfg_tmp.data["network"]["port"]
+        always = bool(cfg_tmp.data["network"].get("firewall_always_open", False))
+        cfg_tmp.close()
+        ok, label, detail = system.firewall_summary(port)
+        mode = "always-open" if always else "dynamic"
+        print(f"[{mode}] {label}: {detail}")
+        return 0 if ok is not False else 1
+    if args.open_firewall:
+        from phonemic import firewall
+        from phonemic.config import ConfigManager
+        cfg_tmp = ConfigManager()
+        port = args.port or cfg_tmp.data["network"]["port"]
+        always = bool(cfg_tmp.data["network"].get("firewall_always_open", False))
+        cfg_tmp.close()
+        res = firewall.open_port(port, dynamic=(not always), interactive=True)
+        print(res.message)
+        return 0 if res.ok else 1
+    if args.close_firewall:
+        from phonemic import firewall
+        from phonemic.config import ConfigManager
+        cfg_tmp = ConfigManager()
+        port = args.port or cfg_tmp.data["network"]["port"]
+        cfg_tmp.close()
+        res = firewall.close_port(port, dynamic=True, interactive=True)
+        print(res.message)
+        return 0 if res.ok else 1
     if args.check:
         return 0 if run_interactive_dependency_fixer() else 1
     if args.list_devices:
@@ -251,23 +293,109 @@ def main(argv=None):
         ensure_network_stream_key(cfg.data["network"])
         cfg.save_soon()
 
+    from phonemic import firewall, ipc
     system.set_timer_resolution(1, True)
     rx = Receiver(cfg)
+    fw_mgr = firewall.FirewallSessionManager(log=lambda m: rx.log.info(m))
+    rx.fw_manager = fw_mgr
     holder["rx"] = rx
+    holder["app"] = None
+
+    listen_port = cfg.data["network"]["port"]
+    always_open = bool(cfg.data["network"].get("firewall_always_open", False))
+    fw_mgr.on_start(listen_port, always_open=always_open, interactive=False)
+    atexit.register(fw_mgr.on_exit)
+
+    def _handle_ipc(verb):
+        app_ref = holder.get("app")
+        if app_ref is not None:
+            return app_ref.handle_ipc_command(verb)
+        if verb == "status":
+            return {
+                "state": rx.state(),
+                "muted": bool(rx.paused),
+                "monitoring": bool(rx.monitoring),
+                "recording": bool(rx.recorder.active),
+                "bypassed": bool(rx.processor.fx_bypass),
+                "client_ip": rx.client_ip or "",
+                "port": int(cfg.data["network"]["port"]),
+            }
+        if verb == "toggle-mute":
+            return {"muted": bool(rx.toggle_pause())}
+        if verb == "mute":
+            if not rx.paused:
+                rx.toggle_pause()
+            return {"muted": True}
+        if verb == "unmute":
+            if rx.paused:
+                rx.toggle_pause()
+            return {"muted": False}
+        if verb == "ptt-down":
+            rx.set_ptt(True)
+            return {"ptt": True}
+        if verb == "ptt-up":
+            rx.set_ptt(False)
+            return {"ptt": False}
+        if verb == "toggle-monitor":
+            on, msg = rx.toggle_monitor()
+            return {"monitoring": bool(on), "message": msg}
+        if verb == "toggle-record":
+            on, info = rx.toggle_recording()
+            return {"recording": bool(on), "info": info}
+        if verb == "toggle-bypass":
+            rx.processor.fx_bypass = not rx.processor.fx_bypass
+            return {"bypassed": bool(rx.processor.fx_bypass)}
+        if verb == "quit":
+            os.kill(os.getpid(), signal.SIGTERM)
+            return {"quitting": True}
+        return {"ok": False, "error": f"Unknown command: {verb}"}
+
+    ipc_srv = ipc.IpcServer(_handle_ipc, log=lambda m: rx.log.warn(m))
+    if system.IS_LINUX:
+        ipc_srv.start()
+
+    def _on_signal(_signum, _frame):
+        app_ref = holder.get("app")
+        if app_ref is not None:
+            try:
+                app_ref.post(app_ref.quit_app)
+                return
+            except Exception:
+                pass
+        raise KeyboardInterrupt()
+
+    for _sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None)):
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _on_signal)
+            except Exception:
+                pass
+
     rx.start()
     try:
         if use_gui:
             from phonemic.gui import App
             app = App(rx, start_minimized=args.minimized or cfg.data["app"]["start_minimized"],
                       crash_writer=write_crash)
+            holder["app"] = app
             app.root.report_callback_exception = lambda t, v, tb: write_crash(t, v, tb, "UI callback")
             app.run()
         else:
             run_cli(rx)
+    except KeyboardInterrupt:
+        pass
     finally:
+        try:
+            ipc_srv.stop()
+        except Exception:
+            pass
         try:
             rx.stop()
         finally:
+            try:
+                fw_mgr.on_exit()
+            except Exception:
+                pass
             cfg.close()
             system.set_timer_resolution(1, False)
             try:

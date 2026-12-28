@@ -25,8 +25,19 @@ SOURCE_NAME = "PhoneMic_Virtual_Mic"
 SOURCE_DESC = "PhoneMic_Virtual_Mic"
 FRIENDLY_DEVICE_LABEL = "PhoneMic Virtual Mic (PipeWire/Pulse)"
 
+import tempfile
 _LOCK = threading.Lock()
 _SESSION_MODULES = []
+_PW_LOOPBACK_PROC = None
+_RNNOISE_PROC = None
+_RNNOISE_CONF_PATH = ""
+
+RNNOISE_CANDIDATE_PATHS = (
+    "/usr/lib/ladspa/librnnoise_ladspa.so",
+    "/usr/lib64/ladspa/librnnoise_ladspa.so",
+    "/usr/local/lib/ladspa/librnnoise_ladspa.so",
+)
+RNNOISE_SOURCE_NAME = "PhoneMic_RNNoise_Mic"
 
 
 @dataclass(frozen=True)
@@ -49,6 +60,95 @@ class PulseSink:
 
 def pactl_available():
     return IS_LINUX and bool(shutil.which("pactl"))
+
+
+def pw_loopback_available():
+    return IS_LINUX and bool(shutil.which("pw-loopback"))
+
+
+def find_rnnoise_ladspa(exists_fn=os.path.exists):
+    """Return path to `librnnoise_ladspa.so` if installed (Arch: `noise-suppression-for-voice`), else ''."""
+    for p in RNNOISE_CANDIDATE_PATHS:
+        if exists_fn(p):
+            return p
+    return ""
+
+
+def build_pw_loopback_command(sink_name=SINK_NAME, source_name=SOURCE_NAME, channels=2,
+                              sink_desc=SINK_DESC, source_desc=SOURCE_DESC):
+    """Return argv list for native PipeWire `pw-loopback` creating a sink + virtual mic source."""
+    ch_pos = "[FL FR]" if int(channels) >= 2 else "[MONO]"
+    capture_props = (
+        f"media.class=Audio/Sink "
+        f"node.name={sink_name} "
+        f"node.description={sink_desc} "
+        f"audio.position={ch_pos}"
+    )
+    playback_props = (
+        f"media.class=Audio/Source "
+        f"node.name={source_name} "
+        f"node.description={source_desc} "
+        f"audio.position={ch_pos}"
+    )
+    return [
+        "pw-loopback",
+        "--name=phonemic-virtual-mic",
+        f"--capture-props={capture_props}",
+        f"--playback-props={playback_props}",
+    ]
+
+
+def build_rnnoise_filter_chain_conf(plugin_path, target_source=SOURCE_NAME, output_name=RNNOISE_SOURCE_NAME,
+                                    vad_threshold=50.0):
+    """Generate a PipeWire `libpipewire-module-filter-chain` config snippet for RNNoise."""
+    vad = max(0.0, min(99.0, float(vad_threshold)))
+    safe_plugin = str(plugin_path).replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        "context.modules = [\n"
+        "  { name = libpipewire-module-filter-chain\n"
+        "    args = {\n"
+        "      node.description = \"PhoneMic RNNoise Mic\"\n"
+        "      media.name       = \"PhoneMic RNNoise Mic\"\n"
+        "      filter.graph = {\n"
+        "        nodes = [\n"
+        "          {\n"
+        "            type    = ladspa\n"
+        "            name    = rnnoise\n"
+        f"            plugin  = \"{safe_plugin}\"\n"
+        "            label   = noise_suppressor_stereo\n"
+        f"            control = {{ \"VAD Threshold (%)\" = {vad:.1f} }}\n"
+        "          }\n"
+        "        ]\n"
+        "      }\n"
+        "      capture.props = {\n"
+        "        node.name    = \"effect_input.phonemic_rnnoise\"\n"
+        "        node.passive = true\n"
+        f"        target.object = \"{target_source}\"\n"
+        "        audio.rate   = 48000\n"
+        "      }\n"
+        "      playback.props = {\n"
+        f"        node.name    = \"{output_name}\"\n"
+        "        media.class  = Audio/Source\n"
+        "        audio.rate   = 48000\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "]\n"
+    )
+
+
+def rnnoise_status():
+    """Return `(available: bool, plugin_path: str, active: bool, detail: str)`."""
+    if not IS_LINUX:
+        return False, "", False, "RNNoise PipeWire filter is Linux-only."
+    path = find_rnnoise_ladspa()
+    with _LOCK:
+        active = _RNNOISE_PROC is not None and _RNNOISE_PROC.poll() is None
+    if not path:
+        return False, "", False, "Install Arch package `noise-suppression-for-voice` to enable PipeWire RNNoise."
+    if active:
+        return True, path, True, f"Active ({RNNOISE_SOURCE_NAME})"
+    return True, path, False, f"Available ({path})"
 
 
 def mixer_command():
@@ -299,25 +399,159 @@ def status(devs=None):
 
 def has_session_modules():
     with _LOCK:
-        return bool(_SESSION_MODULES)
+        pw_alive = _PW_LOOPBACK_PROC is not None and _PW_LOOPBACK_PROC.poll() is None
+        rn_alive = _RNNOISE_PROC is not None and _RNNOISE_PROC.poll() is None
+        return bool(_SESSION_MODULES) or pw_alive or rn_alive
 
 
-def create_virtual_mic():
+def _stop_proc(proc):
+    if proc is None:
+        return False
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        return True
+    except Exception:
+        return False
+
+
+def start_rnnoise_filter(target_source=SOURCE_NAME, vad_threshold=50.0):
+    """Start optional PipeWire RNNoise filter chain if `librnnoise_ladspa.so` and `pipewire` exist."""
+    global _RNNOISE_PROC, _RNNOISE_CONF_PATH
+    if not IS_LINUX:
+        return False, "RNNoise PipeWire filter is Linux-only."
+    plugin = find_rnnoise_ladspa()
+    if not plugin:
+        return False, "RNNoise LADSPA plugin not found (Arch: sudo pacman -S noise-suppression-for-voice)."
+    pw_bin = shutil.which("pipewire")
+    if not pw_bin:
+        return False, "`pipewire` binary not found."
+    with _LOCK:
+        if _RNNOISE_PROC is not None and _RNNOISE_PROC.poll() is None:
+            return True, f"RNNoise filter already active ({RNNOISE_SOURCE_NAME})."
+    try:
+        fd, conf_path = tempfile.mkstemp(prefix="phonemic-rnnoise-", suffix=".conf")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(build_rnnoise_filter_chain_conf(plugin, target_source=target_source, vad_threshold=vad_threshold))
+        proc = subprocess.Popen(
+            [pw_bin, "-c", conf_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_clean_env(),
+        )
+        time.sleep(0.2)
+        if proc.poll() is not None:
+            try:
+                os.unlink(conf_path)
+            except OSError:
+                pass
+            return False, "PipeWire RNNoise filter-chain exited immediately."
+        with _LOCK:
+            _RNNOISE_PROC = proc
+            _RNNOISE_CONF_PATH = conf_path
+        return True, f"RNNoise virtual mic '{RNNOISE_SOURCE_NAME}' started."
+    except Exception as exc:
+        return False, f"Could not start RNNoise filter-chain: {exc}"
+
+
+def stop_rnnoise_filter():
+    global _RNNOISE_PROC, _RNNOISE_CONF_PATH
+    with _LOCK:
+        proc, _RNNOISE_PROC = _RNNOISE_PROC, None
+        conf, _RNNOISE_CONF_PATH = _RNNOISE_CONF_PATH, ""
+    stopped = _stop_proc(proc)
+    if conf and os.path.exists(conf):
+        try:
+            os.unlink(conf)
+        except OSError:
+            pass
+    return stopped
+
+
+def _create_via_pw_loopback(channels=2):
+    global _PW_LOOPBACK_PROC
+    exe = shutil.which("pw-loopback")
+    if not exe:
+        return False, "pw-loopback is not available.", False
+    with _LOCK:
+        if _PW_LOOPBACK_PROC is not None and _PW_LOOPBACK_PROC.poll() is None:
+            return True, f"PipeWire loopback virtual mic '{SOURCE_NAME}' is already running.", False
+    cmd = build_pw_loopback_command(channels=channels)
+    cmd[0] = exe
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_clean_env(),
+        )
+    except Exception as exc:
+        return False, f"Could not start pw-loopback: {exc}", False
+    # Brief readiness wait so PipeWire registers sink/source nodes
+    ready = False
+    for _ in range(10):
+        if proc.poll() is not None:
+            return False, "pw-loopback exited immediately.", False
+        if pactl_available():
+            if SOURCE_NAME in list_sources_short():
+                ready = True
+                break
+        time.sleep(0.05)
+    with _LOCK:
+        _PW_LOOPBACK_PROC = proc
+    suffix = "" if ready else " (registering)"
+    return True, f"Created PipeWire pw-loopback virtual mic '{SOURCE_NAME}'{suffix}.", True
+
+
+def create_virtual_mic(backend_pref="auto", channels=2, enable_rnnoise=False):
     """Ensure `PhoneMic_Sink` and `PhoneMic_Virtual_Mic` exist on Linux.
 
+    `backend_pref`: `'auto'` (prefer native `pw-loopback` on PipeWire, fallback to `pactl`),
+    `'pipewire'`, or `'pactl'`.
     Returns `(ok: bool, message: str, created_new: bool)`.
     """
     if not IS_LINUX:
-        return False, "Virtual microphone creation via pactl is Linux-only.", False
-    if not pactl_available():
-        return False, "pactl is missing. Install pipewire-pulse on Arch Linux.", False
+        return False, "Virtual microphone creation is Linux-only.", False
+
     backend, _ = server_info()
+    pref = (backend_pref or "auto").strip().lower()
+    if pref == "pipewire" or (pref == "auto" and backend == "PipeWire" and pw_loopback_available()):
+        # Check if an external/existing node already provides PhoneMic_Virtual_Mic
+        if pactl_available():
+            sinks = {s.name for s in list_sinks()}
+            sources = list_sources_short()
+            if SINK_NAME in sinks and SOURCE_NAME in sources:
+                if enable_rnnoise:
+                    start_rnnoise_filter()
+                return True, f"Virtual microphone '{SOURCE_NAME}' is already active (PipeWire).", False
+        ok, msg, created = _create_via_pw_loopback(channels=channels)
+        if ok:
+            if enable_rnnoise:
+                rn_ok, rn_msg = start_rnnoise_filter()
+                if not rn_ok:
+                    msg = f"{msg} ({rn_msg})"
+            return True, msg, created
+        if pref == "pipewire":
+            return False, msg, False
+        # Auto mode falls through cleanly to pactl if pw-loopback failed.
+
+    if not pactl_available():
+        return False, "Neither pw-loopback nor pactl found. Install pipewire and pipewire-pulse on Arch Linux.", False
     if not backend:
         return False, "PipeWire / PulseAudio daemon is not running in this user session.", False
 
     sinks = {s.name for s in list_sinks()}
     sources = list_sources_short()
     if SINK_NAME in sinks and SOURCE_NAME in sources:
+        if enable_rnnoise:
+            start_rnnoise_filter()
         return True, f"Virtual microphone '{SOURCE_NAME}' is already active ({backend}).", False
 
     created_new = False
@@ -368,29 +602,67 @@ def create_virtual_mic():
                 if mid not in _SESSION_MODULES:
                     _SESSION_MODULES.append(mid)
 
-    return True, f"Created {backend} virtual mic '{SOURCE_NAME}' -> sink '{SINK_NAME}'.", created_new
+    msg = f"Created {backend} virtual mic '{SOURCE_NAME}' -> sink '{SINK_NAME}'."
+    if enable_rnnoise:
+        rn_ok, rn_msg = start_rnnoise_filter()
+        if not rn_ok:
+            msg = f"{msg} ({rn_msg})"
+    return True, msg, created_new
+
+
+def ensure_virtual_mic_alive(backend_pref="auto", channels=2, enable_rnnoise=False):
+    """Recreate the virtual mic if PipeWire/PulseAudio restarted and dropped our nodes."""
+    if not IS_LINUX:
+        return False, "Not on Linux", False
+    st = status()
+    if st.active:
+        if enable_rnnoise:
+            _, _, rn_active, _ = rnnoise_status()
+            if not rn_active:
+                start_rnnoise_filter()
+        return True, st.detail, False
+    return create_virtual_mic(backend_pref=backend_pref, channels=channels, enable_rnnoise=enable_rnnoise)
 
 
 def remove_virtual_mic(session_only=False):
-    """Unload PhoneMic virtual microphone modules. Returns `(ok: bool, message: str)`."""
-    if not IS_LINUX or not pactl_available():
-        return False, "pactl is not available."
+    """Unload PhoneMic virtual microphone modules and stop pw-loopback/RNNoise helpers."""
+    global _PW_LOOPBACK_PROC
+    if not IS_LINUX:
+        return False, "Virtual microphone removal is Linux-only."
+
+    stopped_rn = stop_rnnoise_filter()
+    with _LOCK:
+        pw_proc, _PW_LOOPBACK_PROC = _PW_LOOPBACK_PROC, None
+    stopped_pw = _stop_proc(pw_proc)
 
     if session_only:
         with _LOCK:
             ids = list(reversed(_SESSION_MODULES))
             _SESSION_MODULES.clear()
-        if not ids:
-            return True, "No session virtual microphone modules to clean up."
         unloaded = 0
-        for mid in ids:
-            p = _run_pactl("unload-module", mid)
-            if p and p.returncode == 0:
-                unloaded += 1
-        return True, f"Removed {unloaded} session virtual microphone module(s)."
+        if pactl_available():
+            for mid in ids:
+                p = _run_pactl("unload-module", mid)
+                if p and p.returncode == 0:
+                    unloaded += 1
+        parts = []
+        if stopped_pw:
+            parts.append("stopped pw-loopback")
+        if stopped_rn:
+            parts.append("stopped RNNoise filter")
+        if unloaded:
+            parts.append(f"unloaded {unloaded} module(s)")
+        return True, (", ".join(parts).capitalize() + ".") if parts else "No session virtual microphone modules to clean up."
+
+    if not pactl_available():
+        if stopped_pw or stopped_rn:
+            return True, "Stopped session PipeWire virtual microphone helper(s)."
+        return False, "pactl is not available."
 
     p = _run_pactl("list", "modules", "short")
     if not p or p.returncode != 0:
+        if stopped_pw or stopped_rn:
+            return True, "Stopped PipeWire virtual microphone helper(s)."
         return False, "Could not query PipeWire/PulseAudio modules."
     mods = parse_pactl_modules_short(p.stdout)
 
@@ -410,6 +682,8 @@ def remove_virtual_mic(session_only=False):
         _SESSION_MODULES.clear()
 
     if not targets_source and not targets_sink:
+        if stopped_pw or stopped_rn:
+            return True, "Stopped PipeWire virtual microphone helper(s)."
         return True, "No PhoneMic virtual microphone modules were loaded."
 
     errors = []
@@ -420,6 +694,7 @@ def remove_virtual_mic(session_only=False):
             removed += 1
         else:
             errors.append(mid)
-    if errors and removed == 0:
+    if errors and removed == 0 and not stopped_pw:
         return False, f"Failed to unload module(s): {', '.join(errors)}"
     return True, f"Removed virtual microphone ({removed} module(s) unloaded)."
+

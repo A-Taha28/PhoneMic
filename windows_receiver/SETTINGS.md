@@ -503,10 +503,6 @@ _one of 15 frames/s, 30 frames/s, 60 frames/s; default 30 frames/s_
 Highlight theme or pure black-to-gray dark mode. Choose an accent color or switch to Monochrome Dark for pure black-to-gray gradients. Applies immediately across every open panel.  
 _one of Cyan, Studio Blue, Soft Indigo, Warm Amber, Soft Rose, Monochrome Dark (Black-Gray); default Cyan_
 
-**Eye-comfort soft colors**  
-Softens highlight tones to reduce glare on the eyes. Tones down vivid cyan, blue and indicator saturation across dark panels without turning the interface full grayscale. Applies immediately.  
-_on or off, default off_
-
 ### Recording
 
 Where recordings go and what they contain.

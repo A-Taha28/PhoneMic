@@ -976,7 +976,7 @@ class PhoneMicService : Service() {
                     if (socket.isClosed || stopRequested || !running || myGeneration != generation) break
                     val now = SystemClock.uptimeMillis()
                     if (shouldSendMuteKeepalive(wasMuted, now, lastKeepaliveMs)) {
-                        val writeLen = if (useAuthPm05 && keyBytes != null) {
+                        val writeLen = if (keyBytes != null) {
                             AudioProtocol.writePm05Header(
                                 packet, authEpoch, sequence++, streamRate, actualChannels.count, actualFormat.code
                             )
@@ -1049,7 +1049,7 @@ class PhoneMicService : Service() {
                     }
 
                     if (socket.isClosed || stopRequested || !running) break
-                    val sentLen = if (useAuthPm05 && keyBytes != null) {
+                    val sentLen = if (keyBytes != null) {
                         AudioProtocol.writePm05Header(
                             packet, authEpoch, sequence++, streamRate, actualChannels.count, actualFormat.code
                         )
@@ -1211,7 +1211,7 @@ class PhoneMicService : Service() {
                     if (shouldSendMuteKeepalive(wasMuted, now, lastKeepaliveMs)) {
                         writeUdpHeader(packet, sequence++, streamRate, legacyTag, useAuthPm05, authEpoch)
                         System.arraycopy(silence, 0, packet, headerSize, silence.size)
-                        if (useAuthPm05 && keyBytes != null) {
+                        if (keyBytes != null) {
                             AudioProtocol.signPm05Packet(packet, silence.size, keyBytes, hmacMac, digestScratch)
                         }
                         try {
@@ -1287,7 +1287,7 @@ class PhoneMicService : Service() {
                 if (read < payloadSize) {
                     Arrays.fill(packet, headerSize + read, headerSize + payloadSize, 0.toByte())
                 }
-                if (useAuthPm05 && keyBytes != null) {
+                if (keyBytes != null) {
                     AudioProtocol.signPm05Packet(packet, payloadSize, keyBytes, hmacMac, digestScratch)
                 }
                 if (socket.isClosed || stopRequested || !running) break
@@ -1460,14 +1460,25 @@ class PhoneMicService : Service() {
             Notification.Builder(this)
         }
 
+        val pauseAction = Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(this, pauseActionIcon),
+            pauseActionTitle,
+            pauseResumePendingIntent
+        ).build()
+        val stopAction = Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+            getString(R.string.btn_stop),
+            stopPendingIntent
+        ).build()
+
         return builder
             .setContentTitle("PhoneMic Live Stream")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openPendingIntent)
             .setOngoing(true)
-            .addAction(pauseActionIcon, pauseActionTitle, pauseResumePendingIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.btn_stop), stopPendingIntent)
+            .addAction(pauseAction)
+            .addAction(stopAction)
             .build()
     }
 

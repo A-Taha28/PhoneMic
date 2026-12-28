@@ -376,6 +376,15 @@ cfg("audio.linux_cleanup_virtual_mic", "devices", "output", "Remove virtual mic 
     "Unloads session virtual microphone modules when closing the app.",
     "Removes the PhoneMic virtual sink and source created during this session when you quit, keeping your desktop sound devices clean. Disable this if you want PhoneMic_Virtual_Mic to remain active.",
     "toggle", short="Remove on exit", keywords="pipewire pulseaudio cleanup unload linux")
+cfg("audio.linux_virtual_mic_backend", "devices", "output", "Linux virtual mic backend",
+    "Choose native PipeWire loopback (pw-loopback) or pactl remap-source.",
+    "Auto prefers native pw-loopback on PipeWire systems for clean stereo Audio/Sink + Audio/Source nodes, falling back to pactl when unavailable.",
+    "choice", choices=(("auto", "Auto (prefer PipeWire)"), ("pipewire", "PipeWire (pw-loopback)"), ("pactl", "PulseAudio (pactl)")),
+    advanced=True, short="Virtual mic backend", keywords="pipewire pw-loopback pactl pulseaudio linux virtual mic")
+cfg("audio.linux_rnnoise", "devices", "output", "PipeWire RNNoise filter",
+    "Route the virtual mic through RNNoise LADSPA suppression (requires noise-suppression-for-voice).",
+    "Uses /usr/lib/ladspa/librnnoise_ladspa.so via PipeWire filter-chain when installed on Arch Linux. Leave off if using PhoneMic's built-in noise suppression.",
+    "toggle", advanced=True, short="RNNoise filter", keywords="rnnoise ladspa noise suppression pipewire arch linux")
 add(key="audio.jitter_ms", target="cfg", page="devices", group="latency", label="Delay profile",
     summary="How much audio is held back to smooth out network hiccups.",
     details="Wi-Fi delivers audio in uneven bursts. The receiver keeps a small cushion so those bursts do not become gaps. "
@@ -438,6 +447,11 @@ cfg("network.require_auth", "network", "options", "Require stream authentication
     "Turns on HMAC-SHA256 signing (PM05) for UDP and TCP audio streams plus mute and resume control messages. Re-scan the QR "
     "code on your phone or enter the hex key after enabling this.",
     "toggle", short="Require authentication", keywords="auth hmac pm05 security key pairing token")
+cfg("network.firewall_always_open", "network", "options", "Always keep firewall ports open",
+    "Leave UDP/TCP ports permanently open instead of opening them only while PhoneMic runs.",
+    "By default, PhoneMic uses dynamic firewall rules: it opens your listening port when started and closes it cleanly on exit "
+    "(when permitted by polkit/sudo or Administrator rights). Turn this on to keep the ports permanently open.",
+    "toggle", short="Keep ports open", keywords="firewall dynamic port open close ufw firewalld netsh")
 
 # ---- settings --------------------------------------------------------------------------------------------------------
 add(key="sys.start_with_windows", target="sys", page="settings", group="general", label="Start at login",
@@ -460,6 +474,10 @@ cfg("app.close_to_tray", "settings", "general", "Keep running when the window is
 cfg("app.advanced_mode", "settings", "general", "Show advanced settings", "Shows every control instead of just the essentials.",
     "Simple view keeps the common controls. Advanced view adds attack and release times, filter steepness, EQ widths and types, "
     "buffer limits and more. Everything keeps working the same either way.", "toggle", short="Advanced settings")
+cfg("app.desktop_notifications", "settings", "general", "Desktop notifications",
+    "Show subtle notifications when your phone connects, disconnects, or mutes.",
+    "Uses notify-send on Linux desktops (when installed) to show brief status notifications without interrupting full-screen apps.",
+    "toggle", short="Notifications", keywords="notify alert toast linux notify-send")
 cfg("hotkeys.enabled", "settings", "shortcuts", "Global shortcuts", "Lets the keys below work in any app, including full-screen games.",
     "The receiver watches the keys you choose while it runs in the background. It does not block them, so the game or app you are in "
     "still receives them too. Pick keys you do not use for anything else, such as an F key or a mouse side button.", "toggle",
@@ -496,9 +514,6 @@ cfg("app.accent", "settings", "appearance", "Accent & color preset", "Highlight 
     choices=(("teal", "Cyan"), ("blue", "Studio Blue"), ("indigo", "Soft Indigo"), ("amber", "Warm Amber"),
              ("rose", "Soft Rose"), ("mono", "Monochrome Dark (Black-Gray)")),
     short="Theme preset", keywords="theme color dark monochrome gray black")
-cfg("app.soft_colors", "settings", "appearance", "Eye-comfort soft colors", "Softens highlight tones to reduce glare on the eyes.",
-    "Tones down vivid cyan, blue and indicator saturation across dark panels without turning the interface full grayscale. Applies immediately.",
-    "toggle", short="Eye-comfort colors", keywords="soft eye comfort muted pastel glare theme color")
 cfg("recording.source", "settings", "recording", "Recording content", "Whether recordings include your effects.",
     "With effects records exactly what other apps hear. Raw microphone records the untouched phone signal, which is useful if "
     "you want to edit the sound yourself later.", "choice",

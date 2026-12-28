@@ -127,7 +127,7 @@ data class PhoneMicUiState(
     val customThemeColorArgb: Long = 0xFF0EA5E9L,
     val horizontalNavMode: HorizontalNavMode = HorizontalNavMode.BOTTOM_BAR,
     val receiverVersion: String = "Receiver v${BuildConfig.VERSION_NAME}",
-    val targetAudioDevice: String = "CABLE Input (VB-Audio Virtual Cable)"
+    val targetAudioDevice: String = "Virtual Mic (PipeWire / VB-CABLE)"
 )
 
 @Immutable

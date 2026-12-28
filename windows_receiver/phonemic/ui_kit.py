@@ -913,7 +913,7 @@ class HotkeyEntry(tk.Frame):
             self.key_btn.set_style("normal")
             return
         if not self.app.hotkeys.available:
-            self.app.notify("Global shortcuts only work on Windows.", "warn")
+            self.app.notify(hk.backend_summary(self.app.hotkeys.backend), "warn", 6000)
             return
         self.capturing = True
         self.key_btn.set_text("Press the keys now (Esc cancels)")

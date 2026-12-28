@@ -433,9 +433,12 @@ private fun VbCableTab() {
                     Text("Linux: PipeWire / PulseAudio Virtual Mic", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 Text(
-                    text = "1. The Linux receiver automatically creates 'PhoneMic_Sink' + 'PhoneMic Virtual Mic' on startup (requires pipewire-pulse / pulseaudio-utils).\n" +
-                        "2. Or run: phonemic-receiver --create-virtual-mic.\n" +
-                        "3. In Discord, OBS, or browsers: select 'PhoneMic Virtual Mic' as your Microphone.",
+                    text = "1. Arch Linux / PipeWire: receiver auto-creates 'PhoneMic_Sink' + 'PhoneMic_Virtual_Mic' via pw-loopback (or pactl fallback).\n" +
+                        "2. CLI mode: python phonemic_cli.py --virtual-mic (or headless: systemctl --user enable --now phonemic-receiver).\n" +
+                        "3. Wayland hotkeys (Hyprland/Sway/KDE/GNOME): bind keys to `phonemic-receiver --ctl toggle-mute` (or ptt-down / ptt-up).\n" +
+                        "4. Firewall: ports open dynamically while running by default; toggle 'Always keep firewall ports open' in Network settings if preferred.\n" +
+                        "5. Optional RNNoise: install Arch package `noise-suppression-for-voice` and enable PipeWire RNNoise in Devices settings.\n" +
+                        "6. In Discord, OBS, or browsers: select 'PhoneMic_Virtual_Mic' as your Microphone.",
                     color = colors.textSecondary,
                     fontSize = 11.sp,
                     lineHeight = 16.sp

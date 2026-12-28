@@ -24,7 +24,7 @@ hiddenimports = [
     "phonemic", "phonemic.const", "phonemic.wire", "phonemic.config", "phonemic.system", "phonemic.dsp", "phonemic.engine",
     "phonemic.widgets", "phonemic.ui_kit", "phonemic.gui", "phonemic.minimal_gui", "phonemic.pages", "phonemic.wizard", "phonemic.cli", "phonemic.icon",
     "phonemic.bindings", "phonemic.settings_meta", "phonemic.presets_io", "phonemic.hotkeys", "phonemic.tray", "phonemic.cues",
-    "phonemic.virtual_mic", "phonemic.selftest", "phonemic.qr", "phonemic.qrcodegen", "phonemic.cat_preview", "phonemic.cat_sound_data",
+    "phonemic.virtual_mic", "phonemic.firewall", "phonemic.ipc", "phonemic.selftest", "phonemic.qr", "phonemic.qrcodegen", "phonemic.cat_preview", "phonemic.cat_sound_data",
     "phonemic.voicechat", "phonemic.voicechat_page",
 ]
 if IS_WIN:

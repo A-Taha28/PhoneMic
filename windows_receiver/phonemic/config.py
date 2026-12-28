@@ -36,6 +36,7 @@ DEFAULTS = {
         "stream_timeout_s": 1.5,     # silence for this long = "connection lost"
         "require_auth": False,       # opt-in HMAC-SHA256 PM05 stream & control authentication
         "stream_key": "",            # 32-char lowercase hex (16-byte) secret key
+        "firewall_always_open": False,  # False = open dynamically on start and close on exit
     },
     "audio": {
         "api": "auto",               # auto | WASAPI | DirectSound | MME | PipeWire | PulseAudio | ALSA
@@ -49,6 +50,8 @@ DEFAULTS = {
         "high_priority": True,
         "linux_auto_virtual_mic": True,
         "linux_cleanup_virtual_mic": True,
+        "linux_virtual_mic_backend": "auto",  # auto | pipewire | pactl
+        "linux_rnnoise": False,      # optional PipeWire RNNoise LADSPA filter chain
     },
     "hotkeys": {
         "enabled": True,             # global shortcuts (work in any app, including games)
@@ -72,8 +75,8 @@ DEFAULTS = {
         "tray_icon": True,           # notification-area icon with quick controls (needs pystray)
         "close_to_tray": False,      # the close button hides the window instead of quitting
         "advanced_mode": False,      # show every setting, not just the essentials
+        "desktop_notifications": True,  # optional desktop notifications (notify-send on Linux)
         "accent": "teal",            # applied at start-up
-        "soft_colors": False,        # softer eye-comfort highlights
         "sidebar_collapsed": False,  # collapse side panel to 64px icon rail
         "first_run_done": False,
         "window_geometry": "",

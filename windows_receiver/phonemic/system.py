@@ -940,3 +940,48 @@ def pick_default_monitor(devs, api):
         if not d.is_cable:
             return d
     return pool[0] if pool else None
+
+
+# ==============================================================================
+# DESKTOP NOTIFICATIONS (Linux notify-send, zero-dependency, non-blocking)
+# ==============================================================================
+def notify_send_available():
+    return IS_LINUX and bool(shutil.which("notify-send"))
+
+
+def send_desktop_notification(title, body="", urgency="low", app_name="PhoneMic Receiver", timeout_ms=2500):
+    """Show a brief desktop notification via `notify-send` off the caller thread.
+
+    Returns True if a notification task was dispatched, False if unavailable.
+    """
+    if not IS_LINUX:
+        return False
+    exe = shutil.which("notify-send")
+    if not exe:
+        return False
+    urg = urgency if urgency in ("low", "normal", "critical") else "low"
+    cmd = [
+        exe,
+        f"--app-name={app_name}",
+        f"--urgency={urg}",
+        f"--expire-time={max(500, min(15000, int(timeout_ms)))}",
+        str(title),
+    ]
+    if body:
+        cmd.append(str(body))
+
+    def _run():
+        try:
+            subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="PM-Notify", daemon=True).start()
+    return True
+

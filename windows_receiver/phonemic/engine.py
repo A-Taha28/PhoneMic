@@ -1265,9 +1265,12 @@ class Receiver:
             system.IS_LINUX
             and getattr(self.sd, "__name__", "") != "fake_sd"
             and self.config.data["audio"].get("linux_auto_virtual_mic", True)
-            and virtual_mic.pactl_available()
+            and (virtual_mic.pactl_available() or virtual_mic.pw_loopback_available())
         ):
-            ok, msg, created = virtual_mic.create_virtual_mic()
+            ok, msg, created = virtual_mic.create_virtual_mic(
+                backend_pref=self.config.data["audio"].get("linux_virtual_mic_backend", "auto"),
+                enable_rnnoise=bool(self.config.data["audio"].get("linux_rnnoise", False)),
+            )
             self._created_virtual_mic = bool(created)
             if ok:
                 self.log.info(msg)
@@ -1306,8 +1309,11 @@ class Receiver:
     def ensure_virtual_mic(self):
         """Create Linux virtual mic, refresh devices, and route to it if currently unconfigured or on fallback."""
         if not system.IS_LINUX:
-            return False, "Virtual microphone management via pactl is Linux-only."
-        ok, msg, created = virtual_mic.create_virtual_mic()
+            return False, "Virtual microphone management is Linux-only."
+        ok, msg, created = virtual_mic.create_virtual_mic(
+            backend_pref=self.config.data["audio"].get("linux_virtual_mic_backend", "auto"),
+            enable_rnnoise=bool(self.config.data["audio"].get("linux_rnnoise", False)),
+        )
         if created:
             self._created_virtual_mic = True
         self.refresh_devices()

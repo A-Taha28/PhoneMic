@@ -218,7 +218,7 @@ class App:
         except Exception:
             pass
         init_fonts(root)
-        apply_accent(self.cfg.data["app"]["accent"], soft=self.cfg.data["app"].get("soft_colors", False))
+        apply_accent(self.cfg.data["app"]["accent"])
         root.title(f"{APP_NAME} {VERSION}")
         if HAS_CTK:
             root.configure(fg_color=T.BG)
@@ -254,6 +254,9 @@ class App:
         self._cat_menu = None
         self.actions_q = queue.Queue()
         self._tray_hint_shown = False
+        self._last_rx_state = None
+        self._last_vmic_check = 0.0
+        self.fw_manager = getattr(receiver, "fw_manager", None)
         self.hotkeys = HotkeyService(self._hk_press, self._hk_hold, log=lambda m: self.rx.log.warn(m))
         self.tray = TrayIcon({"show": lambda: self.post(self.show_window), "mute": lambda: self.post(self.toggle_mute),
                               "monitor": lambda: self.post(self.toggle_monitor), "record": lambda: self.post(self.toggle_record),
@@ -637,7 +640,7 @@ class App:
 
     def apply_theme(self):
         app_cfg = self.cfg.data["app"]
-        apply_accent(app_cfg["accent"], soft=app_cfg.get("soft_colors", False))
+        apply_accent(app_cfg["accent"])
         apply_styles(self.root)
         if HAS_CTK:
             self.root.configure(fg_color=T.BG)
@@ -900,10 +903,56 @@ class App:
         self.root.wait_window(d.win)
         return d.result
 
+    def _desktop_notify(self, title, body="", urgency="low"):
+        if self.cfg.data["app"].get("desktop_notifications", True):
+            system.send_desktop_notification(title, body, urgency=urgency)
+
+    def handle_ipc_command(self, verb):
+        """Dispatch an allow-listed IPC command from `phonemic-receiver --ctl`."""
+        if verb == "status":
+            return {
+                "state": self.rx.state(),
+                "muted": bool(self.rx.paused),
+                "monitoring": bool(self.rx.monitoring),
+                "recording": bool(self.rx.recorder.active),
+                "bypassed": bool(self.proc.fx_bypass),
+                "client_ip": self.rx.client_ip or "",
+                "port": int(self.cfg.data["network"]["port"]),
+            }
+        if verb == "show":
+            self.post(self.show_window)
+        elif verb == "toggle-mute":
+            self.post(self.toggle_mute)
+        elif verb == "mute":
+            self.post(lambda: self._set_mute(True))
+        elif verb == "unmute":
+            self.post(lambda: self._set_mute(False))
+        elif verb == "ptt-down":
+            self.post(lambda: self.rx.set_ptt(True))
+        elif verb == "ptt-up":
+            self.post(lambda: self.rx.set_ptt(False))
+        elif verb == "toggle-monitor":
+            self.post(self.toggle_monitor)
+        elif verb == "toggle-record":
+            self.post(self.toggle_record)
+        elif verb == "toggle-bypass":
+            self.post(self.toggle_bypass)
+        elif verb == "quit":
+            self.post(self.quit_app)
+        else:
+            return {"ok": False, "error": f"Unknown command: {verb}"}
+        return {"command": verb}
+
+    def _set_mute(self, muted):
+        if bool(self.rx.paused) != bool(muted):
+            self.toggle_mute()
+
     # ---- Quick Actions ---------------------------------------------------------------------------------------------------
     def toggle_mute(self):
         muted = self.rx.toggle_pause()
-        self.notify("Muted. The phone was asked to pause." if muted else "Unmuted.", "warn" if muted else "good", 2500)
+        msg = "Muted. The phone was asked to pause." if muted else "Unmuted."
+        self.notify(msg, "warn" if muted else "good", 2500)
+        self._desktop_notify("PhoneMic Muted" if muted else "PhoneMic Unmuted", urgency="low")
         self.refresh_header()
 
     def toggle_monitor(self):
@@ -1212,7 +1261,31 @@ class App:
         self.notify(msg, "good" if ok else "error", 4500)
         return ok
 
+    def apply_rnnoise_toggle(self, enabled):
+        def work():
+            if enabled:
+                ok, msg = virtual_mic.start_rnnoise_filter()
+            else:
+                virtual_mic.stop_rnnoise_filter()
+                ok, msg = True, "PipeWire RNNoise filter stopped."
+            self.post(lambda: self.notify(msg, "good" if ok else "warn", 5000))
+
+        threading.Thread(target=work, name="PM-RNNoise", daemon=True).start()
+
     # ---- Firewall --------------------------------------------------------------------------------------------------------
+    def apply_firewall_policy(self, always_open):
+        port = self.cfg.data["network"]["port"]
+        if self.fw_manager is None:
+            return
+
+        def work():
+            res = self.fw_manager.on_always_open_changed(port, always_open=always_open, interactive=bool(always_open))
+            self.post(lambda: self.notify(res.message, "good" if res.ok else "warn", 6000))
+            ok, fw_label, _detail = system.firewall_summary(port)
+            self.fw_state, self.fw_label = ok, fw_label
+
+        threading.Thread(target=work, name="PM-FwPolicy", daemon=True).start()
+
     def refresh_firewall_async(self):
         if self.fw_busy:
             return
@@ -1227,12 +1300,17 @@ class App:
 
     def fix_firewall(self):
         port = self.cfg.data["network"]["port"]
+        always_open = bool(self.cfg.data["network"].get("firewall_always_open", False))
         self.fw_state = None
         self.fw_label = ""
         self.notify("Configuring firewall...", "info", 6000)
 
         def work():
-            launched, msg = system.configure_firewall(port)
+            if self.fw_manager is not None and not always_open:
+                res = self.fw_manager.on_start(port, always_open=False, interactive=True)
+                launched, msg = res.ok, res.message
+            else:
+                launched, msg = system.configure_firewall(port)
             self.post(lambda: self.notify(msg, "good" if launched else "error", 7000))
             time.sleep(4.0 if system.IS_WIN else 0.1)
             ok, fw_label, _detail = system.firewall_summary(port)
@@ -1268,6 +1346,12 @@ class App:
     def refresh_header(self):
         rx = self.rx
         state = rx.state()
+        if self._last_rx_state is not None and state != self._last_rx_state:
+            if state == "streaming" and self._last_rx_state in ("waiting", "lost"):
+                self._desktop_notify("Phone Connected", f"Streaming from {rx.client_ip or 'phone'}")
+            elif state == "lost" and self._last_rx_state in ("streaming", "muted"):
+                self._desktop_notify("Phone Disconnected", "Waiting for reconnect...", urgency="normal")
+        self._last_rx_state = state
         color, text = _state_style(state)
         if state == "error":
             text = "Port in use" if "unavailable" in rx.net.udp_error else text

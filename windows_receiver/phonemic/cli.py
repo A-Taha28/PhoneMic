@@ -161,8 +161,21 @@ def run_interactive_dependency_fixer(interactive=True):
         fw = system.firewall_rules_ok(DEFAULT_PORT)
         line(fw, "Windows Firewall rules", "" if fw else "- run fix_firewall.bat as Administrator")
     elif system.IS_LINUX:
+        from . import hotkeys
         fw_ok, fw_label, fw_detail = system.firewall_summary(DEFAULT_PORT)
         line(fw_ok is not False, f"Firewall ({fw_label})", fw_detail)
+        pw_ok = virtual_mic.pw_loopback_available()
+        line(pw_ok, "PipeWire pw-loopback (optional)", "" if pw_ok else "- falls back to pactl remap-source")
+        rn_ok, rn_path, _, rn_detail = virtual_mic.rnnoise_status()
+        line(rn_ok, "PipeWire RNNoise LADSPA (optional)", rn_path if rn_ok else rn_detail)
+        ns_ok = system.notify_send_available()
+        line(ns_ok, "Desktop notifications (notify-send, optional)", "" if ns_ok else "- Arch: sudo pacman -S libnotify")
+        hk_backend = hotkeys.default_backend()
+        try:
+            line(hk_backend.available, f"Global hotkeys ({getattr(hk_backend, 'name', 'none')})", hotkeys.backend_summary(hk_backend))
+        finally:
+            if hasattr(hk_backend, "close"):
+                hk_backend.close()
     ip = system.NetworkInfo()
     ip.refresh()
     for i in ip.get():

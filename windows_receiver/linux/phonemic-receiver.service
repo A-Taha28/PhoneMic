@@ -1,0 +1,18 @@
+[Unit]
+Description=PhoneMic Headless Receiver (LAN/USB Phone Microphone)
+Documentation=https://github.com/A-Taha28/PhoneMic
+After=network-online.target pipewire.service pipewire-pulse.service
+Wants=pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/phonemic-receiver --cli
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+# Graceful shutdown closes any dynamic firewall port and unloads session virtual mic.
+KillSignal=SIGTERM
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target
